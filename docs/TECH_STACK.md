@@ -53,6 +53,7 @@ The project benefits from explicit contracts between modules and reliable refact
 - Runtime validation is still required at untrusted boundaries; TypeScript types do not validate runtime data.
 - TypeScript's types do not inherently make JavaScript execution faster.
 - Rust/WebAssembly is not part of the initial baseline. It may be reconsidered only if profiling identifies a workload where it provides a justified benefit.
+- Node.js `>=24` runs server, test, and dev-tool `.ts` files directly via native type stripping (`erasableSyntaxOnly` in `tsconfig.server.json`), requiring no server build step; unit tests use Node's built-in test runner (`node --test`).
 
 ---
 
@@ -113,8 +114,8 @@ The development workflow should support fast startup and feedback while producin
 ## Consequences
 
 - Vite is a build/development tool, not a replacement for React.
-- The project must include an explicit TypeScript type-checking step (for example, `tsc --noEmit`) because Vite transpiles TypeScript but does not perform full type checking by itself.
-- Exact Vite version, plugin configuration, build targets, and scripts remain implementation details to be established.
+- The project must include an explicit TypeScript type-checking step (`npm run typecheck`, which runs `tsc --noEmit` on both `tsconfig.json` and `tsconfig.server.json`) because Vite transpiles TypeScript but does not perform full type checking by itself.
+- Current setup: Vite 8.3 with `@vitejs/plugin-react` 6.3 (`vite.config.ts`), `npm run build` runs `npm run typecheck && vite build`, and the dev server proxies `/api` to `http://127.0.0.1:8787`.
 - The initial application is client-rendered; server-side rendering is not required by this decision.
 
 ---
@@ -202,7 +203,7 @@ The initial 3D rendering stack is:
 
 ## Context
 
-The client receives the original m4a/AAC audio file (or an MP3 fallback) from the acquisition backend and must obtain canonical PCM (44.1 kHz, stereo, Float32, kept as two separate channels) for analysis and playback. Cross-browser byte-identical decoding is not required (see `PRODUCT_SPEC.md` Section 6.6).
+The client receives the m4a/AAC audio file from the acquisition backend and must obtain canonical PCM (44.1 kHz, stereo, Float32, kept as two separate channels) for analysis and playback. Cross-browser byte-identical decoding is not required (see `docs/PRODUCT_SPEC.md` Section 6.6).
 
 ## Decision
 
@@ -216,13 +217,13 @@ The client receives the original m4a/AAC audio file (or an MP3 fallback) from th
 
 ## Consequences
 
-- `decodeAudioData` runs on the main thread; the resulting PCM is transferred to the Worker for analysis.
-- Mono sources are converted to stereo by duplicating the channel (assumption, to be confirmed in implementation).
+- `decodeAudioData` runs on the main thread; `workerClient.ts` copies the channel arrays (`.slice()`) before transferring them to the Worker so the main thread's `AudioBuffer` remains intact for playback.
+- Mono sources are converted to stereo by reusing the single channel view for both `left` and `right` (`src/audio/processing/decode.ts`).
 - Encoder delay/padding handling and decoder numerics may differ between browsers, and some browsers perturb the decoded samples between sessions (measured in Brave); the resulting analysis differences are accepted, and identity is unaffected (ADR 0009).
 - `crypto.subtle` (used for the file hash) requires a secure context (HTTPS or localhost).
 - `decodeAudioData` detaches its input buffer, so the file must be hashed before decoding (or copied).
 - Measured on a desktop (Brave, 10-minute synthetic track): decode about 0.75 to 1.3 s; canonical PCM 202 MiB; process memory growth about 560 to 600 MiB. Mobile not yet measured.
-- Little-endian byte order must be asserted at runtime; big-endian platforms are unsupported.
+- Little-endian byte order is assumed (big-endian platforms are unsupported; no runtime endianness assertion is currently implemented).
 
 ---
 
@@ -233,11 +234,11 @@ The client receives the original m4a/AAC audio file (or an MP3 fallback) from th
 
 ## Context
 
-Sonora needs reactive features (RMS, bands, spectrum, transients), rhythmic data (BPM, beats), and practical structural estimates with confidence. Cross-browser determinism of the analysis is not required.
+Sonora needs reactive features (RMS, bands, spectrum, transients), and eventually rhythmic data (BPM, beats) and practical structural estimates with confidence. Cross-browser determinism of the analysis is not required.
 
 ## Decision
 
-**Implement the analysis pipeline in TypeScript** (STFT with a small FFT, band energies, spectral-flux onsets, tempo estimation, dynamic-programming beat tracking, energy/spectral novelty for structure). No analysis library is adopted initially.
+**Implement the analysis pipeline in TypeScript** without adopting an external analysis library. Currently implemented in the shared pipeline (`src/audio/analysis/analyze.ts`, `src/audio/intelligence/timeline.ts`): STFT with a small FFT producing 5 continuous 100 Hz tracks (`energy`, `bass`, `mid`, `high`, `flux`). Tempo estimation and dynamic-programming beat tracking (Ellis 2007) are currently implemented scenario-locally in `src/scenarios/voxel/beats.ts`; shared rhythmic and structural novelty extraction remain future work.
 
 ## Rationale
 
@@ -247,8 +248,8 @@ Sonora needs reactive features (RMS, bands, spectrum, transients), rhythmic data
 
 ## Consequences
 
-- Beat-tracking and structure quality must be validated with a short spike on a varied set of tracks before the pipeline is considered final.
-- If the spike fails systematically, a library such as Essentia.js (WASM; license and ADR 0001 implications to be verified) may be proposed, but would require a new explicit approval.
+- Shared beat-tracking and structural novelty remain to be promoted/validated on a varied set of tracks before expanding the shared `Timeline` contract.
+- If shared rhythmic/structural analysis fails systematically, a library such as Essentia.js (WASM; license and ADR 0001 implications to be verified) may be proposed, but would require a new explicit approval.
 - No quantization of outputs for cross-browser stability is required.
 
 ---
@@ -265,25 +266,25 @@ The browser cannot fetch YouTube audio directly: YouTube pages and media servers
 
 ## Decision
 
-- **Extractor:** yt-dlp, a third-party executable invoked as a subprocess behind the replaceable source adapter.
-- **Runtime:** Node.js + TypeScript (consistent with ADR 0001), allowing HTTP contract types to be shared with the frontend.
-- **Format:** deliver the original m4a/AAC stream without re-encoding; ffmpeg is used only as a fallback conversion when no m4a stream exists.
-- **State:** asynchronous jobs identified by `job_id`, held in memory only; temporary files are deleted after the first completed download, with a safety TTL and cleanup at startup.
+- **Extractor:** yt-dlp, a third-party executable invoked as a subprocess behind the replaceable source adapter (`server/ytdlp.ts`).
+- **Runtime:** Node.js `>=24` + TypeScript (consistent with ADR 0001), using only Node built-ins (`node:http`, no runtime npm dependencies, no build step) and sharing HTTP contract types (`shared/contract.ts`, `shared/youtubeUrl.ts`) with the frontend.
+- **Format:** deliver the `m4a` audio stream (`-f ba[ext=m4a]`) without re-encoding; no `ffmpeg` or MP3 fallback is installed or invoked in the backend (`ffmpeg` is used only in the local dev tool `tools/track-preview.ts`).
+- **State:** asynchronous jobs identified by `job_id`, held in memory only; temporary files are deleted after the first completed download, with a safety TTL and cleanup at startup. Operational egress counters are persisted to a local state file (`STATE_FILE`, `/tmp/sonora-state.json` by default).
 
 ## Rationale
 
 - yt-dlp is the most actively maintained extractor and is corrected quickly when YouTube changes.
 - Keeping the backend in TypeScript avoids a second application language.
-- Skipping conversion removes the ffmpeg dependency from the common path and avoids a second lossy encoding step.
-- In-memory job state matches the no-persistence rule.
+- Skipping conversion removes the ffmpeg dependency from the backend and avoids a second lossy encoding step.
+- In-memory job state matches the no-music-persistence rule.
 
 ## Consequences
 
 - yt-dlp must be kept up to date; extractor breakage and datacenter-IP blocking are accepted operational risks.
-- Operational viability must be validated by the feasibility spike in `TECHNICAL_ARCHITECTURE.md` Section 5.1 before the backend is built.
+- Datacenter-IP blocking on Cloud Run was hit in production and addressed by ADR 0012; yt-dlp remains active for local development and when `RAPIDAPI_KEY` is unset.
 - Hosting requirements are long-running processes, an installable yt-dlp, and temporary disk; the provider is chosen in ADR 0011.
 - Restarting the service loses in-flight jobs.
-- Operational limit values (TTL, concurrency, file size, timeout) are starting points to be calibrated, not decisions.
+- Operational limit values (TTL, concurrency, file size, timeout) are configurable via environment variables in `server/config.ts`.
 
 ---
 
@@ -291,14 +292,14 @@ The browser cannot fetch YouTube audio directly: YouTube pages and media servers
 
 - **Status:** DECIDED
 - **Decision date:** 2026-11-15
-- **Amends:** ADR 0006, `PRODUCT_SPEC.md` Sections 6.1 and 6.3 to 6.6.
+- **Amends:** ADR 0006, `docs/PRODUCT_SPEC.md` Sections 6.1 and 6.3 to 6.6.
 
 ## Context
 
 The identity was defined as SHA-256 over canonical PCM produced by `decodeAudioData`. The acquisition spike measured, for the same m4a file:
 
 - Edge: decoded samples bit-identical across separate sessions.
-- Brave: decoded samples differ in about 99.65% of values between sessions (maximum absolute difference 1.7e-4, RMS difference 3.4e-5, about 76 dB below the signal RMS of 0.214). The PCM hash therefore changes at every session, which breaks same-environment reproducibility (`PRODUCT_SPEC.md` Section 6.6). The cause is probably a browser privacy feature that perturbs Web Audio output; this was not confirmed.
+- Brave: decoded samples differ in about 99.65% of values between sessions (maximum absolute difference 1.7e-4, RMS difference 3.4e-5, about 76 dB below the signal RMS of 0.214). The PCM hash therefore changes at every session, which breaks same-environment reproducibility (`docs/PRODUCT_SPEC.md` Section 6.6). The cause is probably a browser privacy feature that perturbs Web Audio output; this was not confirmed.
 - The m4a file bytes were identical across repeated downloads of 3 videos with the same yt-dlp version.
 
 ## Decision
@@ -313,10 +314,10 @@ The identity was defined as SHA-256 over canonical PCM produced by `decodeAudioD
 
 ## Consequences
 
-- The identity is only as stable as the acquired bytes. yt-dlp applies a container fixup (`FixupM4a`); a different yt-dlp version or a changed source stream may change the bytes. The yt-dlp version should be recorded or pinned.
-- Container and metadata bytes are part of the identity. The MP3 fallback has its own identity.
+- The identity is only as stable as the acquired bytes. yt-dlp applies a container fixup (`FixupM4a`), and different RapidAPI providers (ADR 0012) deliver different containers or re-encoded streams; a different extractor or provider may produce different bytes for the same video.
+- Container and metadata bytes are part of the identity.
 - Stability of the bytes over days and from other IPs or hosts has not been verified (3 videos, one machine, one day).
-- Analysis still runs on decoded PCM, which may vary slightly in browsers that perturb it. The effect on analysis output is not measured and must be checked in the analysis spike (ADR 0007).
+- Analysis still runs on decoded PCM, which may vary slightly in browsers that perturb it. The effect on analysis output is not measured and remains accepted.
 - The product's "preserve silence" and "same canonical audio" rules now apply to the delivered file as a whole.
 
 ---
@@ -332,7 +333,7 @@ Every submitted URL triggered a full backend download, even for a video already 
 
 ## Decision
 
-The client stores the delivered audio bytes in IndexedDB, keyed by YouTube video id, with a 500 MB limit and least-recently-used eviction. The backend stays stateless. No new dependency is used (native IndexedDB API).
+The client stores the delivered audio bytes in IndexedDB (`sonora-audio-cache`), keyed by YouTube video id, with a 500 MB limit and least-recently-used eviction. The backend stores no music data. No new dependency is used (native IndexedDB API).
 
 ## Rationale
 
@@ -344,7 +345,7 @@ The client stores the delivered audio bytes in IndexedDB, keyed by YouTube video
 
 - Cache is per browser and can be cleared by the browser or the user; a failure is just a miss.
 - The audio identity is still computed from the bytes on each execution; cached bytes make it stable for that browser.
-- Catalog, history, and identity/analysis caches remain prohibited.
+- Catalog, history, and identity/analysis caches remain prohibited. (Non-music UI preferences such as `localStorage` volume in `src/App.tsx` and ephemeral server operational egress counters are outside the music-data restriction.)
 - No UI to inspect or clear the cache yet (not in scope).
 
 ---
@@ -353,7 +354,7 @@ The client stores the delivered audio bytes in IndexedDB, keyed by YouTube video
 
 - **Status:** DECIDED
 - **Decision date:** 2026-11-16
-- **Resolves:** the OPEN hosting provider in `TECHNICAL_ARCHITECTURE.md` Section 5.1 and ADR 0008.
+- **Resolves:** the OPEN hosting provider in `docs/TECHNICAL_ARCHITECTURE.md` Section 5.1 and ADR 0008.
 
 ## Context
 
@@ -362,8 +363,8 @@ The project owner chose to host the backend on Google Cloud Run within the free 
 ## Decision
 
 - Frontend: `vite build` output published to GitHub Pages (`.github/workflows/deploy-frontend.yml`), served under `/<repo-lowercase>/` (`BASE_PATH`). The workflow lowercases the repository name because GitHub Pages normalizes project-site paths that way. The backend origin is injected at build time as `VITE_API_BASE_URL` from the `BACKEND_URL` repository variable; empty means same origin (development proxy).
-- Backend: Docker image built by Cloud Build and deployed to Cloud Run in `us-central1`, `max-instances=1` (`.github/workflows/deploy-backend.yml`). Authentication uses Workload Identity Federation, with no stored keys. `ALLOWED_ORIGIN` restricts browser reads (CORS) to the Pages origin.
-- Each workflow runs only when its side changes (path filters). Free-tier guards are in `deploy/gcp-free-tier-guards.sh`. Operational details are in `DEPLOYMENT.md`.
+- Backend: Docker image built by Cloud Build and deployed to Cloud Run in `vars.GCP_REGION` (e.g. `us-central1`), `max-instances=1` (`.github/workflows/deploy-backend.yml`). Authentication uses Workload Identity Federation, with no stored keys. `ALLOWED_ORIGIN` restricts browser reads (CORS) to the Pages origin.
+- Each workflow runs only when its side changes (path filters). Free-tier guards are in `deploy/gcp-free-tier-guards.sh`. Operational details are in `docs/DEPLOYMENT.md`.
 
 ## Rationale
 
@@ -373,8 +374,8 @@ The project owner chose to host the backend on Google Cloud Run within the free 
 ## Consequences
 
 - Cross-origin calls depend on CORS and on `ALLOWED_ORIGIN` matching the Pages origin.
-- Cloud Run throttles CPU outside requests and keeps `/tmp` in memory: background yt-dlp work and the egress counter (reset on cold start) still need validation.
-- yt-dlp on a datacenter IP remains unvalidated (ADR 0008). Update: it is blocked (see ADR 0012).
+- Cloud Run throttles CPU outside requests and keeps `/tmp` in memory: background acquisition jobs (RapidAPI in production, or yt-dlp if `RAPIDAPI_KEY` is unset) may stall between polls, and daily/monthly egress counters reset on cold start.
+- yt-dlp on a datacenter IP is blocked by YouTube (see ADR 0012).
 
 ---
 
@@ -386,38 +387,38 @@ The project owner chose to host the backend on Google Cloud Run within the free 
 
 ## Context
 
-On Cloud Run, YouTube rejects yt-dlp with its bot check ("Sign in to confirm you're not a bot"), so every job fails with `BLOCKED`. The project owner ruled out a residential host, PO-token providers, paid proxies, account cookies, and file upload, and chose the RapidAPI API "YouTube Audio Downloader & Converter" (provider `nbdy0`, host `api-youtubemp3.paulius.pro`) on its free plan. The project is expected to run only a few times a year.
+On Cloud Run, YouTube rejects yt-dlp with its bot check ("Sign in to confirm you're not a bot"), so every job fails with `BLOCKED`. The project owner ruled out a residential host, PO-token providers, paid proxies, account cookies, and file upload, and adopted third-party RapidAPI audio extraction APIs on their free plans. The project is expected to run only a few times a year.
 
 ## Decision
 
-- When `RAPIDAPI_KEY` is set, the backend acquires audio through `server/rapidapi.ts` instead of yt-dlp: `POST /api/v2/jobs` (`format=m4a`, `quality=128`, `Idempotency-Key` = Sonora job id), long-poll `GET /api/v2/jobs/{id}?waitSeconds=25`, then stream `GET /api/v2/jobs/{id}/download` to the temp dir. The rest of the pipeline (Sonora jobs, limits, delivery, HTTP contract) is unchanged.
-- **Providers, in priority order** (owner's choice, 2026-11-16):
-  1. "YouTube MP3 M4A Converter" (`server/ytMp3M4a.ts`, added 2026-11-16 at the owner's request after the two others failed: quota exhausted and `SERVICE_TEMPORARILY_UNAVAILABLE`): `GET /audio?id=<videoId>` returns JSON with `lengthSeconds`, `isLiveContent` and `linkDownload`, a plain URL that serves the m4a (observed: AAC 128 kbps, duration matching the video). The provider's documented `/download` and `/stream` endpoints did not work when tested; `/audio` did, so it is undocumented and may change. Free plan: 100 requests per month (observed in the response headers).
-  2. "YouTube to MP3 Converter API" (GatiMan, `server/ytToMp3.ts`): `POST /output.php` with multipart `url` returns JSON `medias[]` with relay links to YouTube's own streams; the m4a/AAC audio (YouTube format 140, the stream yt-dlp downloads) is picked and fetched from the relay. Free plan: 4 requests per month (observed in the response headers).
-  3. "YouTube Audio Downloader & Converter" (nbdy0, `server/rapidapi.ts`): the job API described above.
-- **Fallback chain** (`server/sources.ts`): the backend tries the configured providers in priority order (`PROVIDERS` in `server/jobs.ts`). Provider failures (generic, quota, blocked) move to the next provider; outcomes about the video itself (unavailable, live, too long, too large) stop the chain. One RapidAPI key is shared by all providers. The job timeout covers the whole chain.
+- When `RAPIDAPI_KEY` is set, the backend acquires audio through a prioritized chain of RapidAPI adapters (`downloadWithFallback` in `server/sources.ts`, ordered by `PROVIDERS` in `server/jobs.ts`) instead of yt-dlp. The rest of the pipeline (Sonora jobs, limits, delivery, HTTP contract) is unchanged.
+- **Providers, in priority order** (`server/jobs.ts`):
+  1. "YouTube MP3 M4A Converter" (`server/ytMp3M4a.ts`): `GET /audio?id=<videoId>` returns JSON with `lengthSeconds`, `isLiveContent` and `linkDownload`, a plain URL that serves the m4a (observed: AAC 128 kbps, duration matching the video). The provider's documented `/download` and `/stream` endpoints did not work when tested; `/audio` did, so it is undocumented and may change. Free plan: 100 requests per month (observed in response headers).
+  2. "YouTube to MP3 Converter API" (GatiMan, `server/ytToMp3.ts`): `POST /output.php` with multipart `url` returns JSON `medias[]` with relay links to YouTube's own streams; the m4a/AAC audio (YouTube format 140, the stream yt-dlp downloads) is picked and fetched from the relay. Free plan: 4 requests per month (observed in response headers).
+  3. "YouTube Audio Downloader & Converter" (nbdy0, `server/rapidapi.ts`, host `api-youtubemp3.paulius.pro`, overridable via `RAPIDAPI_HOST`): `POST /api/v2/jobs` (`format=m4a`, `quality=128`, fresh `Idempotency-Key` via `randomUUID()` per attempt), long-poll `GET /api/v2/jobs/{id}?waitSeconds=25`, then stream `GET /api/v2/jobs/{id}/download` to the temp dir. Free plan: 25 conversions and 300 requests per month (hard limits).
+- **Fallback chain** (`server/sources.ts`): provider failures (generic, quota, blocked) move to the next provider; outcomes about the video itself (unavailable, live, too long, too large) stop the chain. One RapidAPI key is shared by all providers. The job timeout covers the whole chain.
 - The key is stored in GCP Secret Manager (`rapidapi-key`) and exposed to Cloud Run as `RAPIDAPI_KEY`. It never passes through GitHub and is never sent to the frontend.
-- Local development uses yt-dlp (no key set, residential IP); only the Cloud Run deployment uses the API.
-- Provider errors map to existing codes: 413 `TOO_LONG`, 422 `UNAVAILABLE`, 429 `QUOTA_EXCEEDED`, others `DOWNLOAD_FAILED`, including the provider's job error `SERVICE_TEMPORARILY_UNAVAILABLE` (retried with a new idempotency key, because the provider returns the original failed job for a repeated key; failed provider jobs did not spend a conversion when observed).
+- Local development uses yt-dlp (no key set, residential IP); only the Cloud Run deployment uses the API chain.
+- Provider errors map to existing codes: 413 `TOO_LONG`, 422 `UNAVAILABLE`, 429 `QUOTA_EXCEEDED`, others `DOWNLOAD_FAILED`, including provider #3's job error `SERVICE_TEMPORARILY_UNAVAILABLE` (retried with a fresh `randomUUID()` idempotency key, because the provider returns the original failed job for a repeated key; failed provider jobs did not spend a conversion when observed).
 
 ## Rationale
 
-- The provider downloads from its own infrastructure and hosts the result, so the YouTube block on the Cloud Run IP no longer applies, and the file is fetched from the provider (not from a YouTube URL bound to the provider's IP).
-- The free plan's limits are hard limits, so it cannot generate charges.
-- The change is confined to the source adapter, as ADR 0008 intended.
+- Providers download from their own infrastructure and host/relay the result, so the YouTube block on the Cloud Run IP no longer applies, and the file is fetched from the provider (not from a YouTube URL bound to the provider's IP).
+- The free plans' limits are hard limits, so they cannot generate charges.
+- The change is confined to the source adapter layer, as ADR 0008 intended.
 
 ## Consequences
 
-- The first provider delivers YouTube's stream as is, but in its DASH container (no `FixupM4a` as yt-dlp applies), so its bytes, and the identity, differ from a yt-dlp download of the same video; Edge decodes it. The second provider's file is re-encoded (AAC 128 kbps in m4a), not YouTube's original stream. Identity stays the SHA-256 of the delivered bytes (ADR 0009); the same video may hash differently from a yt-dlp download, and across provider runs if its encoding is not stable (not verified). The project owner accepted this.
-- The video URL is sent to a third party. The provider's error codes and long-term availability are not guaranteed; job-error classification is a best guess.
-- The first provider's relay is run by unknown third parties (a Cloudflare Worker in front of another proxy service). Free plans: 4 requests per month (first provider) and 25 conversions / 300 requests per month (second). The local audio cache (ADR 0010) avoids spending conversions on repeated videos.
-- Processing third-party content through this service is outside YouTube's Terms of Service, as with yt-dlp.
+- Provider #1 (`ytMp3M4a`) and provider #3 (`audioDownloaderConverter`) deliver re-encoded AAC 128 kbps in m4a; provider #2 (`ytToMp3`) delivers YouTube's format 140 stream in its DASH container (without yt-dlp's `FixupM4a`). Identity stays the SHA-256 of the delivered bytes (ADR 0009), so the same video may hash differently across providers or compared to a yt-dlp download. The project owner accepted this.
+- The video URL is sent to third parties. Provider error codes and long-term availability are not guaranteed; job-error classification is a best guess.
+- Provider #2's relay is run by unknown third parties (a Cloudflare Worker in front of another proxy service). Free plans: 100 req/mo (#1), 4 req/mo (#2), and 25 conversions / 300 req/mo (#3). The local audio cache (ADR 0010) avoids spending quota on repeated videos.
+- Processing third-party content through these services is outside YouTube's Terms of Service, as with yt-dlp.
 
 ---
 
 ## Related project documents
 
 - `AGENTS.md` — agent working rules and documentation authority.
-- `PRODUCT_SPEC.md` — product behavior and MVP requirements.
-- `TECHNICAL_ARCHITECTURE.md` — system boundaries, data flow, execution strategy, and unresolved architecture questions.
-- `DEPLOYMENT.md` — hosting, CI/CD workflows, and operations.
+- `docs/PRODUCT_SPEC.md` — product behavior and MVP requirements.
+- `docs/TECHNICAL_ARCHITECTURE.md` — system boundaries, data flow, execution strategy, and unresolved architecture questions.
+- `docs/DEPLOYMENT.md` — hosting, CI/CD workflows, and operations.

@@ -10,7 +10,7 @@
 
 ## 1. Architectural goals
 
-The architecture must support the product requirements in `PRODUCT_SPEC.md`, especially:
+The architecture must support the product requirements in `docs/PRODUCT_SPEC.md`, especially:
 
 - Deterministic generation and arbitrary-time reconstruction.
 - Separation between generic music analysis and scenario-specific visual interpretation.
@@ -20,13 +20,13 @@ The architecture must support the product requirements in `PRODUCT_SPEC.md`, esp
 - Manageable memory and CPU/GPU use.
 - A simple MVP implementation that prioritizes user experience and avoids unnecessary infrastructure.
 
-**DECIDED** — Audio analysis, music intelligence, procedural world generation, and 3D rendering execute on the user's device. A narrowly scoped Sonora-owned auxiliary backend is approved for source acquisition and delivery only: it may acquire the YouTube media, convert it, temporarily store it, and deliver the resulting file. It must not perform the client-side workloads listed above.
+**DECIDED** — Audio analysis, music intelligence, procedural world generation, and 3D rendering execute on the user's device. A narrowly scoped Sonora-owned auxiliary backend is approved for source acquisition and delivery only: it acquires the YouTube media, temporarily holds it on disk for delivery, and streams the resulting `m4a` file. It must not perform the client-side workloads listed above.
 
-**DECIDED — Acquisition direction (experimental MVP)** — Use a backend-assisted, asynchronous acquisition flow based on non-official YouTube media extraction for this personal, unpublished, non-commercial prototype. This does not establish platform approval, legal clearance, or long-term reliability. The extractor is yt-dlp (Section 5.1, ADR 0008); its operational viability remains open and must be validated by a spike. Keep the acquisition adapter replaceable and the architecture agnostic of hosting provider.
+**DECIDED — Acquisition mechanism (experimental MVP)** — Use a backend-assisted, asynchronous acquisition flow based on non-official YouTube media extraction for this personal, unpublished, non-commercial prototype. This does not establish platform approval, legal clearance, or long-term reliability. Production uses a prioritized 3-provider RapidAPI fallback chain when `RAPIDAPI_KEY` is set (ADR 0012); local development uses `yt-dlp` (ADR 0008). Keep the acquisition adapter replaceable and the architecture agnostic of hosting provider.
 
-**DECIDED** — The initial MVP includes three distinct visual scenarios based on the approved concept-art directions. They must share generic infrastructure for audio analysis, world identity, procedural generation, camera/experience orchestration, and rendering, while retaining scenario-specific composition and musical interpretation.
+**DECIDED** — The MVP targets three distinct visual scenarios based on the approved concept-art directions; two are currently shipped (`synthwave` v17 and `voxel-dreamscape` v35) and `Cybernetic Corridor` is pending. They share generic infrastructure for audio analysis, world identity, procedural generation, camera/experience orchestration, and rendering, while retaining scenario-specific composition and musical interpretation.
 
-**DECIDED** — The MVP must not introduce a music catalog, playback history, or a persistent identity cache. Music processing and its derived data are temporary and limited to the current execution. The only persisted music data is the client-side audio file cache (ADR 0010).
+**DECIDED** — The MVP must not introduce a music catalog, playback history, or a persistent identity cache. Music processing and its derived data are temporary and limited to the current execution. The only persisted music data is the client-side audio file cache (ADR 0010). Non-music UI preferences (`localStorage` `sonora.volume`) and operational server egress counters (`STATE_FILE`) are outside this restriction.
 
 Prefer clear module boundaries and deterministic data flow over premature abstraction.
 
@@ -179,7 +179,7 @@ These are approved initial direction/operating parameters, subject to validation
 
 **DECIDED — No persistent music data, except the local audio cache**
 - The application must not persistently store source URLs, audio identities, fingerprints, analysis results, or music-related history. Audio files are persisted only in the client audio cache below.
-- This restriction applies to both the client and the auxiliary backend; the backend persists nothing.
+- This restriction applies to both the client and the auxiliary backend; the backend persists no music data (it only writes operational egress counters to `STATE_FILE`, `/tmp/sonora-state.json` by default, which is ephemeral on Cloud Run).
 - **Local audio cache (ADR 0010):** `src/audio/sources/audioCache.ts` stores the delivered audio bytes in IndexedDB keyed by YouTube video id (extracted by `shared/youtubeUrl.ts`), limit 500 MB with least-recently-used eviction. `acquireAudio` in `backendSource.ts` checks it before calling the backend and stores the result after a download. Cache errors are treated as a miss. Nothing else (identity, PCM, analysis) is cached.
 - The backend may temporarily hold the acquired audio file only as required to complete the current acquisition and delivery job.
 - Temporary data must be discarded after its operational purpose is fulfilled.
@@ -187,11 +187,11 @@ These are approved initial direction/operating parameters, subject to validation
 - World identity must be recalculated for every new execution.
 - No persistent cache, catalog, history, or URL-to-identity mapping should be implemented to force identity continuity between executions.
 
-**DECIDED — HTTP contract (initial, implemented in `shared/contract.ts`)**
-- `POST /api/jobs` with `{url}` returns `202 {jobId}`; errors return `{errorCode}` (`INVALID_URL` 400, `RATE_LIMITED` 429, `BUSY` 503).
+**DECIDED — HTTP contract (implemented in `shared/contract.ts`)**
+- `POST /api/jobs` with `{url}` returns `202 {jobId}`; errors return `{errorCode}` (`INVALID_URL` 400, `RATE_LIMITED` 429, `BUSY` 503, `BLOCKED` 503, `QUOTA_EXCEEDED` 503).
 - `GET /api/jobs/:id` returns `{jobId, status, errorCode?}` with `status` in `queued | fetching_metadata | downloading | ready | failed`.
 - `GET /api/jobs/:id/audio` returns the m4a (`audio/mp4`) once ready; the file and the job are deleted after the first complete download (later requests return 404).
-- Error codes: `INVALID_URL, UNAVAILABLE, LIVE, TOO_LONG, TOO_LARGE, BLOCKED, TIMEOUT, DOWNLOAD_FAILED, BUSY, RATE_LIMITED, NOT_FOUND`. The frontend maps them to one non-technical sentence each. The backend keeps no URL after the job runs and logs no media data (extractor diagnostics only with `SONORA_DEBUG=1`).
+- Error codes (`shared/contract.ts`): `INVALID_URL, UNAVAILABLE, LIVE, TOO_LONG, TOO_LARGE, BLOCKED, TIMEOUT, DOWNLOAD_FAILED, BUSY, RATE_LIMITED, QUOTA_EXCEEDED, NOT_FOUND`. The frontend maps them to one non-technical sentence each. The backend keeps no URL after the job runs and logs no media data (extractor diagnostics only with `SONORA_DEBUG=1`).
 - The frontend polls every 700 ms, retries only network failures (3 times), and gives up after 150 s (initial values).
 - The backend retries a job's metadata and download steps (`DOWNLOAD_RETRIES`, 1 extra attempt after 1.5 s) only for the generic failure `DOWNLOAD_FAILED`, inside the job timeout. Unavailable, live, too long, too large, blocked and timeout are definitive and never retried (`server/retry.ts`). Added after a single unexplained failure in the first manual test.
 - Operating values are configurable starting points, not decisions; the current defaults are in `server/config.ts`: concurrency 1, queue 3, job timeout 90 s, ready TTL 180 s, max file 16 MiB, 120 requests per minute per client (any endpoint, polling included). Abuse protection also limits jobs per client (3 per minute, 10 per hour, 25 per day, 1 active), 30 jobs per hour globally, and egress (40 MB per day, 600 MB per month, kept in a state file), and pauses a blocked source with a circuit breaker (2 blocks, 30 min). Rate limiting uses the last `X-Forwarded-For` entry when `TRUST_PROXY=1` (set in the Docker image); its behavior behind the Cloud Run proxy is not yet verified.
@@ -228,21 +228,13 @@ The canonical PCM representation must use the following configuration:
 | Parameter | Definition |
 |---|---|
 | Sample rate | 44,100 Hz |
-| Channels | Stereo (2 channels) |
+| Channels | Stereo (2 channels; mono reuses the single channel view) |
 | Sample format | Float32 |
-| Channel organization | Interleaved |
+| Channel organization | Planar (two separate Float32 channels, non-interleaved) |
 | Byte order | Little-endian |
 | Volume normalization | None |
 
-Interleaved channel order:
-
-```text
-L0, R0, L1, R1, L2, R2, ...
-```
-
-The canonical PCM is the input of analysis and playback. It is not hashed; the audio identity is the SHA-256 of the delivered file bytes (Section 7.2, ADR 0009).
-
-**DECIDED** — The decoded audio is kept as two separate Float32 channels (not interleaved), avoiding a copy of about 202 MiB for a 10-minute track. A mono source is represented by the same channel twice. Interleaving, if ever needed, is a consumer-side conversion.
+The canonical PCM is the input of analysis and playback. It is not hashed; the audio identity is the SHA-256 of the delivered file bytes (Section 7.2, ADR 0009). Keeping two separate Float32 channels avoids a ~202 MiB interleave copy for a 10-minute track. Interleaving, if ever needed, is a consumer-side conversion.
 
 No volume normalization should be applied as part of canonicalization. The original amplitude dynamics must be preserved.
 
@@ -253,43 +245,36 @@ No volume normalization should be applied as part of canonicalization. The origi
 - Do not apply automatic silence trimming to the audio.
 - Silence is part of the audio data and of the delivered file, and therefore contributes to the file hash.
 
-**RECOMMENDED** — Keep whole-track analysis and playback-time analysis as distinct processing paths that produce compatible feature representations.
+**RECOMMENDED** — Keep whole-track analysis and any future playback-time analysis as distinct processing paths that produce compatible feature representations.
 
-**DECIDED — Decoding path** (see ADR 0006) — Hash the delivered file bytes with `crypto.subtle` (before decoding, because `decodeAudioData` detaches its input buffer), then decode with the Web Audio API (`decodeAudioData` on a 44,100 Hz `OfflineAudioContext`) and build the canonical PCM as two separate Float32 channels. Decoding runs on the main thread; the PCM is then transferred to the Worker (ADR 0006, amended by ADR 0009). Cross-browser identical output is not required. Mono sources are duplicated to stereo (assumption to confirm).
+**DECIDED — Decoding path** (see ADR 0006) — Hash the delivered file bytes with `crypto.subtle` (before decoding, because `decodeAudioData` detaches its input buffer), then decode with the Web Audio API (`decodeAudioData` on a 44,100 Hz `OfflineAudioContext`) and build the canonical PCM as two separate Float32 channels (mono reuses the single channel view for both `left` and `right`). Decoding runs on the main thread; `workerClient.ts` copies the channel arrays (`.slice()`) before transferring them to the Worker so the main thread's `AudioBuffer` remains intact for playback (ADR 0006, amended by ADR 0009). Cross-browser identical output is not required.
 
 **OPEN**
-- Exact feature extraction data structures.
+- Exact future discrete-event schemas beyond the current 5 continuous tracks.
 
-The canonical PCM format defines the target representation, but it does not guarantee that every browser decoder or resampling implementation will produce identical samples from every source; some browsers perturb the output between sessions (measured in Brave). Because the identity is taken from the file bytes, these differences no longer affect the identity or seed, but may slightly affect the analysis. The effect on analysis output remains to be measured once the analysis exists.
+The canonical PCM format defines the target representation, but it does not guarantee that every browser decoder or resampling implementation will produce identical samples from every source; some browsers perturb the output between sessions (measured in Brave). Because the identity is taken from the file bytes, these differences no longer affect the identity or seed, but may slightly affect the analysis.
 
 ### 5.3 Music Intelligence Engine
 
-Responsibilities:
-- Estimate or derive BPM and beat positions.
-- Identify beats, measures, and subdivisions where reliable.
-- Detect sections, transitions, pauses, tension, calm, and climactic events.
-- Combine low-level signal features with higher-level musical interpretation.
-- Produce a timestamped musical timeline that scenarios can consume.
+Responsibilities (target vs. current implementation):
+- **Currently implemented (`src/audio/analysis/analyze.ts`, `src/audio/intelligence/timeline.ts`):** extract 5 continuous 100 Hz reactive tracks (`energy`, `bass`, `mid`, `high`, `flux`) and expose them via an immutable `Timeline` evaluated statelessly by time (`Timeline.evaluate(t)`), plus `musicEndS`.
+- **Currently scenario-local (pending validation/promotion):** tempo estimation and DP beat tracking (`src/scenarios/voxel/beats.ts`) and intensity-tier scheduling (`src/scenarios/voxel/schedule.ts`).
+- **Planned shared capabilities (not yet in `src/audio/intelligence/`):** shared BPM/beat events, measures/subdivisions, structural sections/transitions/pauses/climaxes, and explicit 0..1 confidence values.
 
-**DECIDED** — The MVP analysis scope includes reactive signal features (amplitude/RMS or energy, spectrum/frequency bands, and transients), rhythmic features (BPM/beat positions, measures and subdivisions where reliable), and structural/interpretive estimates (sections, transitions, pauses, tension/calm, and climactic changes where technically feasible). Semantic certainty is not required for labels such as verse or chorus; uncertain inferences must not be treated as guaranteed facts.
-
-**DECIDED — Analysis implementation** (see ADR 0007) — The analysis pipeline is implemented in-house in TypeScript, with a validation spike on varied tracks for beat tracking and structure. Cross-browser determinism of analysis output is not required; same-environment reproducibility is.
+**DECIDED — Analysis implementation** (see ADR 0007) — The analysis pipeline is implemented in-house in TypeScript. Cross-browser determinism of analysis output is not required; same-environment reproducibility is.
 
 **OPEN**
-- Exact confidence computation per detection (the representation is decided in Section 6; graceful degradation behavior is decided in `PRODUCT_SPEC.md` Section 2.4).
+- Exact confidence computation and event schemas when rhythmic/structural analysis is promoted to the shared `Timeline`.
 
 ## 6. Musical timeline and deterministic evaluation
 
-**DECIDED** — Pre-analysis should provide stable information for major visual decisions. Real-time analysis complements it but must not be the only driver of major geometry.
+**DECIDED** — Whole-track pre-analysis provides the deterministic musical timeline (`Timeline`) that drives both major visual structure and reactive per-frame details. No real-time `AnalyserNode` playback analysis is currently implemented; if added in the future, it may only influence small reactive details and must never be the sole driver of major geometry or structural identity.
 
-**DECIDED** — Real-time analysis may influence smaller reactive visual variations, such as intensity, brightness, particle behavior, and other local effects. It must not arbitrarily change the structural identity or major geometry of the world.
+**DECIDED — Timeline model**
+- **Currently implemented (`src/audio/intelligence/timeline.ts`):** 5 continuous feature tracks sampled at 100 Hz (`energy`, `bass`, `mid`, `high`, `flux`, each `Float32Array`, linearly interpolated by `Timeline.evaluate(t)`) plus `duration` and `musicEndS`.
+- **Planned hybrid extension (not yet implemented in shared `Timeline`):** discrete typed events ordered by time (beats, sections, transitions, climaxes, pauses) and 0..1 confidence indicators.
 
-**DECIDED — Timeline model (hybrid)** — The musical timeline combines:
-- **Continuous feature tracks** sampled at a fixed rate (initial value 100 Hz, adjustable after profiling/spike): energy/RMS, frequency bands, spectral flux, and derived tension/intensity curves.
-- **Discrete typed events** ordered by time and queried by binary search: beats (with bar and position in bar when reliable), sections, transitions, climaxes, pauses.
-- **Confidence** values (0 to 1) on events and derived curves, plus global confidence indicators (for example tempo and beat-grid confidence), so scenarios can degrade gracefully.
-
-The timeline is produced once by the pre-analysis, is immutable afterwards, and is evaluated statelessly by time. Playback-time analysis (for example via an `AnalyserNode`) is separate and may only drive small reactive details, never structure.
+The timeline is produced once by the pre-analysis, is immutable afterwards, and is evaluated statelessly by time.
 
 The system should support evaluation such as:
 
@@ -346,19 +331,12 @@ The MVP does not need to recognize that two different audio files are alternate 
 The canonical PCM representation (the input of analysis and playback, not hashed) is:
 
 - Sample rate: 44,100 Hz.
-- Channel layout: stereo.
-- Channel order: left followed by right.
+- Channel layout: stereo (mono reuses the single channel view).
 - Sample format: Float32.
-- Organization: interleaved.
+- Organization: planar (two separate Float32 channels, non-interleaved).
 - Byte order: little-endian.
 - Volume normalization: none.
 - Leading and trailing silence: preserved.
-
-The interleaved sample order is:
-
-```text
-L0, R0, L1, R1, L2, R2, ...
-```
 
 The hash is calculated over the delivered file's bytes, not over PCM.
 
@@ -413,7 +391,7 @@ This approach identifies the exact delivered file, including its container and m
 - Continuity uses continuous world-space fields where possible (for example terrain and deformation as `f(x, z, seed)`, not per-segment), so there are no seams by construction. Discrete objects are placed with a margin and belong to the segment containing their origin point, avoiding duplicates and gaps.
 - Transitions between musical sections are smooth interpolations of scenario parameters over time (via `interpret`), not segment swaps.
 - A segment manager maintains a bounded window of `N_ahead` segments ahead and `N_behind` behind (counted in segments). Initial values 4 and 1 are starting points to be calibrated by profiling, not decisions; real look-ahead must cover each scenario's view distance (fog/far plane).
-- Generation is asynchronous, prioritizes the nearest segments, and is cancelled if the segment leaves the window before completing.
+- Generation is asynchronous and prioritizes the nearest segments. The current Worker protocol (`src/world/generation/protocol.ts`) does not implement in-flight `cancel` messages; `SegmentManager` (`src/world/segments/manager.ts`) discards results on the main thread if the segment has already left the window.
 
 **PROPOSED — Optional far-field layer (2026-11-15, implemented for Synthwave Dimension and used by Voxel Dreamscape, awaiting visual approval on a GPU)** — A scenario may opt in to a second, coarse terrain layer through `ScenarioLogic.farField` (`config`: its own segment length and window; `generateSegment`: pure, sampling the same continuous world fields on a coarser and wider grid). The Experience controller runs a second `SegmentManager` for it; Worker requests carry `layer: 'near' | 'far'`, and far segments use the separate seed path `'far-segment'`, so near-segment seeds are unchanged. The scene hands over between the two layers with a complementary screen-space dither inside the area where near segments are always loaded (no seam, no z-fighting), and fades the terrain into the sky's atmosphere (gradient, haze and sun glow, without the sun disc, stars or skyline) before the end of the far window. `ScenarioConfig.viewDistance` sets the camera far plane (default 1500); the near plane is 0.5. Synthwave: far segments of 500 m with a 25 m grid and +-4 km width, 10 ahead (5 km), fog from 750 m to 4.75 km, scenario version 15. Verified by typecheck, unit tests and headless software-rendered screenshots; frame rate on a real GPU is not measured.
 
@@ -423,11 +401,12 @@ This approach identifies the exact delivered file, including its container and m
 
 **PROPOSED — Synthwave skyline v3 and mountain growth (2026-11-16, user-requested, awaiting visual approval on a GPU)** — Scene-only changes (`synthwave/scene.ts`; scenario version stays 17). City: 3 rows of 250 slots (750 slots, about 500 buildings drawn after the empty slots; was 1200), rows 280 m apart and staggered by half a slot, a softer pack toward the centre (`core` 0.3 -> 0.5); buildings about as wide as the slot spacing (centre 48..78 m, sides 70..150 m, depth 55..110 m) so they read as blocks, not sticks, and a height envelope steeper than the presence one (the tallest towers only in the centre, the sides kept low), so the centre reads as the densest part; each building has its own facade shade and back rows take more haze. Windows use larger cells (40 x 34 instead of 30 x 22), anti-aliased edges, and blend into their average glow once a cell drops under a few pixels, so they no longer shimmer. The city still stands on the ground ahead (unchanged), so it stays visible from high up; a fixed-height city anchored to the path's end height was tried and reverted at the user's request, because it sank out of view while the road was far above it. Mountains: the growth window moved from 25..175 m to 150..600 m ahead of the camera with the same eased curve (small start, increasingly fast rise), so at cruise speed the strong rise ends about 2 s ahead and is visible. Verified by typecheck, unit tests and headless SwiftShader screenshots of a synthetic path (ground level and 2.5 km above the end height, plus a 60° side view); GPU frame rate not measured.
 
-**Synthwave Dimension v4 (2026-11-15, user-requested; historical, the scenario is now at version 17):** the scenario version went from 3 to 4. Each mountain now has its own size: a smooth world-space size field (`mountainSize`, seeded from the world seed) scales the final height by 0.6x to 3.6x, skewed so giants are rare and many stay small. Far away, mountains start at a smaller random size (0.25x to 0.5x); a baked per-vertex `startRatio` (start/final) lets the terrain vertex shader grow them to full size as a pure function of the distance to the camera (full size 40 units ahead, start size from 320 units), so there is no per-frame state. The live bass `mountainPulse` still applies on top. Verified by typecheck and unit tests only (determinism, seams and size variation); the shader was not run on a GPU or in a browser, so the visual result, the growth range (`GROW_DONE`/`GROW_START`) and the size ranges (`TERRAIN.startRange`/`finalRange`) are untuned.
+**Synthwave Dimension mountain growth (`synthwave/logic.ts`, `synthwave/scene.ts`, current version 17):** each mountain has a seeded world-space size field (`mountainSize`) scaling final height (`TERRAIN.finalRange`), starting smaller in the distance (`TERRAIN.startRange = [0.45, 0.8]` in `synthwave/logic.ts`) and growing to full size between 150 m and 600 m ahead of the camera (`synthwave/scene.ts`) as a pure function of distance, with the live bass `mountainPulse` applied on top.
 
-**OPEN**
-- Concrete `L` per scenario and coordinate conventions.
-- Final window values after profiling.
+**Implemented segment lengths & windows**
+- Synthwave Dimension: 80 m near segments / 500 m far segments (`src/scenarios/synthwave/logic.ts`).
+- Voxel Dreamscape: 64 m near segments (8 ahead, 2 behind) / 256 m far segments (`src/scenarios/voxel/logic.ts`).
+- Further profiling calibration for mobile devices remains **OPEN**.
 
 ### 8.2 Segment generation
 
@@ -470,9 +449,9 @@ Boundary rules:
 
 - **Terrain (`terrain.ts`):** block columns from seeded Perlin noise: sea level y = 0, continents, hills and mountain ranges (fbm), meandering rivers (the camera-independent channel field `riverField`), lakes where the continent noise is low, and a 4-block-lattice trilinear density for overhangs on high ground. Layers: grass, 3 to 4 dirt, stone; sand on beaches, gravel on beds and patches, coal and iron ore. One biome. All of it is a pure function of the world seed and block coordinates.
 - **Road (`road.ts`):** the per-row profile of the road, cached per 128-row chunk and the single source for both the camera and the segments. Land is cut or embanked next to the road; a river or lake on the road line becomes an arched bridge (oak planks deck, cobblestone beams and pillars, fence rails) with a sine-squared arch of 3 to 7 blocks, or a flat causeway when longer than 120 blocks; an arch rises at most 0.9 layer per row (`ROAD.maxArchRise`), so the deck never skips a step, and its bank margins stop at a cave mouth (scenario version 31, 2026-11-18, user-reported: a river against a mouth used to cut the arch short at the first cave row, dropping the deck and the camera 2-3 blocks in one row), so the arch comes down to the cave floor's level; the cave sections run through a cavern (see below; tunnels were removed in version 6). Light posts every 24 rows alternate sides at |x| = 3. Stairs (scenario version 35, 2026-11-18, user-requested; DECIDED): where the deck climbs or falls one layer, its planks are oak stairs (`B.oakStairsAhead`/`oakStairsBehind`, `Shape.Stairs` in the mesher: a half slab plus a half-depth upper step, high half toward the higher row; `deckStairAt` in `road.ts`), so the step is two half-blocks; the crest and the level stretches stay planks. The camera still follows the continuous arch offset.
-- **Path (`path.ts`):** `createPath(timeline, worldSeed?)` (an optional contract extension; Synthwave ignores the seed). Overworld pace is unchanged (see the decision below); `heightAt`/`slopeAt` follow `bridgeOffsetAt`. Inside a Nether interval the path uses a Synthwave-like descent implemented here (no import from the Synthwave scenario): a slope from -0.55 at the most intense moments to +0.06 at the calmest, followed with a 0.7 s time constant, and a speed bonus on steep drops (still capped at 600 km/h).
+- **Path (`path.ts`):** `createPath(timeline, worldSeed?)` (an optional contract extension; Synthwave ignores the seed). Overworld pace is 40..100 km/h (cruise 63 km/h); `heightAt`/`slopeAt` follow `bridgeOffsetAt`. Inside a Nether interval the path uses a Synthwave-like descent implemented here (no import from the Synthwave scenario): slope from -1.0 at the most intense moments to +0.28 at the calmest, time constants 0.2 s descent / 0.8 s climb, within the same 40..100 km/h speed range.
 - **Schedule (`schedule.ts`, two interval kinds, caves and Nether, read from one section intensity since scenario version 6, 2026-11-17, user-requested; PROPOSED thresholds, to be tuned in review):** a section intensity (`intensityCurves().section`: the same raw intensity as the pace, two centered box passes of 1.5 s half-width, about 3 s; it was the 6 s islands curve, whose wide window opened the Nether many seconds before the climax and closed it many seconds after). Since scenario version 7 (2026-11-17, user-requested) it is scaled over the frames where music plays only (above `SILENCE_LEVEL`), between their 10th and 98th percentile (`SECTION_SCALE`), so 0 is the calmest part of the music and 1 its most intense; before, a near-silent intro pulled the scale down and medium passages already read as intense. It is read with hysteresis at two levels, matching the user-requested split (below 50% open road, 50..69% caves, 70..100% Nether): caves (enter above 0.52, leave below 0.48; gaps of open road under 5 s are merged, caves under 5 s dropped, none before 3 s) and Nether (enter above 0.72, leave below 0.68; at least 6 s inside, 8 s between visits, none in the first 6 s). Every Nether interval is widened by 3 s of cave on each side, so the order is always open -> caves -> Nether -> caves -> open. Caves close 2 s and the Nether 5 s before the music ends. The hour starts at 6.5; exit hours are counted from the last visit (`exitHourOf`): the last is 21 h, the one before it 17.5 h (sunset), and the earlier ones 12 h when there is one, else 9 h to 15 h evenly; between visits the day drifts by 30% of the way to the next exit, and after the last exit it stays at 21 h; with N = 0 it runs linearly from 6.5 h to 24 h over the music. Segments bake the hour at their start and end, whether they start inside the Nether, and the distances of the portals they contain, so the scene derives the dimension and the hour from the camera distance alone (no per-frame state).
-- **Meshing (`chunk.ts`, `mesher.ts`):** each segment (64 rows, 2 `behind`, 6 `ahead`) builds a block volume with one padding row and column on every side (so faces at the seams are culled exactly as inside a segment) plus a light margin of 15 rows on each side (`LIGHT_REACH`, read but never meshed), then a greedy mesh with per-vertex ambient occlusion and smooth lighting. Output per segment: opaque blocks, water surface, cutout plants/fences/rails (typed arrays, transferred to the main thread; the worker`s `transferablesOf` accepts any typed array). Vertex: position (3) + layer, u, v, packed (face, AO, 4 x sky light, 4 x block light, flags). Quads merge only where texture, AO and both light channels are equal at all four corners.
+- **Meshing (`chunk.ts`, `mesher.ts`):** each segment (64 rows, 2 `behind`, 8 `ahead` in `voxel/logic.ts`) builds a block volume with one padding row and column on every side (so faces at the seams are culled exactly as inside a segment) plus a light margin of 15 rows on each side (`LIGHT_REACH`, read but never meshed), then a greedy mesh with per-vertex ambient occlusion and smooth lighting. Output per segment: opaque blocks, water surface, cutout plants/fences/rails (typed arrays, transferred to the main thread; the worker`s `transferablesOf` accepts any typed array). Vertex: position (3) + layer, u, v, packed (face, AO, 4 x sky light, 4 x block light, flags). Quads merge only where texture, AO and both light channels are equal at all four corners.
 - **Light (`light.ts`, scenario version 4, 2026-11-16, user-requested; modelled on the block game's conventions, not its code):** two baked channels of 0..15 per cell, flood filled (BFS, -1 per block; opaque blocks stop light, leaves and water dim it by 1). Sky light: 15 straight down from the open sky, then spread sideways, so overhangs and tunnels darken gradually; the Nether has none. Block light: emitters (`LIGHT_EMIT` in `blocks.ts`: glowstone and lava 15, portal 11, crying obsidian 10, magma 3). Each face corner averages the light of the front cell and its 3 neighbours around the corner (opaque ones excluded). The shader turns the levels into colour with a lightmap like the game's (`level / (4 - 3 level)`, ambient + sky x day factor + warm block light, partial brightness lift) times the fixed face shade and AO. Light sources draw their texture at constant full brightness: no audio driver, no time-of-day change. Cost: about +40% per segment in the Worker (Node: ~330 ms vs ~230 ms build + mesh). Verified by unit tests (levels, walls, overhang fall-off, seam agreement); not seen on a GPU.
 - **Islands (removed, scenario version 11, 2026-11-17, user-requested):** the floating islands (clusters lifted from the ground by a vertex shader, with ruined portals and amethyst clusters), their module `islands.ts`, the island pass of `chunk.ts`, the island shader and materials of `scene.ts`, and the slow "islands" intensity curve of `path.ts` are gone. The per-vertex `extra` attribute of the mesher is now unused.
 - **Caves and the open road (`caveMask.ts`, `terrain.ts`, `road.ts`, `chunk.ts`, scenario version 6):** the cave sections become road-row ranges through the pace tables (`voxelTerrain(timeline, seed)` in `path.ts`: the pace never depends on the terrain, so it is computed once without it and memoized per timeline); `TerrainSalts.caves` carries them, and every per-world cache in `road.ts` is keyed by that terrain object. Near the road (`TERRAIN.centreClear`: fully within 30 blocks, fading out by 80) the mountain field is removed and the land is capped at layer 11, so no tunnel forms. **Mountains (`terrain.ts` `mountainShape`, scenario version 8, 2026-11-17, user-requested: natural and all different; PROPOSED values, to be tuned in review):** after the ideas of the block game's terrain shaping (read from its worldgen data: continentalness, erosion, folded ridges `1 - 3 | |r| - 2/3 |`, jaggedness only on high ridges of low erosion), reimplemented with this scenario's own noise, not its code: a massif mask (scale 220), domain warp (70 blocks) so ranges bend, erosion (scale 700) that sets how tall and rugged a massif is, folded ridge noise (scale 190) for ridgelines and valleys, a per-massif size (0.35..1.3, scale 520) and jagged peaks (scale 26, up to 28 layers) on high, uneroded ridges; base amplitude 100 layers, capped at layer 160. Surface rules: snow above layer 92 (+-10 with noise) unless the slope reaches 2.6 blocks per block, bare stone from a slope of 1.4 and just below the snow line, no trees from layer 74. The slope is measured per column from its neighbours in the detailed volume. The detailed volume grows with the segment's highest column (plus 10 layers of headroom). The road's cut widens and steepens with noise on each side and along the road (no straight symmetric staircase), and the open land near the road stays low (`centreClear` 36..120). New block `snow` (Faithful 32x texture). Cost (Node): detailed segments about 0.5..1.3 s (were 0.7..1.4 s at version 7, before the faster column fill). Over a cave range a ridge (the same mountain generator, fully grown, never under 34 layers) rises across the road (full width about 28 blocks each side, fading by 80). Since scenario version 7 (user-requested: a natural mountain with the mouth in it, not a straight wall) its footprint along the road is per column (`caveMountain`): within 6 blocks of the road the mountain's face is a cliff on the first (and last) cave row, 17..23 layers high, climbing to the crest over 30 rows behind it; farther out its edge reaches forward about 1.1 rows per block (with noise) and rises over a slope that lengthens with the distance, inside the 64-row approach (`caveWeight`), so the road enters a valley that closes into the cliff. The cavern is 60% of its height at the mouth and the exit, opening up over 14 rows. The road kind `Tunnel` is replaced by `Cave`, set from the ranges alone: `chunk.ts` carves a cavern around the road (half-width 5..12 and height 8..15 wandering along the road, rough with 3D noise), with lava pools on the floor beyond 5 blocks (no fluid flow, so lava only where it could not run: a floor at most 3 layers above the road with 3 free layers above it and no lower neighbour column on any of the 4 sides; never on walls or over a drop; `caveLavaAt` is pure in the row and its two neighbour rows, so seams agree), glowstone and ores on the rock faces and wall lamps every 10 rows; the road corridor stays clear. The far field keeps the cave mountains on the road (no cut there).
@@ -562,57 +541,54 @@ Responsibilities:
 
 **DECIDED — Responsibility boundary** — The frontend owns the application UI, experience lifecycle, audio playback coordination, world state coordination, and Three.js rendering. The acquisition backend is a separate auxiliary service with the restricted responsibility described in Section 5.1.
 
-**DECIDED — Execution model (baseline)**
-- **Main Thread:** React UI, experience controller, camera and look input, audio decoding and playback coordination, real-time analysis, timeline queries during the experience, and the Three.js scene/render loop (including creation of Three.js objects from segment descriptors).
-- **One dedicated Web Worker:** whole-track audio analysis, music-intelligence calculations, and `generateSegment` (producing segment descriptors only). Internal responsibilities stay modular; additional Workers only if profiling justifies them.
-- **Data flow:** the main thread hashes the delivered file bytes (SHA-256, a few MiB, before decoding because `decodeAudioData` detaches its input), decodes it into two Float32 channels at 44,100 Hz, then transfers the channel buffers to the Worker (Transferable, no copy). The Worker returns the immutable timeline once (feature tracks as transferable buffers, events as plain objects); the main thread queries it during the experience, while the Worker keeps its own copy for segment generation.
-- **Messaging:** typed messages for progress, results, and errors, with request identifiers to support cancelling segment generation. The Worker never touches the Three.js scene.
-- **Real-time analysis:** `AnalyserNode` read from the main thread. No AudioWorklet in the baseline; reconsider only if the prototype shows it is insufficient.
+**DECIDED — Execution model (current implementation)**
+- **Main Thread:** React UI, experience controller, camera and look input, audio decoding and playback coordination, timeline queries during the experience, and the Three.js scene/render loop (including creation of Three.js objects from segment descriptors).
+- **One dedicated Web Worker (`src/world/generation/world.worker.ts`):** whole-track audio analysis and `generateSegment` (producing segment descriptors only). Internal responsibilities stay modular; additional Workers only if profiling justifies them.
+- **Data flow:** the main thread hashes the delivered file bytes (SHA-256, before decoding because `decodeAudioData` detaches its input), decodes it into two Float32 channels at 44,100 Hz, then copies the channel arrays (`.slice()` in `workerClient.ts`) and transfers the copies to the Worker so the main thread's `AudioBuffer` remains intact for playback. The Worker returns the immutable `TimelineData` once (5 continuous `Float32Array` tracks as transferable buffers plus `duration` and `musicEndS`); the main thread queries it during the experience, while the Worker keeps its own copy for segment generation.
+- **Messaging (`src/world/generation/protocol.ts`):** typed messages (`init`, `segment` / `progress`, `ready`, `segment`, `error`) with request identifiers. In-flight Worker cancellation is not yet implemented (`SegmentManager` drops out-of-window results on the main thread). The Worker never touches the Three.js scene.
+- **Real-time analysis:** not currently implemented (`AnalyserNode` and `AudioWorklet` are absent from the codebase; all reactive visuals are driven by pre-analyzed `Timeline.evaluate(t)`).
 - **Not used in the baseline:** `SharedArrayBuffer`/cross-origin isolation, `OffscreenCanvas`, multiple Workers.
 - **Worker failure:** treated as a fatal error that ends the experience with a user-facing message. No automatic recovery in the MVP.
 
 Material deviations from this model must be justified by evidence (limitations, compatibility, or measured bottlenecks) and recorded here.
 
-**DECIDED** — Music-related information is temporary and scoped to the current execution. The application must not persist PCM data, audio identities, analysis results, or music history in client-side storage. The delivered audio file may be kept in the IndexedDB audio cache (ADR 0010).
+**DECIDED** — Music-related information is temporary and scoped to the current execution. The application must not persist PCM data, audio identities, analysis results, or music history in client-side storage. The delivered audio file may be kept in the IndexedDB audio cache (ADR 0010), and non-music UI preferences (`localStorage` `sonora.volume`) are allowed.
 
 **OPEN**
-- Exact message schemas.
-- Scheduling, backpressure, and progress-reporting details.
-- Whether real-time analysis needs an AudioWorklet after an end-to-end prototype is profiled.
+- Whether in-flight Worker cancellation or real-time `AnalyserNode` analysis is needed after further profiling.
 
 ## 13. Project structure
 
-**RECOMMENDED** — Organize code by responsibility rather than placing all logic in a single application layer.
-
-An initial conceptual structure could be:
-
-**Current structure (2026-11-18):** `src/` (frontend: `App.tsx` as the flow input, preparing, running, ended or failed; `home/` with the initial/loading screen (`HomeScreen.tsx`, `home.css`; `progress.ts` is the pure, unit-tested mapping from preparation step to the loading-bar percentage: fixed ranges per step, real fraction from the Worker's analysis progress, time-based asymptotic creep for steps that report none; the ranges are a first guess, untuned) and the per-scenario icon and backdrop screenshots keyed by scenario id (`scenarioArt.tsx`, `img/*.webp`, bundled by Vite; a scenario without an entry gets a generic icon and no backdrop); `audio/sources`, `audio/processing/decode.ts`, `audio/analysis` (FFT and track analysis), `audio/intelligence/timeline.ts`, `world/identity/seed.ts`, `world/segments/manager.ts`, `world/generation` (dedicated Worker, protocol and client), `scenarios` (`types.ts`, `registry.ts`, `logics.ts`, `synthwave/` and `voxel/`, each with pure `logic.ts` and `path.ts` and Three.js `scene.ts`), `experience/controller` and `experience/camera`), `tests/` (`npm test`, Node's built-in runner, no extra dependency; the modules they import are DOM-free and use `.ts` import extensions), `server/` (acquisition backend, Node + TypeScript, run with `npm run server`; Node strips the types natively, so no extra runtime dependency), `shared/` (HTTP contract types imported by both), `spike/` (disposable measurement scripts from the acquisition spike; still in the repository, to be deleted), `tools/` (`track-preview.ts`, a development aid), `deploy/` (free-tier guard script, see `DEPLOYMENT.md`), `.github/workflows/` (CI/CD) and `.agents/skills/` (the scenario-creation skill). `npm run typecheck` checks the frontend and the server with separate tsconfigs. The tree below is the original proposal and remains guidance only: `app/`, `rendering/`, `world/state/` and `experience/playback/` do not exist (rendering lives in each scenario's `scene.ts`, and the playback clock is in the Experience controller).
+**Current structure (`src/`, `server/`, `shared/`, `tests/`, `tools/`, `deploy/`):**
+- `src/`: frontend (`App.tsx`, `main.tsx`, `home/` with `HomeScreen.tsx`, `home.css`, `progress.ts`, `scenarioArt.tsx`, `img/*.webp`; `audio/sources/` with `audioCache.ts`, `backendSource.ts`; `audio/processing/decode.ts`; `audio/analysis/` with `fft.ts`, `analyze.ts`; `audio/intelligence/timeline.ts`; `world/identity/seed.ts`; `world/segments/manager.ts`; `world/generation/` with `protocol.ts`, `workerClient.ts`, `world.worker.ts`; `scenarios/` with `types.ts`, `registry.ts`, `logics.ts`, `synthwave/`, `voxel/`; `experience/controller/experience.ts`, `experience/camera/lookState.ts`, `experience/hud/speedGraph.ts`).
+- `server/`: zero-dependency Node >= 24 TypeScript acquisition backend (`index.ts`, `config.ts`, `jobs.ts`, `limits.ts`, `retry.ts`, `sources.ts`, `ytMp3M4a.ts`, `ytToMp3.ts`, `rapidapi.ts`, `ytdlp.ts`).
+- `shared/`: HTTP contract types (`contract.ts`) and YouTube URL parsing (`youtubeUrl.ts`) imported by both frontend and server.
+- `tests/`: unit tests run via `npm test` (`node --test tests/*.test.ts`, 11 test files, DOM-free pure modules).
+- `tools/`: `track-preview.ts` (`npm run preview:track`), local development helper.
+- `deploy/`: `gcp-free-tier-guards.sh` (see `docs/DEPLOYMENT.md`).
+- `.github/workflows/`: `deploy-frontend.yml`, `deploy-backend.yml`.
+- `.agents/skills/`: agent skills (scenario creation and spec-kit workflows).
+- `spike/`: historical acquisition spike scripts (disposable).
 
 ```text
 src/
-├── app/                 # Application bootstrap and top-level composition
+├── App.tsx, main.tsx
+├── home/                # Initial/loading screen, progress mapping, scenario artwork
 ├── audio/
-│   ├── sources/         # Audio source adapters
-│   ├── processing/      # Decoding, PCM canonicalization, and signal analysis
-│   └── intelligence/    # Rhythm, structure, and musical timeline
+│   ├── sources/         # Backend acquisition adapter & IndexedDB audio cache
+│   ├── processing/      # Web Audio decoding & SHA-256 file hashing
+│   ├── analysis/        # FFT & whole-track feature extraction
+│   └── intelligence/    # Immutable musical Timeline
 ├── world/
-│   ├── identity/        # PCM identity, world seed, and generation identity
-│   ├── generation/      # Procedural generation
-│   ├── segments/        # Segment lifecycle and streaming
-│   └── state/           # Time-addressable world state
-├── scenarios/           # Scenario implementations and definitions
-├── rendering/
-│   ├── renderer/        # Three.js setup and render orchestration
-│   ├── shaders/         # GLSL shaders
-│   └── systems/         # Particles, lighting, atmosphere, etc.
-├── experience/
-│   ├── camera/           # Camera and look controls
-│   ├── playback/         # Playback clock and synchronization
-│   └── controller/       # Experience orchestration
-└── shared/               # Shared types and utilities
+│   ├── identity/        # World seed & deterministic PRNG/hash helpers
+│   ├── generation/      # Dedicated Worker, protocol & client
+│   └── segments/        # Segment streaming window manager
+├── scenarios/           # Scenario registry, pure logic.ts/path.ts & Three.js scene.ts
+└── experience/
+    ├── camera/          # Bounded look state with recentering
+    ├── controller/      # Playback clock, streaming & render orchestration
+    └── hud/             # Audiosurf-style speed & height profile graph
 ```
-
-This is a starting proposal, not a required final directory tree. Refine it after the framework, build tooling, and module interfaces are selected. The application layer will need to represent at least the input/selection, loading/preparation, active experience, and completed/failed lifecycle states. The UI framework is decided in `TECH_STACK.md`; detailed state-management choices remain open.
 
 ## 14. Engineering conventions
 
@@ -650,24 +626,20 @@ Important test categories:
 - Unloading and regenerating a segment reproduces its original output.
 - Scenario-specific interpretation does not alter shared audio-analysis results.
 - Resource disposal prevents unbounded growth during long playback.
-- Only the audio file cache (IndexedDB, size-limited) is written to persistent client-side storage; no PCM, identity, analysis, or history.
-- The acquisition backend does not persist music-related data beyond the temporary operational lifecycle required for delivery.
+- Only the audio file cache (IndexedDB, size-limited) is written to persistent client-side storage for music data (plus non-music UI preferences such as `localStorage` `sonora.volume`); no PCM, identity, analysis, or history.
+- The acquisition backend does not persist music-related data beyond the temporary operational lifecycle required for delivery (only operational egress counters are saved to `STATE_FILE`, ephemeral in `/tmp` on Cloud Run).
 
 Performance profiling should measure representative scenes on target hardware and guide quality/performance decisions.
 
 ## 16. Technical decisions still required
 
-1. Select and validate exact dependency versions and implementation tooling, respecting `TECH_STACK.md`.
-2. Run the acquisition feasibility spike (yt-dlp on the target host, m4a decoding in Chrome/Firefox/Safari, 10-minute decode time, and peak memory on mobile; 10 minutes of canonical PCM is about 212 MB (202 MiB, measured), and with the `AudioBuffer` and the interleaved copy the process memory grew by about 560 to 600 MiB in desktop Brave; partially done, see Section 5.1) and calibrate operational limits.
-3. Run the beat-tracking/structure validation spike for the in-house analysis (ADR 0007).
-4. Define the exact timeline schemas (the hybrid model itself is decided in Section 6).
-5. Validate the SHA-256 of the delivered file and the canonical PCM conversion in the supported browser environment (Chromium-based browsers partially validated; see Section 5.1).
-6. Define the exact scenario interface types (the responsibility split is decided in Section 9).
-7. Define concrete segment length per scenario and calibrate the streaming window (model decided in Section 8.1).
-8. Define the playback clock and synchronization between audio time and rendering (camera speed is decided in Section 11).
-9. Define the performance floor, quality adaptation, and the reference device set (the 60 FPS at 1080p target is decided in Section 4.2).
-10. Define test frameworks and resource lifecycle details.
-11. Define logging conventions and exact timeout values (failure behavior is decided in `PRODUCT_SPEC.md` Section 2.4).
+1. Validate shared beat-tracking and structural novelty extraction before promoting them from scenario-local heuristics (`src/scenarios/voxel/beats.ts`, `schedule.ts`) into the shared `Timeline` (ADR 0007).
+2. Define discrete-event and confidence schemas when extending `TimelineData`.
+3. Profile GPU frame rate, memory usage, and 10-minute audio decode peak memory on mobile devices and lower-end desktop GPUs; calibrate segment windows and quality adaptation accordingly.
+4. Define the minimum acceptable performance floor and supported browser/device matrix (60 FPS at 1080p target is decided).
+5. Decide whether per-stage timeouts for decoding/analysis/building and in-flight Worker segment cancellation are required.
+6. Verify `X-Forwarded-For` client IP extraction and Cloud Run CPU throttling behavior under real traffic (`docs/DEPLOYMENT.md` Section 6).
+7. Implement the third MVP scenario (Cybernetic Corridor) when prioritized.
 
 ## 17. Implementation principles
 

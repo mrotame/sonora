@@ -1,6 +1,6 @@
 # Sonora - Deployment and Operations
 
-> **Document purpose:** operational reference for how Sonora is built, deployed, and kept within free-tier limits. The decision itself is ADR 0011 in `TECH_STACK.md`.
+> **Document purpose:** operational reference for how Sonora is built, deployed, and kept within free-tier limits. The decision itself is ADR 0011 in `docs/TECH_STACK.md`.
 >
 > **Public repository:** this file must not contain account identifiers (project IDs or numbers, billing accounts, service account emails, e-mail addresses, service URLs). Those values live only in the GitHub repository variables and in the GCP console. Use placeholders such as `<PROJECT_ID>` here.
 
@@ -8,10 +8,10 @@
 
 | Part | Host | Workflow | Trigger |
 |---|---|---|---|
-| Frontend (static `vite build` output) | GitHub Pages, served under `/<repo-lowercase>/` | `.github/workflows/deploy-frontend.yml` | Push to `main` outside backend-only paths, or manual run |
-| Backend (`server/`, Docker) | Google Cloud Run, `us-central1` | `.github/workflows/deploy-backend.yml` | Push to `main` touching `server/`, `shared/`, `Dockerfile`, `.dockerignore`, `package*.json` or the workflow, or manual run |
+| Frontend (static `vite build` output) | GitHub Pages, served under `/<repo-lowercase>/` | `.github/workflows/deploy-frontend.yml` | Push to `main` outside backend-only paths, `deploy/**`, and `**/*.md`, or manual run |
+| Backend (`server/`, Docker) | Google Cloud Run (`vars.GCP_REGION`, e.g. `us-central1`) | `.github/workflows/deploy-backend.yml` | Push to `main` touching `server/`, `shared/`, `Dockerfile`, `.dockerignore`, `package*.json` or the workflow, or manual run |
 
-Both workflows run `npm ci` and the tests before deploying. A commit that changes both sides runs both workflows in parallel.
+Both workflows run `npm ci`, typechecking (`npm run typecheck`, directly on backend and via `npm run build` on frontend), and unit tests (`npm test`) before deploying. A commit that changes both sides runs both workflows in parallel.
 
 The browser calls the backend cross-origin: the frontend build receives the backend origin as `VITE_API_BASE_URL`, and the backend returns CORS headers only for `ALLOWED_ORIGIN`.
 
@@ -35,22 +35,22 @@ No secrets or keys are stored in GitHub: GitHub authenticates to GCP through Wor
 
 ## 3. GCP setup (one-time, already done)
 
-- APIs enabled: Cloud Run, Cloud Build, Artifact Registry, IAM Credentials, STS, Billing Budgets.
+- APIs enabled: Cloud Run, Cloud Build, Artifact Registry, IAM Credentials, STS, Secret Manager, Billing Budgets.
 - Deployer service account roles: `run.admin`, `cloudbuild.builds.editor`, `storage.admin`, `artifactregistry.admin`, `iam.serviceAccountUser`, `serviceusage.serviceUsageConsumer`.
 - Workload Identity pool and OIDC provider with issuer `https://token.actions.githubusercontent.com` and an attribute condition that accepts only this repository. The deployer service account grants `roles/iam.workloadIdentityUser` to that repository's principal set.
 - The default Compute service account has `roles/cloudbuild.builds.builder`.
 - A billing account is linked (required even within the free tier).
-- **RapidAPI key (ADR 0012):** Secret Manager secret `rapidapi-key` holds the key of the "YouTube Audio Downloader & Converter" subscription. The Cloud Run runtime service account (default Compute service account) has `roles/secretmanager.secretAccessor` on it. The deploy workflow maps it to the `RAPIDAPI_KEY` environment variable (`rapidapi-key:latest`), so a new key version takes effect on the next deploy. A deploy fails if the secret does not exist. Local runs have no `RAPIDAPI_KEY` and use yt-dlp.
+- **RapidAPI key (ADR 0012):** Secret Manager secret `rapidapi-key` holds the RapidAPI key shared across all subscribed RapidAPI audio providers (`ytMp3M4a`, `ytToMp3`, and `audioDownloaderConverter`). The Cloud Run runtime service account (default Compute service account) has `roles/secretmanager.secretAccessor` on it. The deploy workflow maps it to the `RAPIDAPI_KEY` environment variable (`rapidapi-key:latest`), so a new key version takes effect on the next deploy. A deploy fails if the secret does not exist. Local runs have no `RAPIDAPI_KEY` and use yt-dlp.
 
 ## 4. What a backend deploy does
 
 1. Uploads the repository (filtered by `.dockerignore`) to the bucket `run-sources-<PROJECT_ID>-<REGION>`.
-2. Cloud Build builds the `Dockerfile` (Node 24 slim + the latest yt-dlp release) and pushes the image to Artifact Registry `cloud-run-source-deploy/<SERVICE>`, tagged `latest`. Older images stay, untagged.
+2. Cloud Build builds the `Dockerfile` (Node 24 slim + the latest yt-dlp release, or a pinned release via `--build-arg YTDLP_VERSION=...`) and pushes the image to Artifact Registry `cloud-run-source-deploy/<SERVICE>`, tagged `latest`. Older images stay, untagged.
 3. Cloud Run creates a new revision and routes 100% of traffic to it. Previous revisions stay inactive.
 
-Service flags: `--allow-unauthenticated --max-instances=1 --cpu=1 --memory=512Mi --timeout=120 --cpu-boost`. Image environment: `HOST=0.0.0.0`, `TRUST_PROXY=1`, `NODE_ENV=production`; Cloud Run injects `PORT`.
+Service flags: `--allow-unauthenticated --max-instances=1 --cpu=1 --memory=512Mi --timeout=120 --cpu-boost`. Image environment: `HOST=0.0.0.0`, `TRUST_PROXY=1`, `NODE_ENV=production`; Cloud Run injects `PORT`. Additional optional runtime env vars (defined in `server/config.ts`) include `SONORA_DEBUG` (enables fallback/retry diagnostic logs), `RAPIDAPI_HOST` (overrides the 3rd provider host), `STATE_FILE`, and tunable job, rate-limit, egress, and circuit-breaker limits.
 
-Because yt-dlp is installed at build time, a redeploy (manual run of the backend workflow) is how yt-dlp is updated when YouTube breaks extraction.
+Because yt-dlp is installed at build time, a redeploy (manual run of the backend workflow) updates yt-dlp when needed — though in production on Cloud Run, yt-dlp is only used if `RAPIDAPI_KEY` is unset.
 
 ## 5. Free-tier guards
 
@@ -62,18 +62,19 @@ Applied with `deploy/gcp-free-tier-guards.sh` (2026-11-16):
 
 Cleanup runs periodically (about daily), not at deploy time. Rollback is possible only to revisions whose image still exists.
 
-Script notes: in this environment `gcloud billing budgets create` needed `--billing-project=<PROJECT_ID>`; rerunning the whole script creates a duplicate budget. Steps 2 and 3 need the repository and bucket, which exist only after the first deploy.
+Script notes: in this environment `gcloud billing budgets create` needed `--billing-project=<PROJECT_ID>` (not yet added to `deploy/gcp-free-tier-guards.sh`, which still carries its initial warning header); rerunning the whole script creates a duplicate budget. Steps 2 and 3 need the repository and bucket, which exist only after the first deploy.
 
 Do **not** add `--no-cpu-throttling` or `--min-instances` without a cost review: both bill CPU outside requests.
 
 ## 6. Known limitations (to validate)
 
-- **CPU throttling:** Cloud Run throttles CPU outside requests; yt-dlp jobs run in the background after `POST /api/jobs` returns and may stall between polls.
-- **Egress counter:** the monthly egress quota state is saved in `/tmp`, which is in memory on Cloud Run and is lost when the instance stops, so the counter does not really cap monthly egress.
-- **Datacenter IP:** YouTube blocks yt-dlp on Cloud Run with its bot check (observed 2026-11-16, error `BLOCKED`). Production uses the RapidAPI provider instead (ADR 0012); yt-dlp is only the fallback when `RAPIDAPI_KEY` is empty.
-- **RapidAPI free plans** (one key, one subscription per API on the same account), tried in this order:
-  1. "YouTube to MP3 Converter API": 4 requests per month. One Sonora job uses 1 request.
-  2. "YouTube Audio Downloader & Converter": 25 conversions and 300 requests per month, both hard limits (no overage billing). One Sonora job uses 1 conversion and about 3 to 10 requests.
+- **CPU throttling:** Cloud Run throttles CPU outside requests; background acquisition jobs (including RapidAPI polling/downloading and `yt-dlp`) run after `POST /api/jobs` returns `202` and may stall between client polls.
+- **Egress counter:** the daily (default 40 MB) and monthly (default 600 MB) egress quota state is saved in `/tmp/sonora-state.json`, which is in memory on Cloud Run and is lost when the instance stops, so these counters do not persist across cold restarts.
+- **Datacenter IP:** YouTube blocks yt-dlp on Cloud Run with its bot check (observed 2026-11-16, error `BLOCKED`). Production uses the RapidAPI provider chain instead (ADR 0012); yt-dlp is only used when `RAPIDAPI_KEY` is empty.
+- **RapidAPI free plans** (one key, one subscription per API on the same account), tried in this order (`server/jobs.ts`):
+  1. "YouTube MP3 M4A Converter" (`server/ytMp3M4a.ts`): 100 requests per month. One Sonora job uses 1 request.
+  2. "YouTube to MP3 Converter API" (`server/ytToMp3.ts`): 4 requests per month. One Sonora job uses 1 request.
+  3. "YouTube Audio Downloader & Converter" (`server/rapidapi.ts`): 25 conversions and 300 requests per month, both hard limits (no overage billing). One Sonora job uses 1 conversion and about 3 to 10 requests.
   When a quota runs out the provider returns 429 and the backend falls back to the next one; if all fail the user sees the last error (`QUOTA_EXCEEDED` when the last quota is used up).
 - **Client IP:** rate limiting uses the last `X-Forwarded-For` entry; its correctness behind the Cloud Run proxy is not verified.
 - In-memory jobs are lost when the instance restarts (accepted, ADR 0008).

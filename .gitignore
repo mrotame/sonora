@@ -3,3 +3,6 @@ dist
 *.log
 .env
 .preview
+docs/local_references/*
+__pycache__/
+*.pyc

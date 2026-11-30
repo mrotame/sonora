@@ -39,11 +39,11 @@ The experience must go beyond a conventional audio visualizer or equalizer. Musi
 6. When preparation is complete, music playback and the visual experience start automatically.
 7. The experience and world progression end when the music ends.
 
-**DECIDED — Initial screen design (2026-11-18, user-approved prototype)** — The brand "Sonora" sits at the top-left of the page. The URL field, the scenario selector and the start button are three separated blocks inside one dark neon-outlined panel (16:9 on wide screens). The scenario selector is a set of icon tiles (one per scenario, selected one highlighted), not a dropdown. Behind the panel, under a translucent purple veil, a blurred real screenshot of the selected scenario is shown: Synthwave Dimension shows its sunset with the city; Voxel Dreamscape shows the Overworld and the Nether split by a diagonal. On a phone in portrait the tiles stack one per row; in landscape they sit side by side and wrap onto new rows. The loading screen reuses the same background and panel and shows the current step, a progress bar and a percentage. The percentage is an estimate, not a measurement of remaining time: only the music analysis reports real progress, while the other steps (audio acquisition, decoding, world building) advance by estimated ranges and never go backwards or reach the next step early. Exact copy remains an implementation detail.
+**DECIDED — Initial screen design (2026-11-18, user-approved prototype)** — The brand "Sonora" sits at the top-left of the page. The URL field, the scenario selector and the start button are three separated blocks inside one dark neon-outlined panel (16:9 on wide screens). The scenario selector is a set of icon tiles (one per scenario, selected one highlighted), not a dropdown. Behind the panel, under a translucent purple veil, a blurred real screenshot of the selected scenario is shown: Synthwave Dimension shows its sunset with the city; Voxel Dreamscape shows the Overworld and the Nether split by a diagonal. On a phone in portrait the tiles stack one per row; in landscape they sit side by side and wrap onto new rows. The loading screen reuses the same background and panel and shows the current step, a progress bar and a percentage. The percentage is an estimate, not a measurement of remaining time: only the music analysis reports real progress, while the other steps (audio acquisition, decoding, world building) advance by estimated ranges and never go backwards or reach the next step early. The current UI copy and error messages are in Brazilian Portuguese.
 
 ### 2.2 Playback behavior and controls
 
-**DECIDED** — The MVP does not provide user-facing playback controls.
+**DECIDED** — The MVP does not provide user-facing transport/playback controls.
 
 There will be no:
 - Pause or resume.
@@ -51,6 +51,8 @@ There will be no:
 - Rewind or fast-forward.
 - Playback-speed adjustment.
 - User-facing playback interruption controls.
+
+A persistent audio **volume slider** (0–100%, default 80%, persisted in `localStorage` as `sonora.volume`) is shown in the bottom-left corner across all screens, including playback.
 
 The music starts automatically once loading and preparation are complete. The world advances during playback and the experience ends when the music ends.
 
@@ -79,15 +81,15 @@ This restriction applies to the user interface and MVP interaction model. It doe
 ### 2.4 Loading, errors, and atypical audio
 
 **DECIDED — Loading**
-- The loading screen shows the stages in sequence: obtaining the audio, preparing, analyzing, generating the world.
-- A progress indicator with percentage is shown only where real progress data exists; audio acquisition on the backend shows state only.
-- Each stage has a timeout; on expiry it becomes an error with the option to try again.
+- The loading screen shows the stages in sequence: obtaining the audio, preparing (decoding), analyzing, generating the world.
+- The loading screen displays a monotonic progress bar and percentage: music analysis reports real progress, while acquisition, decoding, and world building advance through estimated ranges (Section 2.1).
+- Audio acquisition has timeouts (150 s client polling timeout, 90 s server job timeout); on expiry it becomes an error with the option to try again. Decoding, analysis, and world building do not currently enforce per-stage timeouts.
 
 **DECIDED — Errors**
-- Failures of acquisition (backend unavailable; video invalid, private, too long, live, or blocked), decoding, or the Worker are fatal to the experience.
+- Failures of acquisition (backend unavailable; video invalid, private, too long, too large, live, blocked, rate-limited, busy, or quota exceeded), decoding, or the Worker are fatal to the experience.
 - Uncertain analysis is not a failure: when tempo, beats, or structure are unreliable, scenarios degrade gracefully and rely on energy and transients.
 - Error messages are one clear, non-technical sentence stating what happened and what the user can do. Every error returns the user to the initial screen with the URL preserved.
-- No hidden automatic retry in the MVP, except a simple retry on transient network failures while polling job status. The user decides whether to try again.
+- The client retries transient network failures while polling job status; on the backend, acquisition performs bounded download retries and automatic fallback across configured RapidAPI providers (ADR 0012). Otherwise, the user decides whether to try again.
 
 **DECIDED — Atypical audio**
 - Silent or near-silent audio: the timeline is flat and the world stays calm and stable; not an error.
@@ -96,11 +98,11 @@ This restriction applies to the user interface and MVP interaction model. It doe
 - Unstable tempo or no clear pulse: low beat confidence; scenarios rely on energy and transients.
 - Tracks over 10 minutes: rejected at backend validation with a specific message.
 
-**DECIDED — End of experience** — When the music ends, a 5-second epilogue follows: the camera keeps moving slowly (50 km/h in scenarios with a music-driven path) while the screen fades to black, and then the experience ends and a simple final screen offers a way back to the start. Its content is a design detail. (Changed 2026-11-15, user-authorized; previously the experience ended exactly when the audio ended.)
+**DECIDED — End of experience** — When the music ends, a 5-second epilogue follows: the camera keeps moving slowly (50 km/h in Synthwave Dimension, 25 km/h in Voxel Dreamscape) while the screen fades to black, and then the experience ends and returns directly to the initial screen (`HomeScreen`) with a status banner. (Changed 2026-11-15, user-authorized; previously the experience ended exactly when the audio ended.)
 
 **DECIDED — Voxel Dreamscape pace (2026-11-15, user-requested; camera updated 2026-11-16)** — In Voxel Dreamscape the camera speed follows the music's intensity on its own scale (40..100 km/h, cruise 63 km/h) and its field of view widens with the speed (2026-11-17, user-requested: the whole range is 40% wider, and it widens further inside the Nether, returning to normal after leaving it). The speed graph (Section 7.1) is shown, as in Synthwave. The epilogue speed is 25 km/h. The camera rides at a fixed height above a straight road; it rises and falls only with bridges (see the next entry) and, inside the Nether, with the descent. The view does not pitch with those slopes (2026-11-18, user-requested, Voxel only): as when walking in the block game it stays level while the camera goes up and down.
 
-**DECIDED — Voxel Dreamscape as a block world, road, day/night and Nether (2026-11-16, user-requested)** — Voxel Dreamscape looks as close as practical to a block-building game (general conventions only, not its code or identity), with 1 m cubic blocks and natural terrain: a sea level, hills and mountains, rivers and lakes that do not follow the camera, one biome (plains with forests), layers of grass, dirt, stone and ores, beaches, trees (oak, birch, rare big oak), tall grass, flowers and sugar cane. The camera follows a straight 3-block cobblestone road at a fixed height; light posts of stacked fence with a horizontal arm and a hanging lamp stand beside it every few blocks. (2026-11-18, user-requested; Nether only, the overworld posts keep their always-lit glowstone) In the Nether the light posts stand on the bridge: a nether-brick fence column rises from the edge of the deck to the arm that holds the lamp, so no lamp floats in the air. Their lamps are always-lit redstone lamps. (2026-11-18, user-requested, supersedes lamps switching on and off with the beat) The Nether posts are placed in time with the music instead: the camera passes each post on a beat, so a post comes as close to the screen as it can while still in view on the beat and leaves the screen 80 to 150 ms later. Posts keep about the same spacing as before (roughly 16 blocks, never bunched up), so not every beat has a post; where no beat can be used (no clear pulse), the posts are evenly spaced. Until the analysis provides beats (`TECHNICAL_ARCHITECTURE.md` Section 6), the beat is estimated by the scenario itself, so it may miss on music without a clear pulse. Where a river crosses the road there is an arched bridge of wood and cobblestone, and the camera rises and falls with it. Floating islands (with their ruined portals and amethyst clusters) are removed (2026-11-17, user-requested); the drifting cubes keep their logic but stay away from the road. The sky follows a day/night cycle with a square sun and moon and night stars; the aurora is removed. (2026-11-16, user-requested) The clouds are realistic volumetric clouds instead of block clouds, and the whole scenario has a "shader pack" look: warm sunlight and sky light on the blocks, light shafts, glow on light sources, water reflections, waving plants and filmic colours. Intense passages of the music take the camera through an obsidian portal into the Nether, where it rides a minecart on rails over a nether-brick bridge through a vast classic Nether Wastes cavern (netherrack formations, huge lava seas and lava falls, hanging glowstone clusters, dark red haze; no other Nether biomes; 2026-11-17, user-requested, approved by the user in a manual test on 2026-11-18), descending very fast with the music (a Synthwave-like feel), and a calm passage takes it back out through a portal; each crossing shows a short purple screen flash. (2026-11-18, user-reported: the minecart was cut at the bottom of the screen, barely tilted, smoothly, and looked flat; PROPOSED, to be tested) The minecart looks and moves like the block game's: a solid cart one block wide and 1.25 long, with a floor and walls of visible thickness, shaded per face, never cut at the edge of the screen. It tilts with the rails under it, level on the flat rails and 45 degrees on the ramps, changing almost at once at each corner, and the view sits low in it, as if seated (about 1.4 m over the deck instead of 2.2 m), while the view itself stays level. (2026-11-18, user-reported: riding the rail steps was too abrupt) The camera and the cart ride the smooth wave of the descent, as before; the rails go up and down in runs of ramps with level stretches between them instead of a ramp every other block, and stay just under the cart (from about 0.3 m above to 1.5 m below the wave). (2026-11-18, user-requested; Nether only) The rails follow the intensity of the music more strongly and quickly, dropping more levels at once: descents up to 45 degrees (was about 31), about twice the reaction, measured against the last few seconds. The day starts at dawn; every exit from the Nether leaves the world at a later hour, and the last exit is at night with the glowstones lit. (2026-11-18, user-requested) The exit hours are counted from the last visit: the last exit is at night (about 21 h, the hour then stays there), the one before it at sunset (golden hour, about 17.5 h drifting toward the orange peak), and any earlier exits are spread evenly from morning to afternoon (a single one at noon; two or more from about 9 h to 15 h). With no intense passage the day runs from dawn to midnight over the length of the music. Where the music ends inside a Nether visit, the exit happens before the end. (2026-11-17, user-requested) The music is read at three levels of intensity, so the Nether matches the strongest part of the music: calm passages ride the open road (there are no mountains near the road, only farther out), medium passages take the road into a long cave section inside a mountain that rises around it there, and intense passages open the Nether portal inside that cave. When the music calms down the camera leaves the Nether back into the cave, and when it calms down further it leaves the cave for the open road. The Nether is always entered and left from a cave, with a few seconds of cave on each side. Every Nether visit has an exit portal visible ahead on the Nether bridge. (2026-11-18, user-reported: the Nether ended at the exit portal frame) Behind the exit portal the Nether cavern and its bridge go on up to the haze, so the world never ends at the portal. (2026-11-17, user-requested) The levels are measured on the music's own scale, 0% being its calmest part and 100% its most intense (silence does not count): below 50% open road, 50% to 69% caves, 70% to 100% Nether. The cave mountain looks natural: the road enters a valley between its slopes and the cave mouth opens in its face, not in a straight wall. (2026-11-17, user-requested) Mountains look natural and every one is different: massifs of varied size and height, ridges and valleys, some with sharp jagged peaks, snow on the highest tops and bare stone on steep faces. (2026-11-18, user-reported: distant mountains looked like towers and floating blobs) Peaks grow out of the mountain's slopes, pointed at the summit and as broad as they are tall, never as towers standing on a massif; no summit is cut flat at the top of the world; cliffs keep their ledges and overhangs but are solid rock, with no holes, slits or loose blocks, and grass and snow only on their exposed tops. The terrain seen to the sides keeps its shape farther out (it is drawn with finer blocks near the road). (2026-11-17, user-requested) The overworld view reaches very distant mountains: the haze is light at mid distance and only swallows the terrain far away. (2026-11-17, user-requested) Mountain surfaces have a natural mix of materials: grass and dirt on gentle slopes, giving way through thin soil, gravel and coarse dirt to bare rock on steep faces, ridges and high ground, with a ragged, irregular line between them; the rock shows layers of stone, andesite and tuff; snow on the highest tops. Cliffs have ledges and overhangs rather than flat faces. Where the road reaches a cave, the mountain meets it in valley slopes, and the face above the cave mouth climbs back in irregular ledges; the road never cuts a flat wall into the mountain. (2026-11-17, user-requested) The distant land keeps its detail: far mountains and forests show block textures with some variation of tone, small trees stand on the far hills and plains (up to about 600 m from the road; farther out, forests are a leaf canopy of varying height), the bases of cliffs are darker, and the haze starts later so mid-distance terrain stays clear. (2026-11-17, user-requested, supersedes the bare-rock mountains above) Every mountain, near or far, is covered with grass (the grass texture) and wooded with many trees, on the slopes and up to just under the snow: bare rock and scree remain only on the highest ground and the sheerest cliffs, and the faces of steep slopes stay green. (2026-11-17, user-requested, supersedes the previous sentence about woods near and far) The spruce forest is only on the extremely distant mountains, where it covers them densely; the near and middle ground keep the ordinary forest (oak and birch in the plains and forests, grass, ferns in dense forests) with the mountain slopes in view, not buried under trees. Distances, heights, widths and times are initial values, to be tuned in visual review. (2026-11-18, user-requested; caves and Nether only, the open overworld and its drifting cubes are unchanged) In the caves redstone ore (stone with red specks; only the specks glow, red, the rest of the block stays dark; the ore also tints its surroundings faintly red) and the wall lamps (orange) glow with the music; the caves are kept dim so the glow stands out; (2026-11-18, user-reported: the blinking looked erratic; supersedes following the drifting cubes' onsets) the redstone specks pulse on the beats of the bass line like stage lights (a quick rise, then a fade sized to the tempo, stronger on every 4th beat, reaching the farther ore a moment later like a wave), passages without a clear pulse fall back to a softer pulse on the onsets, and the cave light, its red tint and the wall lamps no longer pulse on the beat but only breathe slowly with the loudness; no floating blocks are added. (An earlier amethyst-crystal version was removed the same day, user-reported: too bright for a dark cave.) In the Nether the lava falls and the hanging glowstone clusters are denser, so almost every stretch of the bridge shows lava and glowstone in view, and the light posts follow the beats of the bass line (kick and bass notes) instead of the whole mix: a post per bass beat, except that when the beats are fast it stands on every 2nd or 3rd one so posts never bunch up. The lamps stay steady (they do not blink). (2026-11-18, user-requested, supersedes the steady wall lamps and the always-bright Nether lava and glowstone; to be tested) Light blocks in caves and the Nether are dark between their pulses (the block without its own glow) and light up a little brighter than before on them, each world splitting the bass and the mids between its main and its secondary light: in the caves the redstone pulses on the bass beats and all cave glowstone (ceiling and wall lamps alike) on the mids hits (snare, claps, the attack of the voice), which fall between the bass beats; in the Nether the glowstone pulses on the bass beats and there is more of it (more clusters), and the lava falls pulse on the mids, while the lava sea and pools stay steady. The light these blocks cast on their surroundings stays steady, the Nether post lamps stay always lit, and the overworld (its glowstone posts and the drifting cubes) is unchanged. (2026-11-18, user-reported after a test: a glow following the live level of the band lit them by default and weakened the peak; to be tested) Between pulses these blocks are almost dark, so the flashes stand out, and their peak is brighter; the glowstone and the lava falls rise softly into each pulse. The cave redstone does not fade: it is on or off, lit from each bass beat while the body of its note lasts (a few hundred milliseconds at most, off just before the next beat) and dark whenever there is no bass beat. (2026-11-18, user-reported: some repeated kicks did not light; to be tested; brightness unchanged) As in the Synthwave mountains and sun, these blocks no longer follow detected beats but the sound itself, every frame: they light as the bass (or the mids) rises above its recent level and go dark as it falls back, so every kick lights them, both kicks of a quick double kick included, and all of them light at the same moment (no wave). The redstone is on while that bass rise lasts (at most about 0.3 s) and off otherwise. (2026-11-18, user-requested; to be tested) The caves are a little brighter, the glowstone and the redstone peak a little lower, and the Nether has half as many lava falls, about 40% of them steadily lit (the rest still pulse on the mids). (2026-11-18, user-requested; to be tested; replaces the redstone and the partly lit falls above) The caves no longer have redstone ore and are a little brighter again; their ceiling glowstone stays lit, unaffected by the music, and only the glowstone of the wall lamps pulses with the music as before. Every Nether lava fall stays lit, unaffected by the music (still half as many falls); the Nether glowstone keeps pulsing on the bass. (2026-11-18, user-reported: some stretches showed little or no glowstone on the roof; to be tested) Smaller glowstone clusters also hang from the low rock overhangs near the bridge, so the glowstone stays in view where the rock hides the high roofs; they pulse on the bass like the others.
+**DECIDED — Voxel Dreamscape as a block world, road, day/night and Nether (implemented, `version: 35`)** — Voxel Dreamscape looks as close as practical to a block-building game (general conventions only, not its code or identity), with 1 m cubic blocks and natural terrain: a sea level, hills and mountains, rivers and lakes that do not follow the camera, plains with oak/birch forests (plus dense spruce forests on very distant mountains), layers of grass, dirt, stone, andesite, tuff and ores, beaches, tall grass, ferns, flowers and sugar cane. The camera follows a straight 3-block cobblestone road at a fixed height, rising and falling over arched wood-and-cobblestone river bridges; overworld light posts have always-lit glowstone. Drifting floating cubes stay clear of the road. The sky follows a day/night cycle with square sun/moon, stars, realistic volumetric clouds, and an in-house "shader pack" post-processing look (sunlight/sky light, light shafts, emissive glow, water reflections, waving plants, filmic tonemapping). Music intensity on the track's own scale (excluding silence) drives three tiers: below 50% open road, 50%–69% mountain caves (entered via a natural valley mouth), and 70%–100% the Nether (always entered and exited from a cave via an obsidian portal with a short purple flash, with the Nether cavern continuing past the exit portal into the haze). Inside the Nether (classic Nether Wastes: netherrack, lava seas/falls, hanging glowstone clusters including on low overhangs, dark red haze), the camera rides seated (~1.4 m) in a solid block-style minecart over rails on a nether-brick bridge with music-driven descents up to 45°; nether-brick fence posts hold always-lit redstone lamps spaced on bass beats (estimated scenario-locally by `voxel/beats.ts` until shared beat analysis is promoted). Exits from the Nether advance the day/night hour (last exit at night ~21 h, second-to-last at sunset ~17.5 h, earlier exits spread from morning to afternoon; tracks without Nether visits progress dawn to midnight). Reactive lighting in caves and the Nether follows frame-level audio bands directly: caves have no redstone ore, ceiling glowstone stays steadily lit, and cave wall-lamp glowstone pulses on the mids; Nether lava falls stay steadily lit while Nether hanging glowstone pulses on the bass.
 
 **DECIDED — Calm ending (Synthwave Dimension, 2026-11-15, user-requested)** — When the last 10 seconds of music are calm or fade out, the road becomes straight and flat for them, so the final shot shows the city and the sunset together. An intense ending keeps following the music.
 
@@ -175,11 +177,10 @@ The system should combine these forms of information instead of relying on a sin
 
 ### 4.2 MVP analysis scope
 
-**DECIDED** — The MVP targets the reactive and rhythmic capabilities above, plus practical structural/interpretive estimates that help shape the experience:
-- Detecting meaningful transitions and structural changes.
-- Estimating sections or phases of different musical behavior.
-- Estimating climactic changes, tension, and calm.
-- Representing uncertainty when an interpretation is not reliable.
+**DECIDED — Current implementation vs. planned shared analysis**
+- **Implemented in the shared pipeline (`src/audio/analysis/analyze.ts`, `src/audio/intelligence/timeline.ts`):** 5 continuous 100 Hz reactive tracks (`energy`, `bass`, `mid`, `high`, `flux`).
+- **Implemented scenario-locally (pending promotion to shared infra):** beat tracking (`src/scenarios/voxel/beats.ts`) and intensity-tier scheduling (`src/scenarios/voxel/schedule.ts`).
+- **Planned shared capabilities (not yet in `src/audio/intelligence/timeline.ts`):** shared BPM/beat events, structural transitions/sections, climax/tension/calm estimates, and explicit uncertainty/confidence values.
 
 The MVP does not require semantic certainty that a section is specifically a verse or chorus. A system may identify a significant increase in energy or a structural transition without assigning a conventional song-section label.
 
@@ -202,22 +203,15 @@ The music-analysis layer should not need to know the visual meaning of every fea
 
 ### 5.1 Pre-analysis and real-time analysis
 
-**DECIDED** — The intended approach combines whole-track pre-analysis with real-time analysis during playback.
+**DECIDED — Current implementation (whole-track pre-analysis)** — The current implementation performs whole-track pre-analysis in a Web Worker and evaluates the precomputed `Timeline` at the current playback time on every frame. No real-time `AnalyserNode` playback analysis is currently implemented.
 
-Pre-analysis should:
-- Analyze the track as a whole.
-- Identify musical structure and important events.
-- Produce information that can be used to plan visual changes in advance.
-- Help keep major world-generation decisions stable and reproducible.
+Pre-analysis:
+- Analyzes the track as a whole.
+- Produces deterministic time-indexed musical features (`energy`, `bass`, `mid`, `high`, `flux`, plus future rhythmic/structural events).
+- Allows scenarios to plan visual changes and paths in advance (such as road elevation, cave/Nether scheduling, and calm endings).
+- Keeps major world-generation decisions stable and reproducible.
 
-Real-time analysis should:
-- Complement pre-analysis with playback-time amplitude and spectral details.
-- Detect or refine transients and immediate impacts.
-- Support responsive visual details.
-
-**DECIDED** — Real-time audio analysis must not be the sole source for major procedural geometry decisions. Small playback or analysis variations should not cause the core world layout to change unpredictably.
-
-Real-time analysis may influence smaller visual variations and reactive details, but major structural decisions must rely on the deterministic information established during pre-analysis and world generation.
+**PROPOSED — Optional future real-time complement** — If real-time playback analysis (`AnalyserNode`) is added in the future to refine immediate transients or reactive details, it must **not** be the sole source for major procedural geometry decisions. Small playback or analysis variations must never cause the core world layout to change unpredictably.
 
 ### 5.2 Audio source
 
@@ -225,15 +219,15 @@ Real-time analysis may influence smaller visual variations and reactive details,
 
 The source integration should remain isolated from the rest of the application so that the audio pipeline is not permanently coupled to YouTube.
 
-**DECIDED** — The intended processing experience is temporary in-memory audio processing; the application is not intended to provide a music-download feature to users.
+**DECIDED** — The intended processing experience is temporary in-memory audio processing (plus the local browser cache in Section 6.7); the application is not intended to provide a music-download feature to users.
 
-**DECIDED — Acquisition direction (experimental MVP)** — The current direction is to use a Sonora-owned auxiliary backend service to acquire the audio from the public YouTube URL and deliver the resulting audio file to the frontend. The acquisition mechanism is expected to rely on non-official YouTube media-extraction techniques for this personal, unpublished, non-commercial prototype. This is a project-context decision, not a claim of platform approval, long-term reliability, or legal clearance. The extractor is yt-dlp (see `TECHNICAL_ARCHITECTURE.md` Section 5.1 and ADR 0008); its operational feasibility remains **OPEN** and must be validated by a spike.
+**DECIDED — Acquisition mechanism (experimental MVP)** — Sonora uses an auxiliary backend service to acquire the audio from the public YouTube URL and deliver the resulting `m4a` audio file to the frontend. In production (when `RAPIDAPI_KEY` is set), acquisition uses a prioritized 3-provider RapidAPI fallback chain (ADR 0012: `ytMp3M4a` → `ytToMp3` → `audioDownloaderConverter`), because YouTube blocks `yt-dlp` on Cloud Run datacenter IPs; locally (when `RAPIDAPI_KEY` is unset), the backend uses `yt-dlp` (ADR 0008). This relies on non-official extraction techniques for a personal, unpublished, non-commercial prototype and carries no claim of platform approval, long-term reliability, or legal clearance.
 
-**DECIDED** — The backend's responsibility is limited to audio acquisition, conversion (fallback only), temporary handling (memory or temporary disk), and delivery. It must not perform music analysis, musical intelligence, procedural generation, or 3D rendering. Those workloads remain on the user's device.
+**DECIDED** — The backend's responsibility is limited to audio acquisition, temporary handling (memory or temporary disk), and delivery. It must not perform music analysis, musical intelligence, procedural generation, or 3D rendering. Those workloads remain on the user's device.
 
-**DECIDED — Initial delivery direction** — Acquisition is asynchronous. The backend returns a job identifier; the frontend checks job status and, when processing is complete, downloads the complete audio file. The initial target is the original m4a/AAC audio stream delivered without re-encoding (revised from the earlier MP3 192 kbps target; MP3 conversion is only a fallback when no m4a stream exists), for public videos up to 10 minutes. These are initial operating parameters and may be revised after technical tests and hosting constraints are understood.
+**DECIDED — Delivery flow** — Acquisition is asynchronous. The backend returns a job identifier (`202 Accepted`); the frontend polls job status and, when processing is complete, downloads the complete `m4a` audio file for public videos up to 10 minutes (and up to 16 MB). No `ffmpeg` or MP3 fallback exists in the backend runtime.
 
-Temporary processing data may exist only for the duration required to complete the current request. It must not become persistent application data.
+Temporary processing data may exist only for the duration required to complete the current request. It must not become persistent music data.
 
 The user-facing input remains the YouTube video URL. The source integration must remain isolated so the acquisition mechanism can be replaced later.
 
@@ -299,23 +293,15 @@ This is an identity for the exact delivered file, including its container and me
 | Parameter | Definition |
 |---|---|
 | Sample rate | 44,100 Hz |
-| Channels | Stereo (2 channels) |
+| Channels | Stereo (2 channels; mono duplicates the channel view) |
 | Sample format | Float32 |
-| Channel organization | Interleaved |
+| Channel organization | Planar (two separate Float32 channels, non-interleaved) |
 | Byte order | Little-endian |
 | Volume normalization | None |
 
-The interleaved channel order is:
-
-```text
-L0, R0, L1, R1, L2, R2, ...
-```
-
-Both channels are preserved. No automatic volume normalization is applied.
+Both channels are preserved as two separate `Float32Array` channels in memory (avoiding a ~202 MiB interleave copy for a 10-minute track). No automatic volume normalization is applied.
 
 The canonical PCM representation must be used consistently as the deterministic pre-analysis input.
-
-**DECIDED** — The decoded audio is kept as two separate Float32 channels in memory (not interleaved), which avoids a copy of about 202 MiB for a 10-minute track. The values and the sample format are the canonical ones above.
 
 ### 6.5 Silence and audio boundaries
 
@@ -350,7 +336,7 @@ The MVP does not require advanced acoustic fingerprinting, cross-encoding matchi
 
 **DECIDED** — The MVP must not persist music-related data, with one exception: the local audio cache described below.
 
-**DECIDED — Local audio cache (revised by the project owner)** — The client keeps the acquired audio file of each processed YouTube video in browser storage (IndexedDB), keyed by video id, so that entering the same video again does not require a new download. The cache is limited to 500 MB; the least recently used entries are evicted first. The cache is local to the browser, holds only the delivered audio bytes, and never leaves the device. If the cache is unavailable or fails, the app behaves as a cache miss. The server stays stateless.
+**DECIDED — Local audio cache (revised by the project owner)** — The client keeps the acquired audio file of each processed YouTube video in browser storage (IndexedDB, `sonora-audio-cache`), keyed by video id, so that entering the same video again does not require a new download. The cache is limited to 500 MB; the least recently used entries are evicted first. The cache is local to the browser, holds only the delivered audio bytes, and never leaves the device. If the cache is unavailable or fails, the app behaves as a cache miss. The server stores no music data (it only maintains an operational egress counter file in `STATE_FILE`, `/tmp/sonora-state.json` by default, which is ephemeral on Cloud Run). Non-music UI preferences such as the volume slider (`localStorage` `sonora.volume`) are also permitted.
 
 Everything else below remains non-persistent:
 - Source URLs.
@@ -384,16 +370,18 @@ The MVP does not guarantee that a previously generated world can be retrieved fr
 
 **DECIDED — Speed graph (2026-11-15, user-requested; shown by every shipped scenario with a music-driven path, Synthwave Dimension and Voxel Dreamscape)** — Scenarios whose camera speed follows the music show a small non-interactive graph in the top-right corner (Audiosurf-style): the road height profile over the whole track (climbs rise, descents fall; already-played part dimmed), a dot at the current instant and a speed readout (km/h). The line is colored by the road slope: white when flat, shifting to green on climbs and to red on descents, fully saturated at the steepest slope. Scenarios with constant speed do not show it.
 
-**OPEN**
-- Concrete segment length per scenario and the exact retention window (to be calibrated by profiling).
+**DECIDED — Current segment lengths and retention windows**
+- Synthwave Dimension: 80 m near segments / 500 m far segments (`src/scenarios/synthwave/logic.ts`).
+- Voxel Dreamscape: 64 m near segments (8 ahead) / 256 m far segments (`src/scenarios/voxel/logic.ts`).
+- Further calibration for lower-end mobile devices remains **OPEN**.
 
 ## 8. Execution and performance constraints
 
 ### 8.1 Client-side processing
 
-**DECIDED** — All product processing other than source acquisition/delivery must run on the user's device. A Sonora-owned auxiliary backend is permitted solely for acquiring, converting (fallback only), temporarily handling (memory or temporary disk), and delivering the source audio. The backend must not perform audio analysis, music intelligence, procedural generation, or 3D rendering.
+**DECIDED** — All product processing other than source acquisition/delivery must run on the user's device. A Sonora-owned auxiliary backend is permitted solely for acquiring, temporarily handling (memory or temporary disk), and delivering the source audio. The backend must not perform audio analysis, music intelligence, procedural generation, or 3D rendering.
 
-The user's device is the practical limit on processing capacity. The product will not impose artificial usage quotas or a fixed limit on the number of tracks a user may experience.
+The product imposes no commercial usage tiers or user accounts. However, to protect free-tier hosting and third-party API quotas from abuse, the acquisition backend enforces operational limits (`server/config.ts`): per-IP rate limits (3 jobs/min, 10/hr, 25/day), global jobs/hr (30), max file size (16 MB), max duration (10 min), and daily/monthly egress caps (40 MB/day, 600 MB/month). Locally cached tracks in IndexedDB bypass the backend entirely.
 
 This does not imply unlimited performance. The implementation should be designed to work on devices with reasonable processing and 3D graphics capabilities.
 
@@ -416,12 +404,11 @@ Exact minimum hardware, minimum acceptable frame rate, and quality adaptation re
 - Scenario selection on the same initial screen as URL entry.
 - A loading/preparation screen after the user starts the experience.
 - Backend-assisted audio acquisition and delivery, with decoding, analysis, music intelligence, procedural generation, and rendering on the client.
-- Temporary in-memory processing without persistent storage of music-related data.
-- Whole-track pre-analysis combined with real-time audio analysis.
-- Reactive, rhythmic, and practical structural/interpretive analysis as described in Section 4.2.
-- Three initial scenarios based on the supplied concept arts (two implemented so far: Voxel Dreamscape and Synthwave Dimension; Cybernetic Corridor is pending).
+- Temporary in-memory processing without persistent storage of music-related data (except the local IndexedDB audio-byte cache, Section 6.7).
+- Whole-track pre-analysis in a Web Worker producing 5 continuous 100 Hz reactive tracks (`energy`, `bass`, `mid`, `high`, `flux`); scenario-local rhythmic/section heuristics in Voxel Dreamscape; shared rhythmic/structural analysis and optional real-time `AnalyserNode` refinement remain future work.
+- Two shipped scenarios (Synthwave Dimension and Voxel Dreamscape); Cybernetic Corridor is planned and pending.
 - Automatic playback and world progression once preparation is complete.
-- No user-facing pause, resume, seek, rewind, fast-forward, or speed controls.
+- No user-facing transport controls (pause, resume, seek, rewind, fast-forward, or playback-speed controls); a persistent bottom-left volume slider is provided.
 - A continuously forward-moving first-person camera with horizontal look limited to ±65° and vertical look to +55° up and -30° down, independently.
 - Secondary environmental entities are allowed, provided they do not become the protagonist or control the camera route.
 - Deterministic world identity based on SHA-256 of the delivered audio file bytes, scenario identifier, scenario version, and generation version.
@@ -438,7 +425,6 @@ Exact minimum hardware, minimum acceptable frame rate, and quality adaptation re
 
 **OPEN**
 - Minimum acceptable performance floor and the exact supported browsers/devices (the 60 FPS at 1080p target and mobile inclusion are decided in Section 8.2).
-- Whether scenario previews are shown on the initial screen.
 - Exact scenario names and visual details beyond the approved concept-art direction.
 
 ## 10. Out of scope or not yet committed
@@ -447,16 +433,16 @@ The following are not approved requirements unless explicitly added later:
 - Photorealistic rendering.
 - User-facing controls for detailed musical mappings.
 - Manual editing of procedural-generation parameters.
-- User-facing playback controls in the MVP.
+- User-facing transport controls (pause, seek, speed) in the MVP.
 - Advanced acoustic fingerprinting or recognition of equivalent recordings across different encodings.
 - Cataloging, history, or persistent storage of generated identities and analysis results (the local audio file cache of Section 6.7 is the only exception).
 - Instrument identification, stem separation, or advanced semantic music understanding.
-- Technology choices beyond those approved in `TECH_STACK.md` (for example a specific audio-analysis library, which is not adopted).
+- Technology choices beyond those approved in `docs/TECH_STACK.md` (for example a specific audio-analysis library, which is not adopted).
 
 ## 11. Open product questions
 
 1. What is the minimum acceptable frame rate floor and hardware capability (the 60 FPS at 1080p target is decided)?
-2. Should scenario previews be shown on the initial screen?
+2. When should shared rhythmic/structural timeline events and the third scenario (Cybernetic Corridor) be prioritized?
 
 ## 12. Change policy
 

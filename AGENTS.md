@@ -8,11 +8,11 @@ Sonora is a personal portfolio project: a web experience that analyzes music and
 
 Before planning or implementing a task, read:
 
-1. `PRODUCT_SPEC.md` for product goals, user experience, behavior, and requirements.
-2. `TECHNICAL_ARCHITECTURE.md` for the current technical direction, module responsibilities, constraints, and implementation conventions.
-3. `TECH_STACK.md` for approved technology decisions and their rationale (ADRs 0001–0005).
-
-If the repository later places these documents under a `docs/` directory, preserve the same filenames and update paths consistently.
+1. `.specify/memory/constitution.md` for the project's non-negotiable principles, constraints, and governance rules.
+2. `docs/PRODUCT_SPEC.md` for product goals, user experience, behavior, and requirements.
+3. `docs/TECHNICAL_ARCHITECTURE.md` for the current technical direction, module responsibilities, constraints, and implementation conventions.
+4. `docs/TECH_STACK.md` for approved technology decisions and their rationale (ADRs 0001–0012).
+5. `docs/DEPLOYMENT.md` when working on hosting, CI/CD, environment variables, or backend operations.
 
 ## Authority and status of information
 
@@ -41,11 +41,13 @@ Do not turn an implementation preference or an example into a product requiremen
 
 ## Documentation maintenance
 
-When an approved change affects product behavior, update `PRODUCT_SPEC.md`.
+When an approved change affects product behavior, update `docs/PRODUCT_SPEC.md`.
 
-When an approved change affects technologies, module responsibilities, interfaces, data flow, project structure, or engineering conventions, update `TECHNICAL_ARCHITECTURE.md`.
+When an approved change affects technologies, module responsibilities, interfaces, data flow, project structure, or engineering conventions, update `docs/TECHNICAL_ARCHITECTURE.md`.
 
-For a significant approved technology or architecture decision, add or update a concise ADR section in `TECH_STACK.md`, keeping all approved stack ADRs consolidated in that file as requested for this project. Do not create separate decision files unless the user explicitly changes this documentation convention. Do not create ADRs for routine implementation details.
+For a significant approved technology or architecture decision, add or update a concise ADR section in `docs/TECH_STACK.md`, keeping all approved stack ADRs consolidated in that file as requested for this project. Do not create separate decision files unless the user explicitly changes this documentation convention. Do not create ADRs for routine implementation details.
+
+When an approved change affects hosting, workflows, or operational guardrails, update `docs/DEPLOYMENT.md`.
 
 Keep documentation concise and consistent with the implementation. Preserve the distinction between DECIDED, PROPOSED, and OPEN. Do not silently promote a proposal to a decision.
 
