@@ -2,10 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { analyzeTrack } from '../src/audio/analysis/analyze.ts';
 import { Timeline } from '../src/audio/intelligence/timeline.ts';
-import { amplitudeAt, synthwaveLogic } from '../src/scenarios/synthwave/logic.ts';
-import { PATH } from '../src/scenarios/synthwave/path.ts';
+import { amplitudeAt, ARCH_SPACING, synthwaveLogic, type SynthwaveSegment } from '../src/scenarios/synthwave/logic.ts';
+import { PATH, synthwaveArcSignals, synthwaveClimaxSpans } from '../src/scenarios/synthwave/path.ts';
 import { createWorldSeed, deriveSeed } from '../src/world/identity/seed.ts';
 import { SegmentManager } from '../src/world/segments/manager.ts';
+import { SegmentQueue, type DispatchedSegment } from '../src/world/generation/segmentQueue.ts';
 import { PITCH_DOWN_LIMIT_RAD, PITCH_UP_LIMIT_RAD, YAW_LIMIT_RAD, LookState } from '../src/experience/camera/lookState.ts';
 import type { SegmentInput } from '../src/scenarios/types.ts';
 
@@ -244,4 +245,230 @@ test('synthwave path: after the music ends the road is flat and the camera slows
   const abrupt = synthwaveLogic.createPath!(levelTimeline(60, () => 0.8));
   assert.ok(Math.abs(kmhAt(abrupt, 63.5) - PATH.endKmh) < 0.5, `${kmhAt(abrupt, 63.5)} km/h`);
   assert.ok(Math.abs(abrupt.timeAt(abrupt.distanceAt(64)) - 64) < 1e-6);
+});
+
+test('synthwave US1: S-curve slope saturation, mean-centered compressed contrast, low-contrast boost, silence flatness, 10-min bounds, v18', () => {
+  assert.equal(synthwaveLogic.version, 18);
+
+  // 1. S-curve saturation: never hard-clips flat at ±maxSlope even on extreme jumps
+  const extreme = synthwaveLogic.createPath!(levelTimeline(60, (t) => (t % 12 < 6 ? 0.05 : 1.0)));
+  let maxAbsSlope = 0;
+  for (let t = 0; t < 58; t += 0.1) {
+    const s = Math.abs(extreme.slopeAt(t));
+    assert.ok(s < PATH.maxSlope, `slope ${s} must saturate smoothly strictly below ${PATH.maxSlope}`);
+    if (s > maxAbsSlope) maxAbsSlope = s;
+  }
+  assert.ok(maxAbsSlope > 0.45, `extreme track still reaches steep slopes (${maxAbsSlope})`);
+
+  // 2. Heavily compressed track (0.75..0.95): balanced climbs and descents
+  const compressed = synthwaveLogic.createPath!(levelTimeline(60, (t) => 0.85 + 0.08 * Math.sin((t / 6) * Math.PI)));
+  let climbs = 0, descents = 0;
+  for (let t = 2; t < 48; t += 0.2) {
+    const s = compressed.slopeAt(t);
+    if (s > 0.05) climbs++;
+    if (s < -0.05) descents++;
+  }
+  assert.ok(climbs > 20 && descents > 20, `compressed track produces both climbs (${climbs}) and descents (${descents})`);
+
+  // 3. Low-contrast non-silent track: minimum relief contrast is boosted
+  const gentle = synthwaveLogic.createPath!(levelTimeline(60, (t) => 0.5 + 0.03 * Math.sin(t / 4)));
+  let lo = Infinity, hi = -Infinity;
+  for (let t = 2; t < 48; t += 0.2) {
+    const s = gentle.slopeAt(t);
+    if (s < lo) lo = s;
+    if (s > hi) hi = s;
+  }
+  assert.ok(hi - lo >= 0.25, `low-contrast track boosted to perceptible relief (${hi - lo})`);
+
+  // 4. Silence: 100% flat
+  const silent = synthwaveLogic.createPath!(levelTimeline(30, () => 0));
+  for (let t = 0; t <= 30; t += 0.5) {
+    assert.equal(silent.slopeAt(t), 0);
+    assert.equal(silent.heightAt(t), 0);
+  }
+
+  // 5. 10-minute synthetic timeline builds cleanly and stays finite/bounded
+  const longTl = levelTimeline(600, (t) => 0.5 + 0.35 * Math.sin(t / 15));
+  const longPath = synthwaveLogic.createPath!(longTl);
+  assert.ok(Number.isFinite(longPath.heightAt(599)) && longPath.distanceAt(600) > 10000);
+});
+
+test('synthwave US2: dynamic fovAt range >= 18 deg, calm/epilogue settling to 70 deg, S-curved interpret, roadSlope seam & determinism', () => {
+  const tl = levelTimeline(90, (t) => (t < 80 ? (t % 16 < 8 ? 0.08 : 0.95) : 0.1));
+  const path = synthwaveLogic.createPath!(tl);
+  assert.ok(path.fovAt, 'SynthwavePath implements fovAt');
+
+  let minFov = Infinity, maxFov = -Infinity;
+  for (let t = 2; t < 75; t += 0.1) {
+    const f = path.fovAt!(t);
+    assert.ok(f >= PATH.fovMinDeg - 1e-6 && f <= PATH.fovMaxDeg + 1e-6, `fov ${f} within [${PATH.fovMinDeg}, ${PATH.fovMaxDeg}]`);
+    if (f < minFov) minFov = f;
+    if (f > maxFov) maxFov = f;
+  }
+  assert.ok(maxFov - minFov >= 18, `FOV span ${(maxFov - minFov).toFixed(2)} deg should be >= 18 deg`);
+
+  // Calm ending and epilogue settle smoothly to 70 deg
+  assert.ok(Math.abs(path.fovAt!(88) - PATH.fovNeutralDeg) < 1.0, `calm ending FOV ${path.fovAt!(88)}`);
+  assert.ok(Math.abs(path.fovAt!(93) - PATH.fovNeutralDeg) < 0.5, `epilogue FOV ${path.fovAt!(93)}`);
+
+  // S-curved interpret suppresses low values and boosts high values relative to linear midpoint
+  const seed = createWorldSeed({ audioIdentity: 'a'.repeat(64), scenarioId: 'synthwave', scenarioVersion: synthwaveLogic.version });
+  const pLow = synthwaveLogic.interpret({ energy: 0.2, bass: 0.2, mid: 0.2, high: 0.2, flux: 0.2 }, seed);
+  const pMid = synthwaveLogic.interpret({ energy: 0.5, bass: 0.5, mid: 0.5, high: 0.5, flux: 0.5 }, seed);
+  const pHigh = synthwaveLogic.interpret({ energy: 0.8, bass: 0.8, mid: 0.8, high: 0.8, flux: 0.8 }, seed);
+  assert.ok(pLow.mountainPulse < 0.25 * 0.2, 'S-curve suppresses low bass pulse');
+  assert.ok(Math.abs(pMid.mountainPulse - 0.25 * 0.5) < 1e-6, 'S-curve preserves midpoint');
+  assert.ok(pHigh.mountainPulse > 0.25 * 0.8, 'S-curve boosts high bass pulse');
+
+  // roadSlope seam continuity & determinism on near segments
+  const segA = synthwaveLogic.generateSegment({ worldSeed: seed, seed: deriveSeed(seed, 'segment', 3), index: 3, startDistance: 3 * L, length: L, speed: 30, timeline: tl, path });
+  const segB = synthwaveLogic.generateSegment({ worldSeed: seed, seed: deriveSeed(seed, 'segment', 4), index: 4, startDistance: 4 * L, length: L, speed: 30, timeline: tl, path });
+  assert.equal(segA.roadSlope.length, segA.rows + 1);
+  assert.equal(segA.roadSlope[segA.rows], segB.roadSlope[0], 'roadSlope shares exact seam value');
+  const segA2 = synthwaveLogic.generateSegment({ worldSeed: seed, seed: deriveSeed(seed, 'segment', 3), index: 3, startDistance: 3 * L, length: L, speed: 30, timeline: tl, path });
+  assert.deepEqual(segA.roadSlope, segA2.roadSlope, 'roadSlope is deterministic');
+});
+
+test('synthwave US3: climax spans target top 15-20%, empty on silence, excluded on calm ending, graceful on <15s, origin-point ownership', () => {
+  // 1. Track with two clear peaks (~18% total) and a calm ending
+  const tl = levelTimeline(100, (t) => {
+    if (t >= 85) return 0.12;
+    if ((t >= 20 && t < 29) || (t >= 55 && t < 64)) return 0.98;
+    return 0.35 + 0.05 * Math.sin(t);
+  });
+  const spans = synthwaveClimaxSpans(tl);
+  assert.ok(spans.length >= 2, `expected climax spans on peaks, got ${spans.length}`);
+  for (const s of spans) {
+    assert.ok(s.t1 <= 87.5, `calm ending excluded from climax spans (${s.t0}..${s.t1})`);
+  }
+
+  // 2. Empty on silence
+  assert.equal(synthwaveClimaxSpans(levelTimeline(30, () => 0)).length, 0);
+
+  // 3. Graceful on very short (< 15 s) track
+  const shortSpans = synthwaveClimaxSpans(levelTimeline(8, (t) => (t > 5 ? 0.95 : 0.3)));
+  assert.ok(Array.isArray(shortSpans));
+
+  // 4. Origin-point ownership across near segments, empty on far segments, deterministic on replay
+  const path = synthwaveLogic.createPath!(tl);
+  const seed = createWorldSeed({ audioIdentity: 'c'.repeat(64), scenarioId: 'synthwave', scenarioVersion: synthwaveLogic.version });
+  const seenD = new Set<number>();
+  let totalArchways = 0;
+  const startSeg = Math.floor(path.distanceAt(18) / L);
+  const endSeg = Math.ceil(path.distanceAt(32) / L);
+  for (let idx = startSeg; idx <= endSeg; idx++) {
+    const seg = synthwaveLogic.generateSegment({ worldSeed: seed, seed: deriveSeed(seed, 'segment', idx), index: idx, startDistance: idx * L, length: L, speed: 30, timeline: tl, path });
+    for (let i = 0; i < seg.archways.length; i += 3) {
+      const d = seg.archways[i]!;
+      assert.ok(d >= idx * L && d < (idx + 1) * L, `origin-point ownership: ${d} in [${idx * L}, ${(idx + 1) * L})`);
+      assert.equal(d % ARCH_SPACING, 0, 'aligned to ARCH_SPACING');
+      assert.ok(!seenD.has(d), `no duplicate archway at ${d}`);
+      seenD.add(d);
+      totalArchways++;
+    }
+    const replay = synthwaveLogic.generateSegment({ worldSeed: seed, seed: deriveSeed(seed, 'segment', idx), index: idx, startDistance: idx * L, length: L, speed: 30, timeline: tl, path });
+    assert.deepEqual(seg.archways, replay.archways, 'archway placement is deterministic');
+  }
+  assert.ok(totalArchways > 0, 'climax peak generated archways');
+
+  const farSeg = synthwaveLogic.farField!.generateSegment({ worldSeed: seed, seed: deriveSeed(seed, 'far-segment', 0), index: 0, startDistance: 0, length: 500, speed: 30, timeline: tl, path }) as SynthwaveSegment;
+  assert.equal(farSeg.archways.length, 0, 'far segments carry no archways');
+});
+
+test('synthwave US4: synthwaveArcSignals peak >= 0.4 vs steady <= 0.15, seam continuity, determinism, silence zeroing', () => {
+  // 1. Steady track: both valley & buildup <= 0.15
+  const steadyArc = synthwaveArcSignals(levelTimeline(60, () => 0.5));
+  let maxSV = 0, maxSB = 0;
+  for (let i = 0; i < steadyArc.valley.length; i++) {
+    if (steadyArc.valley[i]! > maxSV) maxSV = steadyArc.valley[i]!;
+    if (steadyArc.buildup[i]! > maxSB) maxSB = steadyArc.buildup[i]!;
+  }
+  assert.ok(maxSV <= 0.15 && maxSB <= 0.15, `steady baseline valley=${maxSV} buildup=${maxSB}`);
+
+  // 2. Breakdown valley (20..26 s) -> rising buildup (26..32 s) -> drop (32..50 s)
+  const dynTl = levelTimeline(60, (t) => {
+    if (t < 20) return 0.75;
+    if (t < 26) return 0.1;
+    if (t < 32) return 0.1 + ((t - 26) / 6) * 0.85;
+    return 0.95;
+  });
+  const arc = synthwaveArcSignals(dynTl);
+  let peakV = 0, peakB = 0;
+  for (let i = 2000; i < 2600; i++) peakV = Math.max(peakV, arc.valley[i]!);
+  for (let i = 2600; i < 3300; i++) peakB = Math.max(peakB, arc.buildup[i]!);
+  assert.ok(peakV >= 0.4, `valley peak ${peakV} >= 0.4`);
+  assert.ok(peakB >= 0.4, `buildup peak ${peakB} >= 0.4`);
+
+  // 3. Segment seam continuity & determinism
+  const path = synthwaveLogic.createPath!(dynTl);
+  const seed = createWorldSeed({ audioIdentity: 'd'.repeat(64), scenarioId: 'synthwave', scenarioVersion: synthwaveLogic.version });
+  const segA = synthwaveLogic.generateSegment({ worldSeed: seed, seed: deriveSeed(seed, 'segment', 4), index: 4, startDistance: 4 * L, length: L, speed: 30, timeline: dynTl, path });
+  const segB = synthwaveLogic.generateSegment({ worldSeed: seed, seed: deriveSeed(seed, 'segment', 5), index: 5, startDistance: 5 * L, length: L, speed: 30, timeline: dynTl, path });
+  assert.equal(segA.valley[segA.rows], segB.valley[0], 'valley shares exact seam');
+  assert.equal(segA.buildup[segA.rows], segB.buildup[0], 'buildup shares exact seam');
+  const segA2 = synthwaveLogic.generateSegment({ worldSeed: seed, seed: deriveSeed(seed, 'segment', 4), index: 4, startDistance: 4 * L, length: L, speed: 30, timeline: dynTl, path });
+  assert.deepEqual(segA.valley, segA2.valley);
+  assert.deepEqual(segA.buildup, segA2.buildup);
+
+  // 4. Silence: identically 0
+  const silentArc = synthwaveArcSignals(levelTimeline(30, () => 0));
+  for (let i = 0; i < silentArc.valley.length; i++) {
+    assert.equal(silentArc.valley[i], 0);
+    assert.equal(silentArc.buildup[i], 0);
+  }
+});
+
+test('segment queue: dispatches one at a time, prioritizes ahead far then near, and cancels stale queued jobs', async () => {
+  const dispatched: DispatchedSegment[] = [];
+  const queue = new SegmentQueue((job) => dispatched.push(job));
+
+  const addedNear: number[] = [];
+  const addedFar: number[] = [];
+  const near = new SegmentManager<number>({
+    length: 10, ahead: 3, behind: 1,
+    source: {
+      request: (i) => queue.enqueue(i, 'near') as Promise<number>,
+      cancel: (i) => { queue.cancel(i, 'near'); },
+      prioritize: (cur) => queue.setCurrent('near', cur),
+    },
+    onAdd: (i) => addedNear.push(i),
+    onRemove: () => undefined,
+    onError: (e) => { throw e; },
+  });
+  const far = new SegmentManager<number>({
+    length: 40, ahead: 2, behind: 0,
+    source: {
+      request: (i) => queue.enqueue(i, 'far') as Promise<number>,
+      cancel: (i) => { queue.cancel(i, 'far'); },
+      prioritize: (cur) => queue.setCurrent('far', cur),
+    },
+    onAdd: (i) => addedFar.push(i),
+    onRemove: () => undefined,
+    onError: (e) => { throw e; },
+  });
+
+  // Camera starts at 0: near 0 is dispatched immediately (1 in-flight); remaining near & far jobs wait in queue.
+  const pNear0 = near.update(0);
+  const pFar0 = far.update(0);
+  assert.equal(dispatched.length, 1);
+  assert.deepEqual({ layer: dispatched[0]!.layer, index: dispatched[0]!.index }, { layer: 'near', index: 0 });
+
+  // Before near 0 even finishes, the camera jumps far ahead to distance 65 (near cur=6, window [5..9]; far cur=1, window [1..3]).
+  // Stale queued near segments (1, 2, 3, -1) and far segment (0) must be cancelled before ever reaching the Worker.
+  const pNear1 = near.update(65);
+  const pFar1 = far.update(65);
+
+  // Drain all jobs until queue is empty.
+  while (queue.isBusy) {
+    const active = dispatched[dispatched.length - 1]!;
+    queue.complete(active.id, active.index);
+  }
+  await Promise.all([pNear0, pFar0, pNear1, pFar1]);
+
+  const keys = dispatched.map((d) => `${d.layer}:${d.index}`);
+  // After initial in-flight near:0, ahead far (1, 2, 3) run first, then ahead near (6, 7, 8, 9), then behind near (5).
+  assert.deepEqual(keys, ['near:0', 'far:1', 'far:2', 'far:3', 'near:6', 'near:7', 'near:8', 'near:9', 'near:5']);
+  // Stale near:0 was discarded on completion; cancelled jobs never ran and never got added.
+  assert.deepEqual([...addedNear].sort((a, b) => a - b), [5, 6, 7, 8, 9]);
+  assert.deepEqual([...addedFar].sort((a, b) => a - b), [1, 2, 3]);
 });

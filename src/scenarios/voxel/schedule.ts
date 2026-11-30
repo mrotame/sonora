@@ -5,7 +5,8 @@
 // caves -> open). Time of day starts at dawn; every exit from the Nether leaves the world at a later hour: the last exit
 // is at night, the one before it at sunset, earlier ones from morning to afternoon. Without a visit the day runs from
 // dawn to midnight. Everything is a pure function of the timeline, memoized per timeline.
-import type { Timeline } from '../../audio/intelligence/timeline.ts';
+import { SILENCE_LEVEL, type Timeline } from '../../audio/intelligence/timeline.ts';
+import { selectClimaxSpans, type TimeSpan } from '../dynamics.ts';
 import { intensityCurves } from './path.ts';
 
 export const SCHEDULE = {
@@ -166,4 +167,46 @@ export function hourAt(s: Schedule, t: number): number {
     prevHour = next;
   }
   return prevHour; // after the last exit: night
+}
+
+const climaxCache = new WeakMap<Timeline, readonly TimeSpan[]>();
+
+/**
+ * Deterministically selects the top 20% most intense passages inside each scheduled Nether visit
+ * for voxel-native nether-brick climax archway placement.
+ */
+export function netherClimaxSpans(timeline: Timeline): readonly TimeSpan[] {
+  const hit = climaxCache.get(timeline);
+  if (hit) return hit;
+
+  const schedule = scheduleOf(timeline);
+  if (schedule.intervals.length === 0) {
+    climaxCache.set(timeline, []);
+    return [];
+  }
+
+  const { rate, tracks } = timeline.data;
+  const detail = intensityCurves(timeline).detail;
+  const out: TimeSpan[] = [];
+
+  for (const iv of schedule.intervals) {
+    const startFrame = Math.max(0, Math.floor(iv.t0 * rate));
+    const endFrame = Math.min(detail.length - 1, Math.ceil(iv.t1 * rate));
+    if (endFrame <= startFrame) continue;
+    const visitSpans = selectClimaxSpans(detail, tracks.energy, SILENCE_LEVEL, rate, {
+      share: 0.2,
+      minSpanS: 1.0,
+      minGapS: 1.0,
+      startFrame,
+      endFrame,
+    });
+    for (const s of visitSpans) {
+      const t0 = Math.max(iv.t0, s.t0);
+      const t1 = Math.min(iv.t1, s.t1);
+      if (t1 > t0) out.push({ t0, t1 });
+    }
+  }
+
+  climaxCache.set(timeline, out);
+  return out;
 }

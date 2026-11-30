@@ -5,6 +5,7 @@
 // back to dark, and two hits in a row ("tum-tum") read as two flashes. The tracks are computed once per timeline
 // (memoized) and each segment carries the slice around its time span. Pure function of the timeline.
 import { SILENCE_LEVEL, type Timeline } from '../../audio/intelligence/timeline.ts';
+import { sigmoidResponse } from '../dynamics.ts';
 
 export const LEVEL_PULSE = {
   /** Window (s, centred) of the local floor (mean) and of the local peak (max) of the band level. */
@@ -47,7 +48,7 @@ function pulseOf(level: Float32Array, energy: Float32Array, rate: number): Float
     const a = Math.max(0, i - rf), b = Math.min(n, i + rf + 1);
     const floor = (prefix[b]! - prefix[a]!) / (b - a);
     const range = Math.max(LEVEL_PULSE.minRange, level[dq[head]!]! - floor);
-    out[i] = Math.min(1, Math.max(0, (level[i]! - floor) / range));
+    out[i] = sigmoidResponse(Math.min(1, Math.max(0, (level[i]! - floor) / range)));
   }
   return out;
 }

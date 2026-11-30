@@ -112,7 +112,16 @@ export function railDeckLayer(deckOffsetAt: (bd: number) => number | null, bd: n
 }
 
 /** Nether volume of the rows [startRow, startRow + length) whose deck layer is `deckAt(bd)` (null = not in the Nether). */
-export function buildNetherVolume(t: TerrainSalts, coreStart: number, coreLength: number, deckOffsetAt: (bd: number) => number | null, portals: { bd: number; offset: number }[], margin = 0, postAt?: (bd: number) => boolean): Volume | null {
+export function buildNetherVolume(
+  t: TerrainSalts,
+  coreStart: number,
+  coreLength: number,
+  deckOffsetAt: (bd: number) => number | null,
+  portals: { bd: number; offset: number }[],
+  margin = 0,
+  postAt?: (bd: number) => boolean,
+  archwayAt?: (bd: number) => boolean,
+): Volume | null {
   // `margin` extra rows on each side carry only the light of the neighbours (see buildVolume).
   const startRow = coreStart - margin, length = coreLength + 2 * margin;
   let rows = 0, minDl = Infinity, maxDl = -Infinity;
@@ -313,8 +322,19 @@ export function buildNetherVolume(t: TerrainSalts, coreStart: number, coreLength
     }
     const powered = ((bd % NETHER.poweredSpacing) + NETHER.poweredSpacing) % NETHER.poweredSpacing === 0;
     set(0, dl + 1, bd, powered ? B.poweredRail : B.rail);
+    // Climax archways on peak passages: nether-brick columns, corbels, lintel, and pulsing glowstone keystone,
+    // strictly cleared by > 4 rows from every portal and >= 2.6 m above seated eye height.
+    const archway = Boolean(archwayAt?.(bd)) && !portals.some((p) => Math.abs(p.bd - bd) <= 4);
+    if (archway) {
+      for (const s of [-1, 1]) {
+        for (let y = dl; y <= dl + 6; y++) set(s * 3, y, bd, B.netherBricks);
+        set(s * 2, dl + 5, bd, B.netherBricks);
+      }
+      for (let bx = -3; bx <= 3; bx++) set(bx, dl + 6, bd, B.netherBricks);
+      set(0, dl + 6, bd, B.netherGlowstone);
+    }
     // Light posts standing on the bridge (they used to hang in mid-air above the corridor, with nothing under them).
-    const post = (postAt ? postAt(bd) : ((bd % NETHER.postSpacing) + NETHER.postSpacing) % NETHER.postSpacing === 0) && !portals.some((p) => Math.abs(p.bd - bd) <= 1);
+    const post = !archway && (postAt ? postAt(bd) : ((bd % NETHER.postSpacing) + NETHER.postSpacing) % NETHER.postSpacing === 0) && !portals.some((p) => Math.abs(p.bd - bd) <= 1);
     if (post) for (const s of [-1, 1]) {
       const px = s * NETHER.postX;
       set(px, dl, bd, B.netherBricks);

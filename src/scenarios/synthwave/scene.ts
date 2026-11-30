@@ -5,6 +5,7 @@
 import * as THREE from 'three';
 import type { ScenarioScene } from '../types.ts';
 import { FAR_TERRAIN, TERRAIN, synthwaveLogic, type SynthwaveParams, type SynthwaveSegment } from './logic.ts';
+import { PATH } from './path.ts';
 
 // Two terrain layers: detailed near segments and a coarse far field (FAR_TERRAIN) that reaches kilometres ahead.
 // Both ranges come from the streaming windows, so the hand-over and the fog always stay inside loaded terrain.
@@ -61,6 +62,8 @@ const EMBER_ROAD_STEP = 10;
 const EMBER_ROAD_SAMPLES = Math.ceil(EMBER_BOX[2] / EMBER_ROAD_STEP) + 1;
 /** Ember diameter in world units, for perspective-correct point size. */
 const EMBER_SIZE = 0.2;
+/** Maximum number of simultaneously rendered climax archway instances across loaded near segments. */
+const ARCH_CAPACITY = 128;
 
 // Sky color for a view direction. Shared by the sky dome and the terrain fog, so distant terrain dissolves
 // into exactly the sky behind it and the far end of the loaded segments has no visible edge.
@@ -71,6 +74,9 @@ const SKY_COLOR = /* glsl */ `
   uniform vec3 uStars; // x: bass-lit stars, y: mid-lit stars, z: high-lit stars
   uniform float uFlash;
   uniform float uSalt;
+  uniform float uSlopeTemp; // -1 (cool climb) .. 0 (flat) .. +1 (warm descent)
+  uniform float uValley; // 0..1 musical valley calmness
+  uniform float uBuildup; // 0..1 pre-climax buildup tension
 
   float hash(vec3 p) {
     p = fract(p * vec3(443.897, 441.423, 437.195));
@@ -84,15 +90,24 @@ const SKY_COLOR = /* glsl */ `
   // horizon ring. Distant terrain fades into this, so it hides what lies behind it (the sun no longer shows through).
   vec3 skyHaze(vec3 dir) {
     float elev = dir.y;
+    float cool = max(-uSlopeTemp, 0.0);
+    float warm = max(uSlopeTemp, 0.0);
     vec3 top = vec3(0.02, 0.0, 0.10);
     vec3 col = mix(uHorizon, top, smoothstep(0.0, 0.75, elev));
 
-    // Horizon haze: two soft bands just above the horizon.
-    col += vec3(0.55, 0.10, 0.45) * exp(-abs(elev - 0.02) * 28.0) * 0.35;
-    col += vec3(0.15, 0.35, 0.70) * exp(-abs(elev - 0.075) * 40.0) * 0.12;
+    // Horizon haze: two soft bands just above the horizon, subtly shifted by road slope temperature and buildup.
+    vec3 lowBand = vec3(0.55, 0.10, 0.45);
+    lowBand = mix(lowBand, vec3(0.32, 0.22, 0.72), cool * 0.45);
+    lowBand = mix(lowBand, vec3(0.85, 0.24, 0.30), warm * 0.45);
+    vec3 highBand = mix(vec3(0.15, 0.35, 0.70), vec3(0.45, 0.24, 0.58), warm * 0.35);
+    col += lowBand * exp(-abs(elev - 0.02) * 28.0) * (0.35 + 0.08 * warm + 0.16 * uBuildup);
+    col += highBand * exp(-abs(elev - 0.075) * 40.0) * (0.12 + 0.05 * cool + 0.06 * uBuildup);
 
     float ang = acos(clamp(dot(dir, SUN_DIR), -1.0, 1.0));
-    col += vec3(1.0, 0.25, 0.5) * exp(-ang * 4.5) * (0.25 + 0.75 * uSunGlow);
+    vec3 sunAura = mix(vec3(1.0, 0.25, 0.5), vec3(1.0, 0.42, 0.22), warm * 0.4);
+    sunAura = mix(sunAura, vec3(0.65, 0.32, 0.85), cool * 0.35);
+    float auraFalloff = mix(4.5, 3.4, uValley);
+    col += sunAura * exp(-ang * auraFalloff) * (0.25 + 0.75 * uSunGlow + 0.35 * uBuildup);
     col += vec3(1.0, 0.3, 0.7) * uFlash * 0.12 * (1.0 - smoothstep(0.0, 0.5, elev));
     return col;
   }
@@ -109,18 +124,19 @@ const SKY_COLOR = /* glsl */ `
     float mask = rel > 0.0 ? 1.0 : step(fract(rel * 8.0), thick);
     float disc = smoothstep(r, r - 0.004, ang) * mask;
     vec3 sunColor = mix(vec3(1.0, 0.88, 0.30), vec3(1.0, 0.18, 0.55), smoothstep(0.2, -0.9, rel));
-    // Thin halo ring around the sun.
-    col += vec3(1.0, 0.45, 0.75) * exp(-abs(ang - r * 1.35) * 90.0) * 0.35 * (0.4 + 0.6 * uSunGlow);
+    // Thin halo ring around the sun: softer in valleys, heightened during pre-climax buildups.
+    float haloWidth = mix(90.0, 52.0, uValley);
+    col += vec3(1.0, 0.45, 0.75) * exp(-abs(ang - r * 1.35) * haloWidth) * (0.35 + 0.45 * uBuildup) * (0.4 + 0.6 * uSunGlow);
     col = mix(col, sunColor, disc);
 
-    // Stars in three populations: bass (40%), mid (45%), high (15%); each twinkles on its own band.
+    // Stars in three populations: bass (40%), mid (45%), high (15%); clearer during musical valleys.
     vec3 cell = floor(dir * 220.0);
     float h = hash(cell);
-    float star = step(0.9975, h) * smoothstep(0.08, 0.35, elev);
+    float star = step(mix(0.9975, 0.9958, uValley), h) * smoothstep(0.08, 0.35, elev);
     float pick = hash(cell + 7.7);
     float band = pick < 0.40 ? uStars.x : (pick < 0.85 ? uStars.y : uStars.z);
     vec3 starTint = pick < 0.40 ? vec3(1.0, 0.65, 0.9) : (pick < 0.85 ? vec3(0.8, 0.9, 1.0) : vec3(0.6, 1.0, 1.0));
-    col += starTint * star * band;
+    col += starTint * star * band * (1.0 + 0.45 * uValley);
     // The distant skyline is real geometry now (horizon ring: plain, city and ridge), so it sits on the ground.
     return col;
   }
@@ -443,7 +459,11 @@ const TERRAIN_FRAGMENT = /* glsl */ `
     float line = neonGrid(vWorld.xz);
 
     vec3 cyan = vec3(0.10, 0.90, 1.00);
+    float cool = max(-uSlopeTemp, 0.0);
+    float warm = max(uSlopeTemp, 0.0);
     vec3 magenta = vec3(1.00, 0.15, 0.75);
+    magenta = mix(magenta, vec3(0.55, 0.35, 1.00), cool * 0.40);
+    magenta = mix(magenta, vec3(1.00, 0.34, 0.28), warm * 0.40);
     float peak = smoothstep(0.0, 12.0, h); // 0 on the flat ground, 1 on the (magenta) mountain peaks
     vec3 lineColor = mix(cyan, magenta, peak);
     float onRoad = 1.0 - step(uRoadHalf, ax);
@@ -504,6 +524,7 @@ const EMBER_VERTEX = /* glsl */ `
   uniform float uRoad[${EMBER_ROAD_SAMPLES}];
   uniform float uTime; // track time (s)
   uniform float uViewport; // drawing buffer height in device pixels
+  uniform float uValley; // 0..1 musical valley calmness
   varying float vAlpha;
   varying vec3 vColor;
 
@@ -523,7 +544,7 @@ const EMBER_VERTEX = /* glsl */ `
     float fall = 0.6 + 0.9 * fract(r.z * 3.71); // world units per second, own speed per ember
     float fy = fract(r.y - uTime * fall / uBox.y); // 1 at the top of the box, wraps from the bottom to the top
     vec3 p;
-    float sway = sin(uTime * (0.3 + 0.3 * r.y) + r.w * 6.2831) * 1.5;
+    float sway = sin(uTime * (0.3 + 0.3 * r.y) + r.w * 6.2831) * mix(1.5, 0.55, uValley);
     p.x = wrapInto(r.x * uBox.x, cameraPosition.x - 0.5 * uBox.x, uBox.x) + sway;
     // The camera travels toward -z: keep ${EMBER_BEHIND} units of the box behind it and the rest ahead.
     p.z = wrapInto(r.z * uBox.z, cameraPosition.z + ${EMBER_BEHIND.toFixed(1)} - uBox.z, uBox.z);
@@ -567,6 +588,55 @@ const EMBER_FRAGMENT = /* glsl */ `
   }
 `;
 
+const ARCH_VERTEX = /* glsl */ `
+  attribute float aIntensity;
+  varying vec3 vWorld;
+  varying vec3 vNormal;
+  varying vec3 vLocal;
+  varying float vIntensity;
+  void main() {
+    vec4 world = modelMatrix * instanceMatrix * vec4(position, 1.0);
+    vWorld = world.xyz;
+    vNormal = normalize(mat3(instanceMatrix) * normal);
+    vLocal = position;
+    vIntensity = aIntensity;
+    gl_Position = projectionMatrix * viewMatrix * world;
+  }
+`;
+
+const ARCH_FRAGMENT = /* glsl */ `
+  precision highp float;
+  varying vec3 vWorld;
+  varying vec3 vNormal;
+  varying vec3 vLocal;
+  varying float vIntensity;
+  uniform float uGlow;
+  uniform vec2 uFog;
+  ${SKY_COLOR}
+  void main() {
+    float cool = max(-uSlopeTemp, 0.0);
+    float warm = max(uSlopeTemp, 0.0);
+    vec3 accent = vec3(1.0, 0.18, 0.78);
+    accent = mix(accent, vec3(0.45, 0.55, 1.0), cool * 0.45);
+    accent = mix(accent, vec3(1.0, 0.45, 0.20), warm * 0.45);
+    vec3 cyan = vec3(0.10, 0.92, 1.00);
+
+    // Dark obsidian-violet gate frame with luminous inner/outer neon bands.
+    vec3 base = vec3(0.04, 0.01, 0.11);
+    float rim = 1.0 - abs(vNormal.z);
+    float innerEdge = smoothstep(14.6, 13.3, abs(vLocal.x)) + smoothstep(16.2, 15.2, vLocal.y) * step(vLocal.y, 16.5);
+    float neon = clamp(rim * 0.65 + clamp(innerEdge, 0.0, 1.0) * 0.9, 0.0, 1.0);
+    vec3 neonColor = mix(cyan, accent, smoothstep(2.0, 16.0, vLocal.y));
+    vec3 color = base + neonColor * neon * (0.75 + 0.85 * uGlow) * (0.7 + 0.5 * vIntensity);
+
+    vec3 toFrag = vWorld - cameraPosition;
+    float dist = length(toFrag);
+    float fog = min(pow(smoothstep(uFog.x, uFog.y, dist), 2.0), ${FOG_CAP.toFixed(2)});
+    if (fog > 0.0) color = mix(color, skyHaze(toFrag / max(dist, 0.001)), fog);
+    gl_FragColor = vec4(color, 1.0);
+  }
+`;
+
 export class SynthwaveScene implements ScenarioScene {
   readonly scene = new THREE.Scene();
   readonly background = HORIZON;
@@ -582,10 +652,20 @@ export class SynthwaveScene implements ScenarioScene {
   private readonly sky: THREE.Mesh;
   private readonly emberMaterial: THREE.ShaderMaterial;
   private readonly embers: THREE.Points;
+  private readonly archwayMaterial: THREE.ShaderMaterial;
+  private readonly archways: THREE.InstancedMesh;
+  private readonly archwayIntensity: THREE.InstancedBufferAttribute;
+  private readonly archwayMatrix = new THREE.Matrix4();
+  private readonly nearArchways = new Map<number, Float32Array>();
   private readonly ringMaterials: THREE.ShaderMaterial[];
   private readonly ring: THREE.Mesh[];
   /** Road elevation per loaded far segment (its rows), the source of the horizon ring's ground samples. */
   private readonly farRoad = new Map<number, { start: number; step: number; roadY: Float32Array }>();
+  /** Per-row baked signals on loaded near segments for stateless sampling at camera distance. */
+  private readonly nearMeta = new Map<
+    number,
+    { start: number; step: number; roadSlope: Float32Array; valley: Float32Array; buildup: Float32Array }
+  >();
   private readonly ground = new Float32Array(GROUND_SAMPLES);
   /** Road elevation under the ember box (uRoad). */
   private readonly emberRoad = new Float32Array(EMBER_ROAD_SAMPLES);
@@ -599,6 +679,9 @@ export class SynthwaveScene implements ScenarioScene {
       uStars: { value: new THREE.Vector3(0.4, 0.4, 0.4) },
       uFlash: { value: 0 },
       uSalt: { value: 1 },
+      uSlopeTemp: { value: 0 },
+      uValley: { value: 0 },
+      uBuildup: { value: 0 },
     };
     const terrainUniforms = {
       ...skyUniforms,
@@ -684,6 +767,7 @@ export class SynthwaveScene implements ScenarioScene {
         uRoad: { value: this.emberRoad },
         uTime: { value: 0 },
         uViewport: { value: 1 },
+        uValley: skyUniforms.uValley,
       },
     });
     this.embers = new THREE.Points(emberGeometry, this.emberMaterial);
@@ -694,6 +778,24 @@ export class SynthwaveScene implements ScenarioScene {
       this.emberMaterial.uniforms.uViewport!.value = renderer.getDrawingBufferSize(bufferSize).y;
     };
     this.scene.add(this.embers);
+
+    // Climax archways: one scene-level InstancedMesh rebuilt only when segments enter/leave.
+    const archGeo = archwayGeometry();
+    this.archwayIntensity = new THREE.InstancedBufferAttribute(new Float32Array(ARCH_CAPACITY), 1);
+    archGeo.setAttribute('aIntensity', this.archwayIntensity);
+    this.archwayMaterial = new THREE.ShaderMaterial({
+      vertexShader: ARCH_VERTEX,
+      fragmentShader: ARCH_FRAGMENT,
+      uniforms: {
+        ...skyUniforms,
+        uGlow: terrainUniforms.uGlow,
+        uFog: terrainUniforms.uFog,
+      },
+    });
+    this.archways = new THREE.InstancedMesh(archGeo, this.archwayMaterial, ARCH_CAPACITY);
+    this.archways.count = 0;
+    this.archways.frustumCulled = false;
+    this.scene.add(this.archways);
   }
 
   private indicesFor(rows: number, cols: number): Uint16Array {
@@ -715,13 +817,47 @@ export class SynthwaveScene implements ScenarioScene {
   }
 
   addSegment(index: number, descriptor: unknown, startDistance: number): void {
-    const mesh = this.buildMesh(descriptor as SynthwaveSegment, startDistance, this.terrainMaterial);
+    const seg = descriptor as SynthwaveSegment;
+    const mesh = this.buildMesh(seg, startDistance, this.terrainMaterial);
     this.meshes.set(index, mesh);
+    this.nearMeta.set(index, {
+      start: startDistance,
+      step: seg.rowStep,
+      roadSlope: seg.roadSlope,
+      valley: seg.valley,
+      buildup: seg.buildup,
+    });
+    if (seg.archways.length > 0) {
+      this.nearArchways.set(index, seg.archways);
+      this.rebuildArchways();
+    }
     this.scene.add(mesh);
   }
 
   removeSegment(index: number): void {
     this.dropMesh(this.meshes, index);
+    this.nearMeta.delete(index);
+    if (this.nearArchways.delete(index)) this.rebuildArchways();
+  }
+
+  private rebuildArchways(): void {
+    let count = 0;
+    const intensities = this.archwayIntensity.array as Float32Array;
+    for (const packed of this.nearArchways.values()) {
+      for (let i = 0; i + 2 < packed.length && count < ARCH_CAPACITY; i += 3) {
+        const d = packed[i]!;
+        const roadY = packed[i + 1]!;
+        const inten = packed[i + 2]!;
+        this.archwayMatrix.makeTranslation(0, roadY, -d);
+        this.archways.setMatrixAt(count, this.archwayMatrix);
+        intensities[count] = inten;
+        count++;
+      }
+      if (count >= ARCH_CAPACITY) break;
+    }
+    this.archways.count = Math.min(count, ARCH_CAPACITY);
+    this.archways.instanceMatrix.needsUpdate = true;
+    this.archwayIntensity.needsUpdate = true;
   }
 
   addFarSegment(index: number, descriptor: unknown, startDistance: number): void {
@@ -803,8 +939,29 @@ export class SynthwaveScene implements ScenarioScene {
     meshes.delete(index);
   }
 
+  /** Interpolates a row-indexed array on the loaded near segment at distance d, or fallback if unloaded. */
+  private nearAt(
+    d: number,
+    pick: (m: { roadSlope: Float32Array; valley: Float32Array; buildup: Float32Array }) => Float32Array,
+    fallback: number,
+  ): number {
+    const seg = this.nearMeta.get(Math.floor(d / synthwaveLogic.config.segmentLength));
+    if (!seg) return fallback;
+    const arr = pick(seg);
+    if (arr.length === 0) return fallback;
+    if (arr.length === 1) return arr[0]!;
+    const f = Math.min(Math.max((d - seg.start) / seg.step, 0), arr.length - 1);
+    const i = Math.min(Math.floor(f), arr.length - 2);
+    return arr[i]! + (arr[i + 1]! - arr[i]!) * (f - i);
+  }
+
   update(params: unknown, cameraPosition: THREE.Vector3, trackTime: number): void {
     const p = params as SynthwaveParams;
+    const distance = -cameraPosition.z;
+    const roadSlope = this.nearAt(distance, (m) => m.roadSlope, 0);
+    const slopeTemp = Math.max(-1, Math.min(1, -roadSlope / PATH.maxSlope));
+    const valley = this.nearAt(distance, (m) => m.valley, 0);
+    const buildup = this.nearAt(distance, (m) => m.buildup, 0);
     this.terrainMaterial.uniforms.uPulse!.value = p.mountainPulse;
     this.terrainMaterial.uniforms.uGlow!.value = p.gridGlow;
     this.terrainMaterial.uniforms.uFlash!.value = p.flash;
@@ -814,6 +971,9 @@ export class SynthwaveScene implements ScenarioScene {
     (sky.uStars!.value as THREE.Vector3).set(p.starBass, p.starMid, p.starHigh);
     sky.uFlash!.value = p.flash;
     sky.uSalt!.value = p.worldSalt;
+    sky.uSlopeTemp!.value = slopeTemp;
+    sky.uValley!.value = valley;
+    sky.uBuildup!.value = buildup;
     const ember = this.emberMaterial.uniforms;
     ember.uDensity!.value = p.emberDensity;
     ember.uGlow!.value = p.emberGlow;
@@ -832,6 +992,10 @@ export class SynthwaveScene implements ScenarioScene {
     this.skyMaterial.dispose();
     this.embers.geometry.dispose();
     this.emberMaterial.dispose();
+    this.scene.remove(this.archways);
+    this.archways.geometry.dispose();
+    this.archwayMaterial.dispose();
+    this.nearArchways.clear();
     this.terrainMaterial.dispose();
     for (const mesh of this.ring) {
       this.scene.remove(mesh);
@@ -921,4 +1085,48 @@ function ridgeGeometry(): THREE.BufferGeometry {
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setIndex(index);
   return geometry;
+}
+
+/** Octagonal geometric neon archway framing the +-12 m road at x = +-14 m, overhead beam at y = 16..17 m. */
+function archwayGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [
+    // Left and right vertical pillars outside the road edge (+-14 m, height 0..13 m)
+    new THREE.BoxGeometry(1.4, 13.0, 1.4).translate(-14.0, 6.5, 0),
+    new THREE.BoxGeometry(1.4, 13.0, 1.4).translate(14.0, 6.5, 0),
+    // Angled octagonal shoulders connecting (+-14, 12.5) to (+-10, 16.5)
+    new THREE.BoxGeometry(1.3, 5.8, 1.3).rotateZ(-Math.PI / 4).translate(-12.0, 14.5, 0),
+    new THREE.BoxGeometry(1.3, 5.8, 1.3).rotateZ(Math.PI / 4).translate(12.0, 14.5, 0),
+    // Overhead crossbeam spanning x = -10.5..+10.5 at y = 16.5 m
+    new THREE.BoxGeometry(21.0, 1.3, 1.4).translate(0, 16.5, 0),
+  ];
+
+  let totalVerts = 0;
+  let totalIdx = 0;
+  for (const p of parts) {
+    totalVerts += p.getAttribute('position').count;
+    totalIdx += p.index!.count;
+  }
+
+  const pos = new Float32Array(totalVerts * 3);
+  const norm = new Float32Array(totalVerts * 3);
+  const idx = new Uint16Array(totalIdx);
+  let vOff = 0;
+  let iOff = 0;
+  for (const p of parts) {
+    const pPos = p.getAttribute('position').array as Float32Array;
+    const pNorm = p.getAttribute('normal').array as Float32Array;
+    const pIdx = p.index!.array;
+    pos.set(pPos, vOff * 3);
+    norm.set(pNorm, vOff * 3);
+    for (let i = 0; i < pIdx.length; i++) idx[iOff + i] = pIdx[i]! + vOff;
+    vOff += pPos.length / 3;
+    iOff += pIdx.length;
+    p.dispose();
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  return geo;
 }

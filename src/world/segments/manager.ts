@@ -4,6 +4,10 @@
 
 export interface SegmentSource<S> {
   request(index: number): Promise<S>;
+  /** Optional: cancels a queued request when the segment leaves the window before being dispatched. */
+  cancel?(index: number): void;
+  /** Optional: updates the camera's current segment index so queued requests stay ordered nearest-first. */
+  prioritize?(current: number): void;
 }
 
 export interface SegmentManagerOptions<S> {
@@ -32,6 +36,7 @@ export class SegmentManager<S> {
     const { length, ahead, behind } = this.opts;
     const current = Math.floor(distance / length);
     const lo = current - behind, hi = current + ahead;
+    this.opts.source.prioritize?.(current);
 
     for (const index of [...this.loaded]) {
       if (index < lo || index > hi) {
@@ -39,7 +44,13 @@ export class SegmentManager<S> {
         this.opts.onRemove(index);
       }
     }
-    for (const index of [...this.wanted]) if (index < lo || index > hi) this.wanted.delete(index);
+    for (const index of [...this.wanted]) {
+      if (index < lo || index > hi) {
+        this.wanted.delete(index);
+        this.inflight.delete(index);
+        this.opts.source.cancel?.(index);
+      }
+    }
 
     const order: number[] = [];
     for (let i = current; i <= hi; i++) order.push(i);

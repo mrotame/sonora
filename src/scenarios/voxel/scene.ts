@@ -11,10 +11,10 @@ import * as THREE from 'three';
 import type { ScenarioScene } from '../types.ts';
 import { TERRAIN } from './terrain.ts';
 import type { MeshArrays } from './mesher.ts';
-import { RAILS_NONE, voxelLogic, type VoxelParams, type VoxelSegment } from './logic.ts';
+import { voxelLogic, type VoxelParams, type VoxelSegment } from './logic.ts';
 import { CART_FRAGMENT, CART_PIVOT, CART_VERTEX, minecartGeometry } from './minecart.ts';
-import { RAILS, smoothRailSlopeAt } from './rails.ts';
-import { ROAD } from './road.ts';
+import { NETHER_PATH } from './path.ts';
+import { RAILS } from './rails.ts';
 import type { FarSegment } from './far.ts';
 import minecartUrl from './textures/minecart.png';
 import { FLAGS_GLSL } from './blocks.ts';
@@ -72,8 +72,14 @@ const CUBE_CLEAR_Y = 28;
 /** Nether atmosphere: the haze (display colour) and the ambient light of the lava sea (linear, warmer from below). */
 const NETHER_FOG = new THREE.Color(0.2, 0.03, 0.03); // the biome's fog_color #330808, a touch brighter
 const NETHER_FOG_LINEAR: RGB = toLinear([NETHER_FOG.r, NETHER_FOG.g, NETHER_FOG.b]);
+const NETHER_FOG_COOL: RGB = toLinear([0.13, 0.02, 0.035]);
+const NETHER_FOG_WARM: RGB = toLinear([0.38, 0.095, 0.025]);
 const NETHER_AMBIENT_UP: RGB = [0.22, 0.095, 0.07];
+const NETHER_AMBIENT_UP_COOL: RGB = [0.16, 0.065, 0.075];
+const NETHER_AMBIENT_UP_WARM: RGB = [0.36, 0.145, 0.065];
 const NETHER_AMBIENT_DOWN: RGB = [0.38, 0.15, 0.06];
+const NETHER_AMBIENT_DOWN_COOL: RGB = [0.28, 0.10, 0.055];
+const NETHER_AMBIENT_DOWN_WARM: RGB = [0.58, 0.24, 0.065];
 
 // Waving plants (grass, flowers, sugar cane): the top vertices of cross quads sway with a wind that is a pure function
 // of the track time and the world position; bottom vertices stay on the ground. Rails, fences and leaves do not move.
@@ -120,6 +126,7 @@ const COMMON = /* glsl */ `
   uniform float uTime;
   uniform vec2 uFog;
   uniform float uEnergy; // portals
+  uniform float uBuildup; // 0..1 pre-transition & pre-climax anticipation
   // Pulsed light blocks (cavePulse.ts): the band levels this frame, and the slow breathing of the cave light (smoothed energy).
   uniform float uPulseBass; // 0..1: the bass level over its local floor, this frame
   uniform float uPulseMid;  // 0..1: the same for the mids
@@ -257,7 +264,8 @@ const COMMON = /* glsl */ `
       float glow = ${PULSE_PEAK.toFixed(2)} * (kind < 1.5 ? uPulseBass : uPulseMid);
       return lit * mix(1.0, ${PULSE_DARK.toFixed(2)}, emissive) + rgb * 3.6 * glow * emissive;
     }
-    return mix(lit, rgb * 3.6, emissive);
+    float portalBoost = flag(flags, 32.0) * (1.0 - step(0.5, kind)) * (0.25 * uEnergy + 1.15 * uBuildup);
+    return mix(lit, rgb * (3.6 + portalBoost * 2.2), emissive);
   }
 `;
 
@@ -386,6 +394,8 @@ const CUBE_VERTEX = /* glsl */ `
   uniform float uTime;
   uniform float uKick;
   uniform float uSalt;
+  uniform float uValley;
+  uniform float uBuildup;
   uniform vec4 uBox; // width, min height, height span, depth
   varying vec3 vWorld;
   varying vec3 vNormal;
@@ -404,7 +414,7 @@ const CUBE_VERTEX = /* glsl */ `
     vec3 c;
     c.x = wrapInto(r.x * uBox.x, cameraPosition.x - 0.5 * uBox.x, uBox.x);
     c.z = wrapInto(r.z * uBox.w, cameraPosition.z + ${CUBE_BEHIND.toFixed(1)} - uBox.w, uBox.w);
-    c.y = cameraPosition.y + uBox.y + r.y * uBox.z + sin(uTime * (0.15 + 0.2 * r.w) + r.x * 6.2831) * 3.0;
+    c.y = cameraPosition.y + uBox.y + r.y * uBox.z + 10.0 * uValley + sin(uTime * (0.15 + 0.2 * r.w) + r.x * 6.2831) * mix(3.0, 1.4, uValley);
     // Exclusion zone: near the road's side, a cube moves out to the edge of the zone.
     float side = c.x >= cameraPosition.x ? 1.0 : -1.0;
     float dx = abs(c.x - cameraPosition.x);
@@ -416,7 +426,7 @@ const CUBE_VERTEX = /* glsl */ `
       * smoothstep(-${CUBE_BEHIND.toFixed(1)}, -${(CUBE_BEHIND * 0.5).toFixed(1)}, ahead);
     float size = (1.2 + 5.0 * r.w * r.w) * fade;
     vec3 axis = normalize(vec3(r.x, r.y, r.z) - 0.5 + 0.001);
-    float angle = uTime * (0.08 + 0.25 * r.y) + r.z * 6.2831 + uKick * (0.6 + r.x);
+    float angle = uTime * (0.08 + 0.25 * r.y) + r.z * 6.2831 + uKick * (0.6 + r.x) + uBuildup * (0.45 + 0.5 * r.y);
     vec3 local = rotate(position, axis, angle);
     vWorld = c + local * size;
     vNormal = rotate(normal, axis, angle);
@@ -431,6 +441,8 @@ const CUBE_FRAGMENT = /* glsl */ `
   ${ATLAS_GLSL}
   ${SKY_GLSL}
   uniform float uCubeGlow;
+  uniform float uValley;
+  uniform float uBuildup;
   uniform vec2 uFog;
   uniform vec3 uLightDir;
   uniform vec3 uLightColor;
@@ -453,7 +465,9 @@ const CUBE_FRAGMENT = /* glsl */ `
     vec3 e = 0.5 - abs(vLocal);
     float edge = a.x > 0.999 ? min(e.y, e.z) : (a.y > 0.999 ? min(e.x, e.z) : min(e.x, e.y));
     float line = 1.0 - smoothstep(0.0, max(0.06, fwidth(edge) * 1.5), edge);
-    vec3 glow = mix(vec3(0.3, 1.0, 0.9), vec3(0.8, 0.4, 1.0), step(0.5, fract(vHash * 5.3))) * line * uCubeGlow;
+    vec3 edgeTint = mix(vec3(0.3, 1.0, 0.9), vec3(0.8, 0.4, 1.0), step(0.5, fract(vHash * 5.3)));
+    edgeTint = mix(edgeTint, vec3(0.42, 0.92, 1.0), 0.55 * uValley);
+    vec3 glow = edgeTint * line * uCubeGlow * (1.0 + 0.85 * uBuildup);
     vec3 toFrag = vWorld - cameraPosition;
     float dist = length(toFrag);
     float f = smoothstep(uFog.y * 1.2, uFog.y * 2.6, dist);
@@ -473,12 +487,16 @@ interface SegmentMeshes {
   nether0: number;
   portals: number[];
   cavePulse: CavePulse;
-  /** Nether rail deck layers (offsets) of rows start - 1 .. start + length (VoxelSegment.rails). */
-  rails: Int16Array | null;
+  /** Smooth Nether rail slope sampled every 2 m along the segment, or null outside Nether segments. */
+  netherSlope: Float32Array | null;
+  valley: Float32Array;
+  buildup: Float32Array;
   start: number;
 }
 
 const setRGB = (c: THREE.Color, v: RGB) => c.setRGB(v[0], v[1], v[2]);
+const setMixedRGB = (c: THREE.Color, a: RGB, b: RGB, t: number) =>
+  c.setRGB(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t);
 
 export class VoxelScene implements ScenarioScene {
   readonly scene = new THREE.Scene();
@@ -493,6 +511,8 @@ export class VoxelScene implements ScenarioScene {
     uFog: { value: new THREE.Vector2(...FOG_RANGE) },
     uNearClip: { value: new THREE.Vector4(0, 0, 0, 0) },
     uEnergy: { value: 0.5 },
+    uValley: { value: 0 },
+    uBuildup: { value: 0 },
     uPulseBass: { value: 0 },
     uPulseMid: { value: 0 },
     uCaveBreath: { value: 0.5 },
@@ -664,7 +684,19 @@ export class VoxelScene implements ScenarioScene {
       ? [this.netherMeshOf(seg.nether.solid, this.solidMaterial, 0), this.netherMeshOf(seg.nether.cross, this.crossMaterial, 1)].filter((m): m is THREE.Mesh => m !== null)
       : [];
     for (const mesh of [...meshes, ...nether]) this.scene.add(mesh);
-    this.segments.set(index, { meshes, nether, mood: seg.mood, hour: seg.hour, nether0: seg.nether0, portals: seg.portals, cavePulse: seg.cavePulse, rails: seg.rails, start: Math.round(startDistance) });
+    this.segments.set(index, {
+      meshes,
+      nether,
+      mood: seg.mood,
+      hour: seg.hour,
+      nether0: seg.nether0,
+      portals: seg.portals,
+      cavePulse: seg.cavePulse,
+      netherSlope: seg.netherSlope,
+      valley: seg.valley,
+      buildup: seg.buildup,
+      start: Math.round(startDistance),
+    });
   }
 
   removeSegment(index: number): void {
@@ -707,16 +739,18 @@ export class VoxelScene implements ScenarioScene {
   }
 
   /**
-   * Area covered by the detailed segments: the run of loaded segments around the camera (a segment still loading leaves
-   * the far field visible there, so no hole opens). Pure function of the loaded set and the distance.
+   * Area covered by the detailed Overworld segments: the run of loaded segments with Overworld meshes around the
+   * camera (a segment still loading, or a pure-Nether segment whose Overworld meshes were skipped, leaves the far
+   * field visible there, so no hole opens). Pure function of the loaded set and the distance.
    */
   private updateNearClip(distance: number): void {
     const c = Math.floor(distance / SEGMENT_LENGTH);
     const clip = this.shared.uNearClip.value;
-    if (!this.segments.has(c)) { clip.set(0, 0, 0, 0); return; }
+    const hasOverworld = (index: number) => (this.segments.get(index)?.meshes.length ?? 0) > 0;
+    if (!hasOverworld(c)) { clip.set(0, 0, 0, 0); return; }
     let lo = c, hi = c;
-    while (this.segments.has(lo - 1)) lo--;
-    while (this.segments.has(hi + 1)) hi++;
+    while (hasOverworld(lo - 1)) lo--;
+    while (hasOverworld(hi + 1)) hi++;
     // Block columns -H..H of the detailed volume, shifted by -0.5 like the meshes.
     clip.set(-TERRAIN.halfWidth - 0.5, TERRAIN.halfWidth + 0.5, lo * SEGMENT_LENGTH, (hi + 1) * SEGMENT_LENGTH);
   }
@@ -731,6 +765,19 @@ export class VoxelScene implements ScenarioScene {
     return a + (b - a) * f;
   }
 
+  /** Interpolates a 2 m-sampled Float32Array on the loaded segment under the camera. */
+  private sampleSegTrack(distance: number, pick: (s: SegmentMeshes) => Float32Array | null, fallback: number): number {
+    const index = Math.floor(distance / SEGMENT_LENGTH);
+    const seg = this.segments.get(index);
+    if (!seg) return fallback;
+    const arr = pick(seg);
+    if (!arr || arr.length === 0) return fallback;
+    if (arr.length === 1) return arr[0]!;
+    const f = Math.min(Math.max((distance - seg.start) / 2, 0), arr.length - 1);
+    const i = Math.min(Math.floor(f), arr.length - 2);
+    return arr[i]! + (arr[i + 1]! - arr[i]!) * (f - i);
+  }
+
   /** Whether the camera is in the Nether at this distance: the state at the segment start flipped by each portal crossed. */
   private netherAt(distance: number): boolean {
     const seg = this.segments.get(Math.floor(distance / SEGMENT_LENGTH));
@@ -740,26 +787,21 @@ export class VoxelScene implements ScenarioScene {
     return state;
   }
 
-  /** Deck layer (absolute) of the Nether rails at row bd from the loaded segments, or null. */
-  private readonly railLayerAt = (bd: number): number | null => {
-    const seg = this.segments.get(Math.floor(bd / SEGMENT_LENGTH));
-    const v = seg?.rails?.[bd - seg.start + 1];
-    return v === undefined || v === RAILS_NONE ? null : ROAD.layer + v;
-  };
-
   /**
-   * Minecart under the camera, tilted as the rail blocks below it are, as in the block game: level on the flat rails and
-   * 45 degrees on the ramps, the change rounded over 0.6 m (rails.ts). A pure function of the camera position and the
-   * loaded segments.
+   * Minecart under the camera, pitched along the smooth Nether grade the camera rides (`netherSlope`, baked from
+   * `path.slopeAt`). Pure function of the camera position and the loaded segments, avoiding the high-speed flicker of
+   * snapping between 0 and 45 degree quantized rail blocks.
    */
   private poseCart(cameraPosition: THREE.Vector3): void {
     const distance = -cameraPosition.z;
-    const slope = this.inNether ? smoothRailSlopeAt(this.railLayerAt, distance) : null;
-    this.cart.visible = slope !== null;
-    if (slope === null) return;
+    const seg = this.inNether ? this.segments.get(Math.floor(distance / SEGMENT_LENGTH)) : undefined;
+    const visible = this.inNether && seg?.netherSlope != null;
+    this.cart.visible = visible;
+    if (!visible) return;
     // Under the camera, which rides the smooth grade (path.ts), at the seated eye height: the rail point is RAILS.eyeAbove
     // under the eye. Climbing toward -z (the travel direction) is a positive rotation about x; the pivot sits CART_PIVOT
-    // over that point along the rail's normal.
+    // over that point along the cart's normal.
+    const slope = this.sampleSegTrack(distance, (s) => s.netherSlope, 0);
     const pitch = Math.atan(slope);
     const y = cameraPosition.y - RAILS.eyeAbove;
     this.cart.rotation.set(pitch, 0, 0);
@@ -797,6 +839,8 @@ export class VoxelScene implements ScenarioScene {
     const atm = atmosphereAt(this.hour);
     const u = this.shared;
     u.uTime.value = trackTime;
+    u.uValley.value = this.sampleSegTrack(distance, (s) => s.valley, 0);
+    u.uBuildup.value = this.sampleSegTrack(distance, (s) => s.buildup, 0);
     u.uDay.value = atm.day;
     u.uSalt.value = p.worldSalt;
     u.uSunset.value = atm.sunset;
@@ -804,12 +848,22 @@ export class VoxelScene implements ScenarioScene {
     u.uLightDir.value.set(...atm.lightDir);
     setRGB(u.uSunColor.value, atm.sunColor);
     if (this.inNether) {
-      setRGB(u.uHorizon.value, NETHER_FOG_LINEAR);
-      setRGB(u.uZenith.value, NETHER_FOG_LINEAR);
+      const slope = this.sampleSegTrack(distance, (s) => s.netherSlope, 0);
+      const warmth = Math.max(-0.4, Math.min(1, -slope / Math.abs(NETHER_PATH.maxDescent)));
+      if (warmth >= 0) {
+        setMixedRGB(u.uHorizon.value, NETHER_FOG_LINEAR, NETHER_FOG_WARM, warmth);
+        setMixedRGB(u.uZenith.value, NETHER_FOG_LINEAR, NETHER_FOG_WARM, warmth);
+        setMixedRGB(u.uAmbUp.value, NETHER_AMBIENT_UP, NETHER_AMBIENT_UP_WARM, warmth);
+        setMixedRGB(u.uAmbDown.value, NETHER_AMBIENT_DOWN, NETHER_AMBIENT_DOWN_WARM, warmth);
+      } else {
+        const cool = -warmth / 0.4;
+        setMixedRGB(u.uHorizon.value, NETHER_FOG_LINEAR, NETHER_FOG_COOL, cool);
+        setMixedRGB(u.uZenith.value, NETHER_FOG_LINEAR, NETHER_FOG_COOL, cool);
+        setMixedRGB(u.uAmbUp.value, NETHER_AMBIENT_UP, NETHER_AMBIENT_UP_COOL, cool);
+        setMixedRGB(u.uAmbDown.value, NETHER_AMBIENT_DOWN, NETHER_AMBIENT_DOWN_COOL, cool);
+      }
       u.uLightColor.value.setRGB(0, 0, 0);
       u.uSunColor.value.setRGB(0, 0, 0);
-      setRGB(u.uAmbUp.value, NETHER_AMBIENT_UP);
-      setRGB(u.uAmbDown.value, NETHER_AMBIENT_DOWN);
     } else {
       setRGB(u.uHorizon.value, atm.horizon);
       setRGB(u.uZenith.value, atm.zenith);

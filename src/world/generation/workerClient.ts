@@ -2,16 +2,11 @@
 import type { TimelineData } from '../../audio/intelligence/timeline.ts';
 import type { Seed } from '../identity/seed.ts';
 import type { SegmentLayer, WorkerRequest, WorkerResponse } from './protocol.ts';
-
-interface Pending {
-  resolve(segment: unknown): void;
-  reject(error: Error): void;
-}
+import { SegmentQueue } from './segmentQueue.ts';
 
 export class WorldWorker {
   private readonly worker = new Worker(new URL('./world.worker.ts', import.meta.url), { type: 'module' });
-  private readonly pending = new Map<number, Pending>();
-  private nextId = 1;
+  private readonly queue: SegmentQueue;
   private onTimeline: ((data: TimelineData) => void) | null = null;
   private onProgress: ((fraction: number) => void) | null = null;
   private failInit: ((error: Error) => void) | null = null;
@@ -19,6 +14,7 @@ export class WorldWorker {
 
   constructor(onFatal: (error: Error) => void) {
     this.onFatal = onFatal;
+    this.queue = new SegmentQueue(({ id, index, layer }) => this.send({ type: 'segment', id, index, layer }));
     this.worker.onmessage = (event: MessageEvent<WorkerResponse>) => this.handle(event.data);
     this.worker.onerror = () => this.fail(new Error('worker crashed'));
     this.worker.onmessageerror = () => this.fail(new Error('worker message error'));
@@ -30,8 +26,7 @@ export class WorldWorker {
 
   private fail(error: Error): void {
     this.failInit?.(error);
-    for (const p of this.pending.values()) p.reject(error);
-    this.pending.clear();
+    this.queue.failAll(error);
     this.onFatal(error);
   }
 
@@ -43,12 +38,9 @@ export class WorldWorker {
       case 'timeline':
         this.onTimeline?.(msg.data);
         break;
-      case 'segment': {
-        const p = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        p?.resolve(msg.segment);
+      case 'segment':
+        this.queue.complete(msg.id, msg.segment);
         break;
-      }
       case 'error':
         this.fail(new Error(msg.message));
         break;
@@ -77,15 +69,19 @@ export class WorldWorker {
   }
 
   requestSegment(index: number, layer: SegmentLayer = 'near'): Promise<unknown> {
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
-      this.pending.set(id, { resolve, reject });
-      this.send({ type: 'segment', id, index, layer });
-    });
+    return this.queue.enqueue(index, layer);
+  }
+
+  cancelSegment(index: number, layer: SegmentLayer = 'near'): void {
+    this.queue.cancel(index, layer);
+  }
+
+  setCurrentSegment(current: number, layer: SegmentLayer = 'near'): void {
+    this.queue.setCurrent(layer, current);
   }
 
   dispose(): void {
     this.worker.terminate();
-    this.pending.clear();
+    this.queue.clear();
   }
 }

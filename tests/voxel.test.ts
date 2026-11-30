@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { analyzeTrack } from '../src/audio/analysis/analyze.ts';
 import { Timeline } from '../src/audio/intelligence/timeline.ts';
 import { RAILS_NONE, voxelLogic, type VoxelSegment } from '../src/scenarios/voxel/logic.ts';
-import { PACE, createVoxelPath, fovForSpeed, netherRails, netherRailsOf, voxelTerrain } from '../src/scenarios/voxel/path.ts';
+import { NETHER_PATH, PACE, createVoxelPath, fovForSpeed, intensityCurves, netherRails, netherRailsOf, voxelArcSignals, voxelTerrain } from '../src/scenarios/voxel/path.ts';
 import { RAILS, quantizeRails, railSurfaceAt, smoothRailSlopeAt } from '../src/scenarios/voxel/rails.ts';
 import { CART_PIVOT, minecartGeometry } from '../src/scenarios/voxel/minecart.ts';
 import { FAR, FAR_EDGES, buildFarSegment, cellSizeAt } from '../src/scenarios/voxel/far.ts';
@@ -14,7 +14,7 @@ import { BEATS, bassBeatTimes, beatTimes, beatsUpTo } from '../src/scenarios/vox
 import { cavePulse, pulseAt } from '../src/scenarios/voxel/cavePulse.ts';
 import { LIGHT_REACH, computeLight } from '../src/scenarios/voxel/light.ts';
 import { ROAD, ROAD_SURFACE_Y, RoadKind, bridgeOffsetAt, bridgeSlopeAt, deckLayer, deckStairAt, profileAt } from '../src/scenarios/voxel/road.ts';
-import { SCHEDULE, caveAt, exitHourOf, hourAt, netherAt, scheduleOf } from '../src/scenarios/voxel/schedule.ts';
+import { SCHEDULE, caveAt, exitHourOf, hourAt, netherAt, netherClimaxSpans, scheduleOf } from '../src/scenarios/voxel/schedule.ts';
 import { NETHER, buildNetherVolume, railDeckLayer } from '../src/scenarios/voxel/nether.ts';
 import { POSTS, isPostRow, netherPostRows, postExitTime } from '../src/scenarios/voxel/netherPosts.ts';
 import { OPAQUE } from '../src/scenarios/voxel/blocks.ts';
@@ -969,11 +969,16 @@ test('voxel beats: no beats in silence; deterministic; counted by binary search'
 
 test('voxel: the overworld light posts keep glowstone; the Nether redstone lamp is an always-lit light source', () => {
   const t = voxelTerrain(timeline, worldSeed);
-  let lamps = 0, glowstone = 0;
-  for (let index = 0; index < 8; index++) {
-    const { volume: v } = buildVolume(t, index * L, L);
+  let landPosts = 0, lamps = 0, glowstone = 0;
+  for (let index = 0; landPosts < 10 && index < 30; index++) {
+    const postRows: number[] = [];
     for (let bd = index * L; bd < (index + 1) * L; bd++) {
-      if (bd % ROAD.postSpacing !== 0 || profileAt(t, bd).kind !== RoadKind.Land) continue;
+      if (bd % ROAD.postSpacing === 0 && profileAt(t, bd).kind === RoadKind.Land) postRows.push(bd);
+    }
+    if (postRows.length === 0) continue;
+    const { volume: v } = buildVolume(t, index * L, L);
+    for (const bd of postRows) {
+      landPosts++;
       const s = Math.floor(bd / ROAD.postSpacing) % 2 === 0 ? 1 : -1;
       const dl = ROAD.layer + Math.round(profileAt(t, bd).offset);
       const at = (bx: number, y: number) => v.data[(bx - v.ox) + v.sx * ((-bd - 1 - v.oz) + v.sz * (y - v.oy))]!;
@@ -981,7 +986,8 @@ test('voxel: the overworld light posts keep glowstone; the Nether redstone lamp 
       if (at(s * ROAD.postX - s, dl + ROAD.postHeight - 1) === B.glowstone) glowstone++;
     }
   }
-  assert.ok(glowstone >= 10, `posts with a glowstone (${glowstone})`);
+  assert.ok(landPosts >= 10, `overworld land posts inspected (${landPosts})`);
+  assert.equal(glowstone, landPosts, `every land post has a glowstone (${glowstone}/${landPosts})`);
   assert.equal(lamps, 0, 'no redstone lamp in the overworld');
   // The lamp: the lit texture, a steady light source (emissive, block light 15), like glowstone.
   const info = BLOCKS[B.redstoneLamp]!;
@@ -1321,4 +1327,220 @@ test('voxel minecart: the block game proportions (20 x 16 x 10 px), walls 2 px t
   for (let i = 0; i < n.count; i++) if (n.getY(i) > 0.99) up.add((pos.getY(i) + CART_PIVOT).toFixed(4));
   assert.deepEqual([...up].sort(), ['0.1875', '0.6875'], 'the floor top 2 px up, the wall rims 11 px up');
   for (let i = 0; i < uv.count * 2; i++) assert.ok(uv.array[i]! >= 0 && uv.array[i]! <= 1);
+});
+
+test('voxel US1: mean-centered curves, Nether asymmetric S-curve slopes, per-visit contrast boost, silence flatness, 10-min bounds, v36', () => {
+  assert.equal(voxelLogic.version, 36);
+
+  const syntheticTl = (durationS: number, levelAt: (t: number) => number): Timeline => {
+    const rate = 100;
+    const n = durationS * rate;
+    const energy = new Float32Array(n);
+    const flux = new Float32Array(n);
+    const zero = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const v = levelAt(i / rate);
+      energy[i] = v;
+      flux[i] = v;
+    }
+    return new Timeline({ rate, durationS, tracks: { energy, bass: zero, mid: zero, high: zero, flux } });
+  };
+
+  // 1. Mean-centered intensity curves on a compressed track
+  const compressed = syntheticTl(60, (t) => (t < 15 ? 0.65 : t < 35 ? 0.80 : 0.95));
+  const curves = intensityCurves(compressed);
+  assert.ok(curves.detail[500]! < 0.45 && curves.detail[4500]! > 0.75, 'mean-centered detail spans below and above 0.5');
+  assert.ok(curves.section[500]! < 0.45 && curves.section[4500]! > 0.75, 'mean-centered section spans open/cave/Nether');
+
+  // 2. Nether asymmetric S-curve slope saturation & per-visit contrast boost
+  const visitTl = syntheticTl(90, (t) => {
+    if (t >= 30 && t < 65) return 0.88 + 0.06 * Math.sin((t - 30) * 1.1);
+    return 0.15;
+  });
+  const visitPath = createVoxelPath(visitTl, worldSeed);
+  const iv = scheduleOf(visitTl).intervals[0];
+  assert.ok(iv, 'intense passage schedules a Nether visit');
+  let lo = Infinity, hi = -Infinity;
+  for (let t = iv!.t0 + 2; t < iv!.t1 - 0.5; t += 0.1) {
+    const s = visitPath.slopeAt(t);
+    assert.ok(s > NETHER_PATH.maxDescent && s < NETHER_PATH.maxClimb, `Nether slope ${s} strictly inside (${NETHER_PATH.maxDescent}, ${NETHER_PATH.maxClimb})`);
+    if (s < lo) lo = s;
+    if (s > hi) hi = s;
+  }
+  assert.ok(hi - lo >= 0.25, `per-visit Nether contrast boosted (${hi - lo})`);
+
+  // 3. Silence: flat intensity curves, zero Nether visits, flat path slope without bridges
+  const silentTl = syntheticTl(30, () => 0);
+  assert.equal(scheduleOf(silentTl).intervals.length, 0);
+  const silentCurves = intensityCurves(silentTl);
+  assert.equal(silentCurves.detail[1500], 0.5);
+  assert.equal(createVoxelPath(silentTl).slopeAt(15), 0);
+
+  // 4. 10-minute synthetic timeline builds cleanly within bounds
+  const longTl = syntheticTl(600, (t) => 0.4 + 0.45 * Math.sin(t / 20));
+  const longPath = createVoxelPath(longTl, worldSeed);
+  assert.ok(Number.isFinite(longPath.heightAt(599)) && longPath.distanceAt(600) > 5000);
+});
+
+test('voxel US2: S-curved interpret, S-curved cavePulse, netherSlope presence/nullability, seam continuity, determinism', () => {
+  // 1. S-curved interpret
+  const pLow = voxelLogic.interpret({ energy: 0.2, bass: 0.2, mid: 0.2, high: 0.2, flux: 0.2 }, worldSeed);
+  const pMid = voxelLogic.interpret({ energy: 0.5, bass: 0.5, mid: 0.5, high: 0.5, flux: 0.5 }, worldSeed);
+  const pHigh = voxelLogic.interpret({ energy: 0.8, bass: 0.8, mid: 0.8, high: 0.8, flux: 0.8 }, worldSeed);
+  assert.ok(pLow.caveEnergy < 0.2 && Math.abs(pMid.caveEnergy - 0.5) < 1e-6 && pHigh.caveEnergy > 0.8);
+
+  // 2. netherSlope presence in Nether segments, seam continuity, determinism, and nullability in Overworld-only segments
+  const iv = scheduleOf(timeline).intervals[0]!;
+  const idx = Math.floor(path.distanceAt((iv.t0 + iv.t1) / 2) / L);
+  const segA = voxelLogic.generateSegment(input(idx, worldSeed, path, timeline));
+  const segB = voxelLogic.generateSegment(input(idx + 1, worldSeed, path, timeline));
+  assert.ok(segA.nether !== null && segA.netherSlope !== null);
+  assert.equal(segA.netherSlope!.length, L / 2 + 1);
+  if (segB.netherSlope !== null) {
+    assert.equal(segA.netherSlope![segA.netherSlope!.length - 1], segB.netherSlope[0], 'netherSlope shares exact seam value');
+  }
+  const segA2 = voxelLogic.generateSegment(input(idx, worldSeed, path, timeline));
+  assert.deepEqual(segA.netherSlope, segA2.netherSlope, 'netherSlope is deterministic');
+
+  const noNetherTl = track([], 30);
+  const overworldSeg = voxelLogic.generateSegment(input(0, worldSeed, createVoxelPath(noNetherTl, worldSeed), noNetherTl));
+  assert.equal(overworldSeg.netherSlope, null);
+});
+
+test('voxel US3: netherClimaxSpans targets top 20% per visit, graceful on short/no-Nether tracks, archways clear portals & rails', () => {
+  // 1. Zero-Nether-visit track & short (< 15 s) track degrade gracefully
+  assert.equal(netherClimaxSpans(track([], 30)).length, 0);
+  assert.ok(Array.isArray(netherClimaxSpans(track([[2, 6]], 10))));
+
+  // 2. Track with a Nether visit containing a clear peak inside the visit
+  const tl = pulsingTrack(20, 80, 110);
+  const spans = netherClimaxSpans(tl);
+  const iv = scheduleOf(tl).intervals[0]!;
+  assert.ok(iv && spans.length > 0, 'Nether visit yields climax spans');
+  for (const s of spans) {
+    assert.ok(s.t0 >= iv.t0 - 1e-6 && s.t1 <= iv.t1 + 1e-6, 'climax spans lie strictly inside the visit');
+  }
+
+  // 3. Nether archway placement: zero portal overlap (> 4 rows), zero rail obstruction, >= dl+6 overhead clearance
+  const t = voxelTerrain(tl, worldSeed);
+  const p = createVoxelPath(tl, worldSeed);
+  const offsetAt = railOffsets(tl, iv);
+  const portalBd = Math.floor(p.distanceAt((iv.t0 + iv.t1) / 2) / 8) * 8;
+  const start = portalBd - 16;
+  const vol = buildNetherVolume(
+    t,
+    start,
+    48,
+    offsetAt,
+    [{ bd: portalBd, offset: offsetAt(portalBd)! }],
+    0,
+    undefined,
+    (bd) => ((bd % 8) + 8) % 8 === 0,
+  )!;
+  const at = (bx: number, y: number, bd: number) =>
+    vol.data[(bx - vol.ox) + vol.sx * ((-bd - 1 - vol.oz) + vol.sz * (y - vol.oy))]!;
+
+  // Row portalBd (distance 0 from portal) must NOT have archway columns at bx = ±3
+  const dlPortal = railDeckLayer(offsetAt, portalBd)!;
+  assert.notEqual(at(3, dlPortal + 6, portalBd), B.netherBricks, 'no archway on portal row');
+  assert.equal(at(0, dlPortal + 3, portalBd), B.portal, 'portal pane intact');
+
+  // Row portalBd + 8 (> 4 rows from portal) MUST have archway with glowstone keystone and clear rail/corridor
+  const archBd = portalBd + 8;
+  const dlArch = railDeckLayer(offsetAt, archBd)!;
+  assert.equal(at(-3, dlArch + 3, archBd), B.netherBricks, 'left column');
+  assert.equal(at(3, dlArch + 3, archBd), B.netherBricks, 'right column');
+  assert.equal(at(-2, dlArch + 5, archBd), B.netherBricks, 'left corbel');
+  assert.equal(at(2, dlArch + 5, archBd), B.netherBricks, 'right corbel');
+  assert.equal(at(0, dlArch + 6, archBd), B.netherGlowstone, 'pulsing glowstone keystone');
+  assert.ok(at(0, dlArch + 1, archBd) === B.rail || at(0, dlArch + 1, archBd) === B.poweredRail, 'rail unobstructed');
+  for (let y = dlArch + 2; y <= dlArch + 5; y++) {
+    assert.equal(at(0, y, archBd), B.air, `seated corridor clear at y=dl+${y - dlArch}`);
+  }
+});
+
+test('voxel US4: voxelArcSignals peak >= 0.4 vs steady <= 0.15, pre-cave/pre-Nether ramps, seam continuity, silence zeroing', () => {
+  const synthTl = (durationS: number, levelAt: (t: number) => number): Timeline => {
+    const rate = 100;
+    const n = durationS * rate;
+    const energy = new Float32Array(n);
+    const flux = new Float32Array(n);
+    const zero = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const v = levelAt(i / rate);
+      energy[i] = v;
+      flux[i] = v;
+    }
+    return new Timeline({ rate, durationS, tracks: { energy, bass: zero, mid: zero, high: zero, flux } });
+  };
+
+  // 1. Steady track (zero Nether visits): both valley & buildup <= 0.15
+  const steadyTl = synthTl(60, () => 0.5);
+  assert.equal(scheduleOf(steadyTl).intervals.length, 0);
+  const steadyArc = voxelArcSignals(steadyTl);
+  let maxSV = 0, maxSB = 0;
+  for (let i = 0; i < steadyArc.valley.length; i++) {
+    if (steadyArc.valley[i]! > maxSV) maxSV = steadyArc.valley[i]!;
+    if (steadyArc.buildup[i]! > maxSB) maxSB = steadyArc.buildup[i]!;
+  }
+  assert.ok(maxSV <= 0.15 && maxSB <= 0.15, `steady baseline valley=${maxSV} buildup=${maxSB}`);
+
+  // 2. Breakdown valley -> rising buildup -> cave/Nether drop
+  const dynTl = synthTl(80, (t) => {
+    if (t < 20) return 0.65;
+    if (t < 26) return 0.1;
+    if (t < 32) return 0.1 + ((t - 26) / 6) * 0.85;
+    if (t < 58) return 0.95;
+    return 0.2;
+  });
+  const dynArc = voxelArcSignals(dynTl);
+  let peakV = 0, peakB = 0;
+  for (let i = 2000; i < 2600; i++) peakV = Math.max(peakV, dynArc.valley[i]!);
+  for (let i = 2600; i < 3300; i++) peakB = Math.max(peakB, dynArc.buildup[i]!);
+  assert.ok(peakV >= 0.4, `voxel valley peak ${peakV} >= 0.4`);
+  assert.ok(peakB >= 0.4, `voxel buildup peak ${peakB} >= 0.4`);
+
+  // Pre-transition ramp before scheduled cave mouth and Nether entry portal
+  const sched = scheduleOf(dynTl);
+  assert.ok(sched.caves.length > 0 && sched.intervals.length > 0);
+  const caveRampIdx = Math.round((sched.caves[0]!.t0 - 0.5) * 100);
+  const netherRampIdx = Math.round((sched.intervals[0]!.t0 - 0.5) * 100);
+  assert.ok(dynArc.buildup[caveRampIdx]! > 0.7, `pre-cave buildup ramp ${dynArc.buildup[caveRampIdx]}`);
+  assert.ok(dynArc.buildup[netherRampIdx]! > 0.7, `pre-Nether buildup ramp ${dynArc.buildup[netherRampIdx]}`);
+
+  // 3. Segment seam continuity
+  const dynPath = createVoxelPath(dynTl, worldSeed);
+  const segA = voxelLogic.generateSegment(input(2, worldSeed, dynPath, dynTl));
+  const segB = voxelLogic.generateSegment(input(3, worldSeed, dynPath, dynTl));
+  assert.equal(segA.valley[segA.valley.length - 1], segB.valley[0], 'voxel valley shares exact seam');
+  assert.equal(segA.buildup[segA.buildup.length - 1], segB.buildup[0], 'voxel buildup shares exact seam');
+
+  // 4. Silence: identically 0
+  const silentArc = voxelArcSignals(synthTl(30, () => 0));
+  for (let i = 0; i < silentArc.valley.length; i++) {
+    assert.equal(silentArc.valley[i], 0);
+    assert.equal(silentArc.buildup[i], 0);
+  }
+});
+
+test('voxel Nether: pure-Nether segments skip Overworld meshes while portal-adjacent segments keep them', () => {
+  const iv = scheduleOf(timeline).intervals[0]!;
+  const d0 = path.distanceAt(iv.t0), d1 = path.distanceAt(iv.t1);
+  // Entry and exit portal segments (and adjacent cave margins) keep full Overworld geometry.
+  const entrySeg = voxelLogic.generateSegment(input(Math.floor(d0 / L)));
+  const exitSeg = voxelLogic.generateSegment(input(Math.floor(d1 / L)));
+  assert.ok(entrySeg.solid.indices.length > 0 && entrySeg.nether !== null, 'entry portal segment keeps Overworld and Nether');
+  assert.ok(exitSeg.solid.indices.length > 0 && exitSeg.nether !== null, 'exit portal segment keeps Overworld and Nether');
+
+  // A segment strictly inside the visit beyond both margins skips Overworld building/meshing.
+  const pureIdx = Math.ceil((d0 + 128) / L);
+  assert.ok((pureIdx + 1) * L <= d1 - 64, 'test visit is long enough for a pure-Nether segment');
+  const pureSeg = voxelLogic.generateSegment(input(pureIdx));
+  assert.equal(pureSeg.solid.indices.length, 0, 'pure-Nether segment skips Overworld solid mesh');
+  assert.equal(pureSeg.water.indices.length, 0, 'pure-Nether segment skips Overworld water mesh');
+  assert.equal(pureSeg.cross.indices.length, 0, 'pure-Nether segment skips Overworld cross mesh');
+  assert.ok(pureSeg.nether !== null && pureSeg.nether.solid.indices.length > 0, 'pure-Nether segment still builds full Nether mesh');
+  assert.equal(pureSeg.nether0, 1);
+  assert.ok(pureSeg.netherSlope !== null && pureSeg.rails !== null);
+  assert.deepEqual(pureSeg, voxelLogic.generateSegment(input(pureIdx)), 'pure-Nether segment is deterministic');
 });

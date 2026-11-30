@@ -17,7 +17,19 @@
 // Ratios marked AS2 come from Audiosurf 2's modding defaults (GameplaySettings: playerminspeed 0.1,
 // playermaxspeed 2.9, uphilltiltscaler 0.8, downhilltiltscaler 1.55, uphilltiltsmoother 0.03,
 // downhilltiltsmoother 0.06; community docs github.com/DeathByNukes/as2-doc). The km/h scale is ours.
-import type { Timeline } from '../../audio/intelligence/timeline.ts';
+import { SILENCE_LEVEL, type Timeline } from '../../audio/intelligence/timeline.ts';
+import {
+  blur2,
+  boostSlopeContrast,
+  meanCenteredNormalize,
+  quantile,
+  selectClimaxSpans,
+  sigmoidSlope,
+  smoothstep,
+  valleyAndBuildupCurves,
+  type ArcSignals,
+  type TimeSpan,
+} from '../dynamics.ts';
 import type { TrackPath } from '../types.ts';
 
 export const PATH = {
@@ -66,33 +78,14 @@ export const PATH = {
   /** Speed once the music has ended (trailing silence and epilogue), reached over `endSlowS` seconds. */
   endKmh: 50,
   endSlowS: 2.5,
+  /** Vertical field of view (degrees): narrows on slow climbs, neutral on flat/endings, widens on fast descents. */
+  fovMinDeg: 60,
+  fovNeutralDeg: 70,
+  fovMaxDeg: 86,
+  fovTauS: 0.35,
 } as const;
 
 const KMH_TO_UNITS_PER_S = 1 / 3.6;
-
-/** Running mean over [i - r, i + r], clamped at the ends (prefix sums, O(n)). Centered, so it adds no lag. */
-function boxBlur(src: Float64Array, r: number): Float64Array {
-  const n = src.length;
-  const prefix = new Float64Array(n + 1);
-  for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i]! + src[i]!;
-  const out = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    const lo = Math.max(0, i - r), hi = Math.min(n - 1, i + r);
-    out[i] = (prefix[hi + 1]! - prefix[lo]!) / (hi - lo + 1);
-  }
-  return out;
-}
-
-const blur2 = (src: Float64Array, seconds: number, rate: number) => {
-  const r = Math.max(1, Math.round(seconds * rate));
-  return boxBlur(boxBlur(src, r), r);
-};
-
-/** Value at quantile q (0..1) of the samples. */
-function quantile(values: Float64Array, q: number): number {
-  const sorted = Float64Array.from(values).sort();
-  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.round(q * (sorted.length - 1))))]!;
-}
 
 /** Linear interpolation of a uniformly sampled table; positions outside clamp to its ends. */
 function sample(table: Float64Array, pos: number): number {
@@ -103,12 +96,17 @@ function sample(table: Float64Array, pos: number): number {
   return table[i]! + (table[j]! - table[i]!) * (p - i);
 }
 
-/**
- * Per-frame intensity of the song, 0 (its calmest) .. 1 (its most intense), smoothed over `detailS`. Scaled
- * between the 2nd and 98th percentile so every song uses the whole range (AS2 normalizes intensity by the
- * most intense part of the song too).
- */
-export function intensityTrack(timeline: Timeline): Float64Array {
+interface IntensityProfile {
+  normalized: Float64Array;
+  activeSpread: number;
+  isSilent: boolean;
+}
+
+const intensityCache = new WeakMap<Timeline, IntensityProfile>();
+
+function intensityProfile(timeline: Timeline): IntensityProfile {
+  const hit = intensityCache.get(timeline);
+  if (hit) return hit;
   const { rate, tracks } = timeline.data;
   const n = tracks.energy.length;
   const raw = new Float64Array(n);
@@ -119,17 +117,18 @@ export function intensityTrack(timeline: Timeline): Float64Array {
     raw[i] = PATH.loudnessWeight * loud + PATH.fluxWeight * tracks.flux[i]!;
   }
   const smooth = blur2(raw, PATH.detailS, rate);
-  if (n < 2) return smooth.fill(0.5);
-  const lo = quantile(smooth, 0.02), hi = quantile(smooth, 0.98);
-  if (hi - lo < 1e-9) return smooth.fill(0.5); // no contrast at all: flat road, cruise speed
-  for (let i = 0; i < n; i++) smooth[i] = Math.min(1, Math.max(0, (smooth[i]! - lo) / (hi - lo)));
-  return smooth;
+  const profile = meanCenteredNormalize(smooth, tracks.energy, SILENCE_LEVEL);
+  intensityCache.set(timeline, profile);
+  return profile;
 }
 
-const smoothstep = (a: number, b: number, x: number): number => {
-  const u = Math.min(1, Math.max(0, (x - a) / (b - a)));
-  return u * u * (3 - 2 * u);
-};
+/**
+ * Per-frame intensity of the song, 0 (its calmest) .. 1 (its most intense), smoothed over `detailS`
+ * and normalized around the active track mean so compressed tracks preserve calm/intense contrast.
+ */
+export function intensityTrack(timeline: Timeline): Float64Array {
+  return intensityProfile(timeline).normalized;
+}
 
 /**
  * How calm the ending is: 0 (keep following the music) .. 1 (calm or fading out: flat road). Looks at the `endingS`
@@ -154,7 +153,8 @@ export function endingCalmness(intensity: Float64Array, endFrame: number, pivot:
 
 export function createTrackPath(timeline: Timeline): TrackPath {
   const { rate } = timeline.data;
-  const intensity = intensityTrack(timeline);
+  const profile = intensityProfile(timeline);
+  const intensity = profile.normalized;
   const frames = intensity.length;
   const context = blur2(intensity, PATH.contextS, rate);
   const pivot = frames > 0 ? quantile(intensity, PATH.pivotQuantile) : 0.5;
@@ -179,27 +179,56 @@ export function createTrackPath(timeline: Timeline): TrackPath {
   const slope = new Float64Array(n);
   const height = new Float64Array(n);
   const dist = new Float64Array(n);
-  let s = 0;
+  const fov = new Float64Array(n);
+
+  const activeEnd = Math.max(0, Math.min(n, endFrame + 1));
+  boostSlopeContrast({
+    isSilent: profile.isSilent || profile.activeSpread < 1e-4,
+    minContrast: 0.3,
+    computeSlope: (gainMultiplier) => {
+      let s = 0;
+      for (let i = 0; i < n; i++) {
+        const t = i / rate;
+        const k = Math.min(i, frames - 1); // past the audio, hold its last frame (the road is flat there anyway)
+        const x = intensity[k]!;
+        // Positive drive = more intense than expected = downhill.
+        const drive = PATH.absoluteWeight * (x - pivot) + PATH.contrastWeight * (x - context[k]!);
+        const scaled = PATH.slopeGain * gainMultiplier * drive * (drive > 0 ? PATH.downhillScale : PATH.uphillScale);
+        const target = sigmoidSlope(-scaled, -PATH.maxSlope, PATH.maxSlope) * (1 - flattenAt(t));
+        // Follow the target: tipping downward (or flattening a climb) is quicker than turning upward.
+        s += (target - s) * (target < s ? kDown : kUp);
+        if (i === 0) s = target;
+        slope[i] = s;
+      }
+      return slope.subarray(0, activeEnd);
+    },
+  });
+
+  const lnMin = Math.log(vMin);
+  const lnMax = Math.log(vMax);
+  const kFov = 1 - Math.exp(-1 / (PATH.fovTauS * rate));
+  let curFov: number = PATH.fovNeutralDeg;
+
   for (let i = 0; i < n; i++) {
     const t = i / rate;
-    const k = Math.min(i, frames - 1); // past the audio, hold its last frame (the road is flat there anyway)
+    const k = Math.min(i, frames - 1);
     const x = intensity[k]!;
-    // Positive drive = more intense than expected = downhill.
-    const drive = PATH.absoluteWeight * (x - pivot) + PATH.contrastWeight * (x - context[k]!);
-    const scaled = PATH.slopeGain * drive * (drive > 0 ? PATH.downhillScale : PATH.uphillScale);
-    const target = Math.max(-PATH.maxSlope, Math.min(PATH.maxSlope, -scaled)) * (1 - flattenAt(t));
-    // Follow the target: tipping downward (or flattening a climb) is quicker than turning upward.
-    s += (target - s) * (target < s ? kDown : kUp);
-    if (i === 0) s = target;
-    slope[i] = s;
-
-    const steep = s / PATH.maxSlope; // -1 (steepest descent) .. +1 (steepest climb)
+    const steep = slope[i]! / PATH.maxSlope; // -1 (steepest descent) .. +1 (steepest climb)
     const lnMusic = lnCruise + PATH.intensityGain * (x - pivot) - (steep > 0 ? PATH.climbGain : PATH.descentGain) * steep;
     const ending = smoothstep(tMusicEnd, tMusicEnd + PATH.endSlowS, t);
     const lnV = lnMusic + (lnEnd - lnMusic) * ending;
     // The floor eases to the end speed too, which may be below the music's minimum.
     const floor = Math.exp(Math.log(vMin) + (lnEnd - Math.log(vMin)) * ending);
     speed[i] = Math.min(vMax, Math.max(Math.min(vMin, floor), Math.exp(lnV)));
+
+    const uSpeed = Math.min(1, Math.max(0, (Math.log(Math.max(speed[i]!, 1e-6)) - lnMin) / (lnMax - lnMin)));
+    const uSlope = Math.min(1, Math.max(0, 0.5 - 0.5 * steep));
+    const rawFov = PATH.fovMinDeg + (PATH.fovMaxDeg - PATH.fovMinDeg) * (0.65 * uSpeed + 0.35 * uSlope);
+    const settle = Math.max(flattenAt(t), ending);
+    const targetFov = rawFov + (PATH.fovNeutralDeg - rawFov) * settle;
+    curFov = i === 0 ? targetFov : curFov + (targetFov - curFov) * kFov;
+    fov[i] = Math.min(PATH.fovMaxDeg, Math.max(PATH.fovMinDeg, curFov));
+
     if (i + 1 < n) {
       dist[i + 1] = dist[i]! + speed[i]! / rate;
       height[i + 1] = height[i]! + (slope[i]! * speed[i]!) / rate;
@@ -232,6 +261,63 @@ export function createTrackPath(timeline: Timeline): TrackPath {
 
   const heightAt = (t: number): number => (n > 0 ? sample(height, t * rate) : 0);
   const slopeAt = (t: number): number => (n > 0 ? sample(slope, t * rate) : 0);
+  const fovAt = (t: number): number => (n > 0 ? sample(fov, t * rate) : PATH.fovNeutralDeg);
 
-  return { distanceAt, timeAt, heightAt, slopeAt };
+  return { distanceAt, timeAt, heightAt, slopeAt, fovAt };
+}
+
+const climaxCache = new WeakMap<Timeline, readonly TimeSpan[]>();
+
+/**
+ * Deterministically selects the top 18% (within 15%-20%) most intense passages of a track
+ * for climax archway placement. Returns [] for silent/flat tracks and excludes the calm-ending
+ * window when `calmness > 0.5`.
+ */
+export function synthwaveClimaxSpans(timeline: Timeline): readonly TimeSpan[] {
+  const hit = climaxCache.get(timeline);
+  if (hit) return hit;
+
+  const { rate, tracks } = timeline.data;
+  const profile = intensityProfile(timeline);
+  const intensity = profile.normalized;
+  const frames = intensity.length;
+  if (frames < 2 || profile.isSilent || profile.activeSpread < 1e-4) {
+    climaxCache.set(timeline, []);
+    return [];
+  }
+
+  const endFrame = timeline.musicEndFrame;
+  const tMusicEnd = endFrame / rate;
+  const pivot = quantile(intensity, PATH.pivotQuantile);
+  const calmness = endingCalmness(intensity, endFrame, pivot, rate);
+
+  let spans = selectClimaxSpans(intensity, tracks.energy, SILENCE_LEVEL, rate, {
+    share: 0.18,
+    minSpanS: 1.5,
+    minGapS: 1.5,
+    startFrame: 0,
+    endFrame,
+  });
+
+  if (calmness > 0.5) {
+    const cutoff = tMusicEnd - PATH.endingS - PATH.endingFlattenS;
+    spans = spans
+      .map((s) => ({ t0: s.t0, t1: Math.min(s.t1, cutoff) }))
+      .filter((s) => s.t1 - s.t0 >= 1.5);
+  }
+
+  climaxCache.set(timeline, spans);
+  return spans;
+}
+
+const arcCache = new WeakMap<Timeline, ArcSignals>();
+
+/** Deterministically computes zero-lag musical valley and pre-climax buildup curves in [0, 1]. */
+export function synthwaveArcSignals(timeline: Timeline): ArcSignals {
+  const hit = arcCache.get(timeline);
+  if (hit) return hit;
+  const { rate, tracks } = timeline.data;
+  const arc = valleyAndBuildupCurves(intensityProfile(timeline).normalized, tracks.energy, SILENCE_LEVEL, rate);
+  arcCache.set(timeline, arc);
+  return arc;
 }

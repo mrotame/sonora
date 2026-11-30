@@ -10,6 +10,16 @@
 // Voxel Dreamscape's own scale, as requested by the user: 40 km/h in calm moments up to 100 km/h in fast ones.
 import { SILENCE_LEVEL, type Timeline } from '../../audio/intelligence/timeline.ts';
 import type { Seed } from '../../world/identity/seed.ts';
+import {
+  blur2,
+  boostSlopeContrast,
+  meanCenteredNormalize,
+  quantile,
+  sigmoidSlope,
+  smoothstep,
+  valleyAndBuildupCurves,
+  type ArcSignals,
+} from '../dynamics.ts';
 import type { TrackPath } from '../types.ts';
 import { NETHER } from './nether.ts';
 import { quantizeRails, RAILS } from './rails.ts';
@@ -23,8 +33,11 @@ export const PACE = {
   minKmh: 40,
   maxKmh: 100,
   cruiseKmh: 63,
-  /** ln(speed) gained from the song's median (0) to its most intense moment; the same amount is lost toward its calmest. */
-  intensityGain: 1.6,
+  /**
+   * ln(speed) per unit of mean-centered intensity around 0.5: 0.95 spans the full 40..100 km/h range across [0, 1]
+   * without prematurely slamming into the 100 km/h ceiling on moderate choruses.
+   */
+  intensityGain: 0.95,
   /** Time constant (s) of the speed following its target. */
   followTauS: 1.2,
   /** Half-width (s) of each of two centered box passes for the moment-to-moment intensity (about 1.5 s). */
@@ -85,29 +98,6 @@ export const NETHER_PATH = {
   climbSpeedBrake: 0.5,
 } as const;
 
-/** Running mean over [i - r, i + r], clamped at the ends (prefix sums, O(n)). Centered, so it adds no lag. */
-function boxBlur(src: Float64Array, r: number): Float64Array {
-  const n = src.length;
-  const prefix = new Float64Array(n + 1);
-  for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i]! + src[i]!;
-  const out = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    const lo = Math.max(0, i - r), hi = Math.min(n - 1, i + r);
-    out[i] = (prefix[hi + 1]! - prefix[lo]!) / (hi - lo + 1);
-  }
-  return out;
-}
-
-const blur2 = (src: Float64Array, seconds: number, rate: number) => {
-  const r = Math.max(1, Math.round(seconds * rate));
-  return boxBlur(boxBlur(src, r), r);
-};
-
-function quantile(values: Float64Array, q: number): number {
-  const sorted = Float64Array.from(values).sort();
-  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.round(q * (sorted.length - 1))))]!;
-}
-
 /** Linear interpolation of a uniformly sampled table; positions outside clamp to its ends. */
 function sample(table: Float64Array, pos: number): number {
   const last = table.length - 1;
@@ -118,36 +108,12 @@ function sample(table: Float64Array, pos: number): number {
   return table[i]! + (table[j]! - table[i]!) * (p - i);
 }
 
-const smoothstep = (a: number, b: number, x: number): number => {
-  const u = Math.min(1, Math.max(0, (x - a) / (b - a)));
-  return u * u * (3 - 2 * u);
-};
-
-/** Scales a curve between its 2nd and 98th percentile to 0..1 (flat curve: 0.5 everywhere). */
-function normalize(curve: Float64Array): Float64Array {
-  if (curve.length < 2) return curve.fill(0.5);
-  const lo = quantile(curve, 0.02), hi = quantile(curve, 0.98);
-  if (hi - lo < 1e-9) return curve.fill(0.5);
-  for (let i = 0; i < curve.length; i++) curve[i] = Math.min(1, Math.max(0, (curve[i]! - lo) / (hi - lo)));
-  return curve;
-}
-
 /**
  * Section scale (user-requested, 2026-11-17): 0 is the calmest part of the music and 1 its most intense, measured only
  * over the frames where music plays (a near-silent intro or outro would otherwise squeeze every musical passage into the
  * upper half of the scale). Robust percentiles instead of the bare minimum and maximum.
  */
 export const SECTION_SCALE = { lowQ: 0.1, highQ: 0.98 } as const;
-
-
-function normalizeMusic(curve: Float64Array, energy: ArrayLike<number>): Float64Array {
-  const music = Float64Array.from(curve.filter((_, i) => energy[i]! > SILENCE_LEVEL));
-  if (music.length < 2) return normalize(curve);
-  const lo = quantile(music, SECTION_SCALE.lowQ), hi = quantile(music, SECTION_SCALE.highQ);
-  if (hi - lo < 1e-9) return curve.fill(0.5);
-  for (let i = 0; i < curve.length; i++) curve[i] = Math.min(1, Math.max(0, (curve[i]! - lo) / (hi - lo)));
-  return curve;
-}
 
 interface IntensityCurves {
   /** Moment-to-moment intensity (pace). */
@@ -173,9 +139,9 @@ export function intensityCurves(timeline: Timeline): IntensityCurves {
     raw[i] = PACE.loudnessWeight * loud + PACE.fluxWeight * tracks.flux[i]!;
   }
   const curves = {
-    detail: normalize(blur2(raw, PACE.detailS, rate)),
-    section: normalizeMusic(blur2(raw, PACE.sectionS, rate), tracks.energy),
-    mood: normalize(blur2(raw, PACE.moodS, rate)),
+    detail: meanCenteredNormalize(blur2(raw, PACE.detailS, rate), tracks.energy, SILENCE_LEVEL).normalized,
+    section: meanCenteredNormalize(blur2(raw, PACE.sectionS, rate), tracks.energy, SILENCE_LEVEL, SECTION_SCALE).normalized,
+    mood: meanCenteredNormalize(blur2(raw, PACE.moodS, rate), tracks.energy, SILENCE_LEVEL).normalized,
   };
   cache.set(timeline, curves);
   return curves;
@@ -252,7 +218,8 @@ function buildPace(timeline: Timeline, withNether: boolean): PaceTables {
   const { rate } = timeline.data;
   const intensity = intensityCurves(timeline).detail;
   const frames = intensity.length;
-  const pivot = frames > 0 ? quantile(intensity, 0.5) : 0.5;
+  // `detail` is mean-centered at 0.5 over active frames, so 0.5 is the unbiased cruise pivot even with quiet intros/outros.
+  const pivot = 0.5;
   const tMusicEnd = timeline.musicEndFrame / rate;
   // The tables run a little past the audio so the slow-down completes even on an abrupt ending.
   const n = frames > 0 ? frames + Math.ceil((PACE.endSlowS + 1) * rate) : 0;
@@ -277,6 +244,52 @@ function buildPace(timeline: Timeline, withNether: boolean): PaceTables {
   /** Nether leg: slope and accumulated drop (m) below the road; both 0 in the overworld. */
   const slope = new Float64Array(n);
   const drop = new Float64Array(n);
+
+  // Precompute each Nether visit's S-curved slope with bounded per-visit minimum elevation contrast.
+  const energy = timeline.data.tracks.energy;
+  for (let ivIndex = 0; ivIndex < intervals.length; ivIndex++) {
+    const iv = intervals[ivIndex]!;
+    let lo = Math.max(0, Math.floor(iv.t0 * rate));
+    while (lo < n && lo / rate < iv.t0) lo++;
+    let hi = Math.min(n - 1, Math.ceil(iv.t1 * rate));
+    while (hi >= lo && hi / rate >= iv.t1) hi--;
+    if (hi < lo) continue;
+
+    const len = hi - lo + 1;
+    let activeCount = 0;
+    for (let i = lo; i <= hi; i++) {
+      if ((energy[Math.min(i, frames - 1)] ?? 0) > SILENCE_LEVEL) activeCount++;
+    }
+    const slice = intensity.subarray(Math.min(lo, frames - 1), Math.min(hi + 1, frames));
+    const spread = slice.length >= 2 ? quantile(slice, 0.98) - quantile(slice, 0.02) : 0;
+    const visitSilent = activeCount < 2 || spread < 1e-4;
+
+    const visitSlope = boostSlopeContrast({
+      isSilent: visitSilent,
+      minContrast: 0.28,
+      maxBoost: 2.2,
+      computeSlope: (gainMultiplier) => {
+        const out = new Float64Array(len);
+        for (let j = 0; j < len; j++) {
+          const i = lo + j;
+          const t = i / rate;
+          const idx = Math.min(i, frames - 1);
+          const x = intensity[idx]!;
+          // Positive drive = more intense than expected = downhill.
+          const drive = NETHER_PATH.absoluteWeight * (x - pivots[ivIndex]!) + NETHER_PATH.contrastWeight * (x - context[idx]!);
+          const scaled = NETHER_PATH.slopeGain * gainMultiplier * drive * (drive > 0 ? 1 : NETHER_PATH.climbScale);
+          const target =
+            sigmoidSlope(-scaled, NETHER_PATH.maxDescent, NETHER_PATH.maxClimb) *
+            smoothstep(iv.t0, iv.t0 + NETHER_PATH.rampInS, t);
+          const before = j > 0 ? out[j - 1]! : 0;
+          out[j] = before + (target - before) * (target < before ? kDown : kUp);
+        }
+        return out;
+      },
+    });
+    for (let j = 0; j < len; j++) slope[lo + j] = visitSlope[j]!;
+  }
+
   let lnV = lnCruise;
   for (let i = 0; i < n; i++) {
     const t = i / rate;
@@ -285,13 +298,7 @@ function buildPace(timeline: Timeline, withNether: boolean): PaceTables {
     const ivIndex = intervals.findIndex((v) => t >= v.t0 && t < v.t1);
     const iv = intervals[ivIndex];
     if (iv) {
-      // Positive drive = more intense than expected = downhill.
-      const drive = NETHER_PATH.absoluteWeight * (x - pivots[ivIndex]!) + NETHER_PATH.contrastWeight * (x - context[Math.min(i, frames - 1)]!);
-      const scaled = NETHER_PATH.slopeGain * drive * (drive > 0 ? 1 : NETHER_PATH.climbScale);
-      const target = Math.max(NETHER_PATH.maxDescent, Math.min(NETHER_PATH.maxClimb, -scaled)) * smoothstep(iv.t0, iv.t0 + NETHER_PATH.rampInS, t);
       const continuing = i > 0 && t - 1 / rate >= iv.t0; // not the first sample of the leg
-      const before = continuing ? slope[i - 1]! : 0;
-      slope[i] = before + (target - before) * (target < before ? kDown : kUp);
       drop[i] = continuing ? drop[i - 1]! + (slope[i - 1]! * speed[i - 1]!) / rate : 0;
       // Fast on the steep descents, slower on the climbs; the ceiling is the same top speed as everywhere.
       const lnNether = lnMusic + (slope[i]! < 0 ? NETHER_PATH.descentSpeedGain * (slope[i]! / NETHER_PATH.maxDescent) : -NETHER_PATH.climbSpeedBrake * (slope[i]! / NETHER_PATH.maxClimb));
@@ -422,4 +429,46 @@ export function createVoxelPath(timeline: Timeline, worldSeed?: Seed): TrackPath
   };
   if (rails) pathRails.set(path, rails);
   return path;
+}
+
+const arcCache = new WeakMap<Timeline, ArcSignals>();
+
+/**
+ * Deterministically computes zero-lag musical valley and buildup curves in [0, 1], blending
+ * musical buildups with 4 s pre-transition anticipation ramps approaching scheduled cave mouths
+ * and Nether entry portals.
+ */
+export function voxelArcSignals(timeline: Timeline): ArcSignals {
+  const hit = arcCache.get(timeline);
+  if (hit) return hit;
+
+  const { rate, tracks } = timeline.data;
+  const detail = intensityCurves(timeline).detail;
+  const base = valleyAndBuildupCurves(detail, tracks.energy, SILENCE_LEVEL, rate);
+  const schedule = scheduleOf(timeline);
+  const thresholds: number[] = [];
+  for (const c of schedule.caves) thresholds.push(c.t0);
+  for (const iv of schedule.intervals) thresholds.push(iv.t0);
+
+  if (thresholds.length === 0) {
+    arcCache.set(timeline, base);
+    return base;
+  }
+
+  const buildup = new Float32Array(base.buildup);
+  const n = buildup.length;
+  for (const t0 of thresholds) {
+    const f0 = Math.max(0, Math.floor((t0 - 4) * rate));
+    const f1 = Math.min(n - 1, Math.ceil((t0 + 0.5) * rate));
+    for (let i = f0; i <= f1; i++) {
+      if ((tracks.energy[i] ?? 0) <= SILENCE_LEVEL) continue;
+      const t = i / rate;
+      const ramp = smoothstep(t0 - 4, t0, t) * (1 - smoothstep(t0, t0 + 0.5, t));
+      if (ramp > buildup[i]!) buildup[i] = ramp;
+    }
+  }
+
+  const arc: ArcSignals = { valley: base.valley, buildup };
+  arcCache.set(timeline, arc);
+  return arc;
 }

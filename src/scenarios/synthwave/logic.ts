@@ -4,8 +4,12 @@
 // the pre-analysis shapes its amplitude along the track.
 import type { Features, Timeline } from '../../audio/intelligence/timeline.ts';
 import { deriveSeed, rand, rand2, type Seed } from '../../world/identity/seed.ts';
+import { sigmoidResponse } from '../dynamics.ts';
 import type { ScenarioLogic, SegmentInput, TrackPath } from '../types.ts';
-import { createTrackPath } from './path.ts';
+import { createTrackPath, intensityTrack, synthwaveArcSignals, synthwaveClimaxSpans } from './path.ts';
+
+/** World-space spacing (m) between climax archways along peak passages. */
+export const ARCH_SPACING = 32;
 
 export const TERRAIN = {
   halfWidth: 480,
@@ -36,6 +40,14 @@ export interface SynthwaveSegment {
   startRatio: Float32Array;
   /** rows + 1 values: elevation of the whole cross-section (road and mountains) at row r, from the music-driven road path. */
   roadY: Float32Array;
+  /** rows + 1 values on near segments (empty on far segments): road slope at row r for slope-responsive atmosphere. */
+  roadSlope: Float32Array;
+  /** rows + 1 values on near segments (empty on far segments): musical valley intensity [0, 1] at row r. */
+  valley: Float32Array;
+  /** rows + 1 values on near segments (empty on far segments): pre-climax buildup intensity [0, 1] at row r. */
+  buildup: Float32Array;
+  /** Packed stride-3 [d, roadY, intensity, ...] for climax archways whose origin lies in [startDistance, startDistance + length). Empty on far segments. */
+  archways: Float32Array;
 }
 
 export interface SynthwaveParams {
@@ -125,15 +137,30 @@ export const FAR_TERRAIN = {
 } as const;
 
 function generateSegment(input: SegmentInput): SynthwaveSegment {
-  return sampleGrid(input, TERRAIN.halfWidth, TERRAIN.cellX, TERRAIN.rowStep);
+  return sampleGrid(input, TERRAIN.halfWidth, TERRAIN.cellX, TERRAIN.rowStep, true);
 }
 
 function generateFarSegment(input: SegmentInput): SynthwaveSegment {
-  return sampleGrid(input, FAR_TERRAIN.halfWidth, FAR_TERRAIN.cellX, FAR_TERRAIN.rowStep);
+  return sampleGrid(input, FAR_TERRAIN.halfWidth, FAR_TERRAIN.cellX, FAR_TERRAIN.rowStep, false);
+}
+
+function sampleCurve(curve: Float32Array, pos: number): number {
+  const last = curve.length - 1;
+  if (last < 0) return 0;
+  const p = Math.min(Math.max(pos, 0), last);
+  const i = Math.floor(p);
+  const j = Math.min(i + 1, last);
+  return curve[i]! + (curve[j]! - curve[i]!) * (p - i);
 }
 
 /** Samples the continuous world fields (terrain, mountain size, road elevation) on a regular grid over one segment. */
-function sampleGrid(input: SegmentInput, halfWidth: number, cellX: number, rowStep: number): SynthwaveSegment {
+function sampleGrid(
+  input: SegmentInput,
+  halfWidth: number,
+  cellX: number,
+  rowStep: number,
+  isNear: boolean,
+): SynthwaveSegment {
   const cols = Math.round((2 * halfWidth) / cellX);
   const rows = Math.round(input.length / rowStep);
   const terrainSeed = deriveSeed(input.worldSeed, 'terrain');
@@ -141,10 +168,23 @@ function sampleGrid(input: SegmentInput, halfWidth: number, cellX: number, rowSt
   const heights = new Float32Array((rows + 1) * (cols + 1));
   const startRatio = new Float32Array((rows + 1) * (cols + 1));
   const roadY = new Float32Array(rows + 1);
+  const roadSlope = isNear ? new Float32Array(rows + 1) : new Float32Array(0);
+  const valley = isNear ? new Float32Array(rows + 1) : new Float32Array(0);
+  const buildup = isNear ? new Float32Array(rows + 1) : new Float32Array(0);
+  const arc = isNear ? synthwaveArcSignals(input.timeline) : null;
+  const rate = input.timeline.data.rate;
   for (let r = 0; r <= rows; r++) {
     const d = input.startDistance + r * rowStep;
+    const t = input.path ? input.path.timeAt(d) : d / input.speed;
     // The road elevation at distance d is the height the camera has when it gets there.
-    if (input.path) roadY[r] = input.path.heightAt(input.path.timeAt(d));
+    if (input.path) {
+      roadY[r] = input.path.heightAt(t);
+      if (isNear) roadSlope[r] = input.path.slopeAt(t);
+    }
+    if (arc) {
+      valley[r] = sampleCurve(arc.valley, t * rate);
+      buildup[r] = sampleCurve(arc.buildup, t * rate);
+    }
     const amp = amplitudeAt(input.timeline, d, input.speed, input.path);
     for (let c = 0; c <= cols; c++) {
       const x = -halfWidth + c * cellX;
@@ -154,21 +194,47 @@ function sampleGrid(input: SegmentInput, halfWidth: number, cellX: number, rowSt
       startRatio[i] = Math.min(1, size.start / size.final);
     }
   }
-  return { cols, rows, halfWidth, rowStep, heights, startRatio, roadY };
+  let archways = new Float32Array(0);
+  if (isNear && input.path) {
+    const spans = synthwaveClimaxSpans(input.timeline);
+    if (spans.length > 0) {
+      const intensity = intensityTrack(input.timeline);
+      const packed: number[] = [];
+      const endDist = input.startDistance + input.length;
+      const firstK = Math.ceil(input.startDistance / ARCH_SPACING);
+      for (let k = firstK; ; k++) {
+        const d = k * ARCH_SPACING;
+        if (d >= endDist) break;
+        const t = input.path.timeAt(d);
+        if (!spans.some((s) => t >= s.t0 && t <= s.t1)) continue;
+        const ry = input.path.heightAt(t);
+        const frame = Math.min(intensity.length - 1, Math.max(0, Math.round(t * rate)));
+        const inten = intensity.length > 0 ? intensity[frame]! : 0.85;
+        packed.push(d, ry, inten);
+      }
+      if (packed.length > 0) archways = new Float32Array(packed);
+    }
+  }
+  return { cols, rows, halfWidth, rowStep, heights, startRatio, roadY, roadSlope, valley, buildup, archways };
 }
 
 function interpret(f: Features, seed: Seed): SynthwaveParams {
+  const energy = sigmoidResponse(f.energy);
+  const bass = sigmoidResponse(f.bass);
+  const mid = sigmoidResponse(f.mid);
+  const high = sigmoidResponse(f.high);
+  const flux = sigmoidResponse(f.flux);
   return {
-    gridGlow: 0.55 + 0.9 * f.bass + 0.3 * f.energy,
-    sunScale: 1 + 0.1 * f.bass,
-    sunGlow: 0.35 + 0.65 * f.energy,
-    flash: 0.6 * f.flux * f.flux,
-    starBass: 0.2 + 0.8 * f.bass,
-    starMid: 0.2 + 0.8 * f.mid,
-    starHigh: 0.2 + 0.8 * f.high,
-    mountainPulse: 0.25 * f.bass,
-    emberDensity: 0.65 + 0.35 * f.energy,
-    emberGlow: 0.8 + 0.8 * f.mid + 0.6 * f.flux,
+    gridGlow: 0.55 + 0.9 * bass + 0.3 * energy,
+    sunScale: 1 + 0.1 * bass,
+    sunGlow: 0.35 + 0.65 * energy,
+    flash: 0.6 * flux * flux,
+    starBass: 0.2 + 0.8 * bass,
+    starMid: 0.2 + 0.8 * mid,
+    starHigh: 0.2 + 0.8 * high,
+    mountainPulse: 0.25 * bass,
+    emberDensity: 0.65 + 0.35 * energy,
+    emberGlow: 0.8 + 0.8 * mid + 0.6 * flux,
     worldSalt: 1 + 99 * rand(seed, 1),
   };
 }
@@ -189,7 +255,9 @@ export const synthwaveLogic: ScenarioLogic<SynthwaveParams, SynthwaveSegment> = 
   // 15: far-field layer (coarse terrain out to 5 km) added to the generated world.
   // 16: the road flattens over a calm or fading ending and after the music ends, and slows to 50 km/h there.
   // 17: speeds doubled: 100..600 km/h, cruise 280 km/h (end speed stays 50 km/h).
-  version: 17,
+  // 18: mean-centered intensity normalization, S-curve slope saturation, minimum elevation contrast, dynamic FOV,
+  //     slope-responsive color temperature, climax archways, and valley/buildup atmosphere.
+  version: 18,
   // `speed` is only the fallback for code without a path (tests); the real speed comes from createPath (see path.ts).
   // viewDistance covers the far field (5 km ahead) plus the road's height range.
   config: { segmentLength: 80, speed: 30, segmentsAhead: 10, segmentsBehind: 1, eyeHeight: 2.4, viewDistance: 7000 },

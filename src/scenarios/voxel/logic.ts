@@ -8,6 +8,7 @@
 // travel axis (the scene maps it to z = -d), y up (the sea surface is y = 0).
 import type { Features } from '../../audio/intelligence/timeline.ts';
 import { rand, type Seed } from '../../world/identity/seed.ts';
+import { sigmoidResponse } from '../dynamics.ts';
 import type { ScenarioLogic, SegmentInput } from '../types.ts';
 import { cavePulse, type CavePulse } from './cavePulse.ts';
 import { buildVolume } from './chunk.ts';
@@ -16,12 +17,22 @@ import { buildNetherVolume, placePortal } from './nether.ts';
 import { isPostRow, netherPostRows } from './netherPosts.ts';
 import { LIGHT_REACH } from './light.ts';
 import { meshVolume, type MeshArrays } from './mesher.ts';
-import { createVoxelPath, moodAt, netherRails, voxelTerrain } from './path.ts';
+import { createVoxelPath, moodAt, netherRails, voxelArcSignals, voxelTerrain } from './path.ts';
 import { deckLayer, profileAt, ROAD_SURFACE_Y, ROAD } from './road.ts';
-import { hourAt, netherAt, scheduleOf } from './schedule.ts';
+import { hourAt, netherAt, netherClimaxSpans, scheduleOf } from './schedule.ts';
 
 /** Value of `VoxelSegment.rails` on rows without rails. */
 export const RAILS_NONE = -32768;
+
+/**
+ * Distance margins (m) inside a Nether visit beyond which Overworld meshes are never visible from either portal
+ * approach or exit: 128 m after entry (the portal frame and pinching cave walls occlude the cavern beyond that, and
+ * `VoxelScene.updateNearClip` lets the far field cover distant mountains above the cave mouth) and 64 m before exit
+ * (well beyond the ~12.5 m backward sightline inside a cave at maximum ±65° yaw).
+ */
+const OVERWORLD_SKIP_MARGIN = { afterEntry: 128, beforeExit: 64 } as const;
+
+const emptyMesh = (): MeshArrays => ({ vertices: new Float32Array(0), indices: new Uint32Array(0), extra: null });
 
 export interface VoxelSegment {
   /** Opaque blocks (and lava). */
@@ -47,6 +58,12 @@ export interface VoxelSegment {
   portals: number[];
   /** Pulse of the light blocks around the segment's time span: bass and mids tracks (cavePulse.ts). */
   cavePulse: CavePulse;
+  /** Smooth Nether rail slope sampled every 2 m along the segment (length/2 + 1), or null when no Nether blocks exist. */
+  netherSlope: Float32Array | null;
+  /** Musical valley intensity [0, 1] sampled every 2 m along the segment (length/2 + 1). */
+  valley: Float32Array;
+  /** Pre-climax & pre-transition buildup intensity [0, 1] sampled every 2 m along the segment (length/2 + 1). */
+  buildup: Float32Array;
 }
 
 export interface VoxelParams {
@@ -76,9 +93,17 @@ function generateSegment(input: SegmentInput): VoxelSegment {
   // Portals (distance of every entry and exit) and the rows they stand on.
   const portals: number[] = [];
   const portalRows: { bd: number; visit: number }[] = [];
+  let skipOverworld = false;
   for (const [visit, iv] of schedule.intervals.entries()) {
-    for (const tt of [iv.t0, iv.t1]) {
-      const d = dAt(tt);
+    const d0 = dAt(iv.t0), d1 = dAt(iv.t1);
+    if (
+      path &&
+      input.startDistance >= d0 + OVERWORLD_SKIP_MARGIN.afterEntry &&
+      input.startDistance + input.length <= d1 - OVERWORLD_SKIP_MARGIN.beforeExit
+    ) {
+      skipOverworld = true;
+    }
+    for (const d of [d0, d1]) {
       if (d >= input.startDistance && d < input.startDistance + input.length) portals.push(d);
       const bd = Math.floor(d);
       // Also the rows of the light margin, so a portal next door lights this segment exactly as its own.
@@ -86,15 +111,20 @@ function generateSegment(input: SegmentInput): VoxelSegment {
     }
   }
 
-  const { volume } = buildVolume(t, startRow, input.length, LIGHT_REACH);
-  // Overworld side of every portal: it stands on the road at that row.
-  const setWorld = (bx: number, y: number, bd: number, id: number) => {
-    const x = bx - volume.ox, z = -bd - 1 - volume.oz, yy = y - volume.oy;
-    if (x < 0 || x >= volume.sx || z < 0 || z >= volume.sz || yy < 0 || yy >= volume.sy) return;
-    volume.data[x + volume.sx * (z + volume.sz * yy)] = id;
-  };
-  for (const { bd } of portalRows) placePortal(setWorld, deckLayer(profileAt(t, bd).offset), bd);
-  const meshes = meshVolume(volume);
+  let meshes: { solid: MeshArrays; water: MeshArrays; cross: MeshArrays };
+  if (skipOverworld && portalRows.length === 0) {
+    meshes = { solid: emptyMesh(), water: emptyMesh(), cross: emptyMesh() };
+  } else {
+    const { volume } = buildVolume(t, startRow, input.length, LIGHT_REACH);
+    // Overworld side of every portal: it stands on the road at that row.
+    const setWorld = (bx: number, y: number, bd: number, id: number) => {
+      const x = bx - volume.ox, z = -bd - 1 - volume.oz, yy = y - volume.oy;
+      if (x < 0 || x >= volume.sx || z < 0 || z >= volume.sz || yy < 0 || yy >= volume.sy) return;
+      volume.data[x + volume.sx * (z + volume.sz * yy)] = id;
+    };
+    for (const { bd } of portalRows) placePortal(setWorld, deckLayer(profileAt(t, bd).offset), bd);
+    meshes = meshVolume(volume);
+  }
 
   // The Nether: the rows of the rail table (path.ts netherRails: every visit and a level tail of NETHER.exitTail rows past
   // its exit portal, so the cavern goes on behind it up to the haze), built relative to the rail height of each row.
@@ -107,7 +137,25 @@ function generateSegment(input: SegmentInput): VoxelSegment {
     const portalAt = portalRows.map(({ bd, visit }) => ({ bd, offset: table.layerNear(visit, bd) - ROAD.layer }));
     // Light posts on the rows the camera passes on a beat (netherPosts.ts).
     const posts = netherPostRows(input.timeline, path);
-    const vol = buildNetherVolume(t, startRow, input.length, offsetAt, portalAt, LIGHT_REACH, (bd) => isPostRow(posts, bd));
+    const climaxSpans = netherClimaxSpans(input.timeline);
+    const archwayAt =
+      climaxSpans.length > 0
+        ? (bd: number): boolean => {
+            if (((bd % 8) + 8) % 8 !== 0) return false;
+            const tt = path.timeAt(bd + 0.5);
+            return climaxSpans.some((s) => tt >= s.t0 && tt <= s.t1);
+          }
+        : undefined;
+    const vol = buildNetherVolume(
+      t,
+      startRow,
+      input.length,
+      offsetAt,
+      portalAt,
+      LIGHT_REACH,
+      (bd) => isPostRow(posts, bd),
+      archwayAt,
+    );
     if (vol) {
       const m = meshVolume(vol, null, false); // no sky in the Nether: only block light
       nether = { solid: m.solid, cross: m.cross };
@@ -118,6 +166,32 @@ function generateSegment(input: SegmentInput): VoxelSegment {
   }
 
   const tStart = tAt(input.startDistance), tEnd = tAt(input.startDistance + input.length);
+  const sampleCount = Math.round(input.length / 2) + 1;
+  let netherSlope: Float32Array | null = null;
+  if (nether !== null && path) {
+    netherSlope = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      const d = input.startDistance + i * 2;
+      netherSlope[i] = path.slopeAt(path.timeAt(d));
+    }
+  }
+  const arc = voxelArcSignals(input.timeline);
+  const rate = input.timeline.data.rate;
+  const valley = new Float32Array(sampleCount);
+  const buildup = new Float32Array(sampleCount);
+  const sampleArc = (arr: Float32Array, pos: number): number => {
+    const last = arr.length - 1;
+    if (last < 0) return 0;
+    const p = Math.min(Math.max(pos, 0), last);
+    const i = Math.floor(p);
+    const j = Math.min(i + 1, last);
+    return arr[i]! + (arr[j]! - arr[i]!) * (p - i);
+  };
+  for (let i = 0; i < sampleCount; i++) {
+    const pos = tAt(input.startDistance + i * 2) * rate;
+    valley[i] = sampleArc(arc.valley, pos);
+    buildup[i] = sampleArc(arc.buildup, pos);
+  }
   return {
     ...meshes,
     nether,
@@ -127,17 +201,24 @@ function generateSegment(input: SegmentInput): VoxelSegment {
     portals,
     mood: [moodAt(input.timeline, tStart), moodAt(input.timeline, tEnd)],
     cavePulse: cavePulse(input.timeline, tStart, tEnd),
+    netherSlope,
+    valley,
+    buildup,
   };
 }
 
 function interpret(f: Features, seed: Seed): VoxelParams {
+  const energy = sigmoidResponse(f.energy);
+  const mid = sigmoidResponse(f.mid);
+  const high = sigmoidResponse(f.high);
+  const flux = sigmoidResponse(f.flux);
   return {
-    sparkle: 0.2 + 0.8 * f.high,
-    cloudGlow: 0.3 + 0.7 * f.mid,
-    cubeKick: 0.9 * f.flux,
-    cubeGlow: 0.2 + 1.2 * f.flux * f.flux,
-    energy: 0.35 + 1.4 * f.energy,
-    caveEnergy: f.energy,
+    sparkle: 0.2 + 0.8 * high,
+    cloudGlow: 0.3 + 0.7 * mid,
+    cubeKick: 0.9 * flux,
+    cubeGlow: 0.2 + 1.2 * flux * flux,
+    energy: 0.35 + 1.4 * energy,
+    caveEnergy: energy,
     worldSalt: 1 + 99 * rand(seed, 1),
   };
 }
@@ -198,7 +279,9 @@ export const voxelLogic: ScenarioLogic<VoxelParams, VoxelSegment> = {
   // 34: exit hours counted from the last visit (night, then sunset, earlier ones from morning to afternoon); without a
   // visit the day runs from dawn to midnight.
   // 35: oak stairs where a bridge deck climbs or falls a layer (two half-block steps instead of a full-block jump).
-  version: 35,
+  // 36: mean-centered intensity curves, S-curved Nether rail slopes with per-visit contrast boost, slope-responsive
+  //     Nether haze, Nether climax archways, S-curved reactive lighting, and valley/buildup cube and portal arcs.
+  version: 36,
   // `speed` is only the fallback for code without a path (tests); the real pace comes from createPath (see path.ts).
   // The detailed segments: 8 ahead (512 m = 32 chunks), 2 behind, 384 blocks (24 chunks) to each side (TERRAIN.halfWidth).
   // Beyond them the far field (far.ts) carries the terrain to the end of the fog; the far plane covers its corners.
