@@ -5,6 +5,7 @@ import type { ReactNode } from 'react';
 import synthwaveUrl from './img/synthwave.webp';
 import overworldUrl from './img/overworld.webp';
 import netherUrl from './img/nether.webp';
+import solarLoomUrl from './img/solar-loom.webp';
 
 export interface ScenarioArt {
   icon: ReactNode;
@@ -38,6 +39,17 @@ const ART: Record<string, ScenarioArt> = {
     ),
     // Overworld | Nether
     backdrops: [overworldUrl, netherUrl],
+  },
+  'solar-loom': {
+    icon: (
+      <svg viewBox="0 0 48 48" aria-hidden="true">
+        <circle cx="24" cy="18" r="7.5" />
+        <ellipse cx="24" cy="18" rx="16.5" ry="6.2" transform="rotate(-32 24 18)" />
+        <path d="M7 40 C15 31, 23 28, 30 29 C35 30, 39 27, 42 23" />
+        <path d="M12 42 C19 35, 25 33, 31 33.5" />
+      </svg>
+    ),
+    backdrops: [solarLoomUrl],
   },
 };
 

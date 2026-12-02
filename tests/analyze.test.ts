@@ -57,7 +57,30 @@ test('analysis and evaluation are deterministic and clamp outside the track', ()
 
 test('a fully silent track stays at zero', () => {
   const z = new Float32Array(SR);
-  const tl = new Timeline(analyzeTrack(z, z, SR));
+  const data = analyzeTrack(z, z, SR);
+  const tl = new Timeline(data);
   assert.equal(tl.evaluate(0.5).energy, 0);
   assert.equal(tl.evaluate(0.5).flux, 0);
+  assert.equal(data.peakEnergyRms, 0);
+});
+
+test('peakEnergyRms scales monotonically with real loudness while keeping normalized tracks invariant', () => {
+  const soft = tone(440, 2, 0.08);
+  const loud = tone(440, 2, 0.65);
+  const aSoft = analyzeTrack(soft, soft, SR);
+  const aLoud = analyzeTrack(loud, loud, SR);
+  assert.ok((aSoft.peakEnergyRms ?? 0) > 0.02 && (aSoft.peakEnergyRms ?? 0) < 0.08, String(aSoft.peakEnergyRms));
+  assert.ok((aLoud.peakEnergyRms ?? 0) > 0.35 && (aLoud.peakEnergyRms ?? 0) < 0.55, String(aLoud.peakEnergyRms));
+  assert.ok((aLoud.peakEnergyRms ?? 0) > (aSoft.peakEnergyRms ?? 0) * 6);
+  // Per-track normalized energy remains close to 1.0 in steady tone regardless of amplitude.
+  assert.ok(Math.abs(new Timeline(aSoft).evaluate(1).energy - new Timeline(aLoud).evaluate(1).energy) < 1e-4);
+});
+
+test('spectralCentroidHz separates low-frequency and high-frequency content', () => {
+  const low = tone(120, 2, 0.4);
+  const high = tone(4800, 2, 0.4);
+  const aLow = analyzeTrack(low, low, SR);
+  const aHigh = analyzeTrack(high, high, SR);
+  assert.ok((aLow.spectralCentroidHz ?? 9999) < 300, String(aLow.spectralCentroidHz));
+  assert.ok((aHigh.spectralCentroidHz ?? 0) > 4000, String(aHigh.spectralCentroidHz));
 });

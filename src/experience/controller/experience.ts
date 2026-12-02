@@ -82,12 +82,15 @@ export class Experience {
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO));
+    // Cumulative frame counters across multi-pass post-processing pipelines (reset once per draw()).
+    this.renderer.info.autoReset = false;
     this.camera.rotation.order = 'YXZ';
     this.sceneImpl = definition.createScene();
     this.renderer.setClearColor(this.sceneImpl.background);
 
     // Optional scenario-owned path (variable speed and road elevation); built from the same timeline as in the Worker.
     this.path = definition.logic.createPath?.(opts.timeline, worldSeed);
+    this.sceneImpl.attach?.({ timeline: opts.timeline, worldSeed, path: this.path });
     if (this.path && opts.speedGraphCanvas && definition.logic.config.speedGraph !== false) {
       this.speedGraph = new SpeedGraph(opts.speedGraphCanvas, this.path, opts.timeline.durationS);
     }
@@ -145,6 +148,14 @@ export class Experience {
   private readonly musicEndS: number;
   private readonly path: TrackPath | undefined;
   private speedGraph: SpeedGraph | undefined;
+  // Pre-allocated scratch transforms for 3D poseAt(t) + local free-look composition (zero per-frame GC).
+  private readonly baseMat = new THREE.Matrix4();
+  private readonly baseQuat = new THREE.Quaternion();
+  private readonly localLookQuat = new THREE.Quaternion();
+  private readonly lookEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly vecR = new THREE.Vector3();
+  private readonly vecU = new THREE.Vector3();
+  private readonly vecB = new THREE.Vector3();
 
   /** Distance travelled at track time t: the scenario path if it has one, else constant speed. */
   private distanceAt(t: number): number {
@@ -160,6 +171,7 @@ export class Experience {
 
   /** One frame: the scenario draws it itself when it has its own pipeline (post-processing), else a plain render. */
   private draw(): void {
+    this.renderer.info.reset();
     if (this.sceneImpl.render) this.sceneImpl.render(this.renderer, this.camera);
     else this.renderer.render(this.sceneImpl.scene, this.camera);
   }
@@ -225,12 +237,30 @@ export class Experience {
 
   private updateCamera(distance: number, t: number): void {
     const { eyeHeight, pathTilt = DEFAULT_PATH_TILT } = this.opts.definition.logic.config;
-    const rise = this.path ? this.path.heightAt(t) : 0; // the road elevation under the camera at this time
-    this.camera.position.set(0, eyeHeight + rise, -distance); // straight path toward -z
-    // The camera tilts with the road (uphill looks up, a drop looks down) so steep slopes stay in view, by the scenario's
-    // share (`pathTilt`; 0 keeps the view level); look is added on top.
-    const tilt = this.path && pathTilt !== 0 ? Math.atan(this.path.slopeAt(t)) * pathTilt : 0;
-    this.camera.rotation.set(this.look.pitch + tilt, -this.look.yaw, 0);
+    if (this.path?.poseAt) {
+      const pose = this.path.poseAt(t);
+      this.camera.position.set(
+        pose.x + pose.ux * eyeHeight,
+        pose.y + pose.uy * eyeHeight,
+        pose.z + pose.uz * eyeHeight,
+      );
+      // Right axis R = normalize(F x U); camera looks along -Z so basis is [R, U, -F].
+      this.vecU.set(pose.ux, pose.uy, pose.uz);
+      this.vecB.set(-pose.fx, -pose.fy, -pose.fz);
+      this.vecR.crossVectors(this.vecU, this.vecB).normalize();
+      this.baseMat.makeBasis(this.vecR, this.vecU, this.vecB);
+      this.baseQuat.setFromRotationMatrix(this.baseMat);
+      this.lookEuler.set(this.look.pitch, -this.look.yaw, 0, 'YXZ');
+      this.localLookQuat.setFromEuler(this.lookEuler);
+      this.camera.quaternion.copy(this.baseQuat).multiply(this.localLookQuat);
+    } else {
+      const rise = this.path ? this.path.heightAt(t) : 0; // the road elevation under the camera at this time
+      this.camera.position.set(0, eyeHeight + rise, -distance); // straight path toward -z
+      // The camera tilts with the road (uphill looks up, a drop looks down) so steep slopes stay in view, by the scenario's
+      // share (`pathTilt`; 0 keeps the view level); look is added on top.
+      const tilt = this.path && pathTilt !== 0 ? Math.atan(this.path.slopeAt(t)) * pathTilt : 0;
+      this.camera.rotation.set(this.look.pitch + tilt, -this.look.yaw, 0);
+    }
     // Optional music-driven field of view (pure function of track time).
     const fov = this.path?.fovAt?.(t) ?? DEFAULT_FOV;
     if (fov !== this.camera.fov) {

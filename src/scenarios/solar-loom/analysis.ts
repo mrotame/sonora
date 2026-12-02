@@ -1,7 +1,8 @@
-// The Solar Loom: pure, Worker- and Node-safe whole-track pre-analysis memoized in WeakMap<Timeline>.
-// Computes musical signals M1–M14 (ignoring M15 beat-grid), real-intensity starHeat gradient (R5),
-// stateless flux decay envelope (M9/R8), hybrid track mode schedule (R7), climax roll events (R3),
-// and deterministic top-2 macro-event selection (R12). Zero Three.js or DOM imports.
+// The Solar Loom v2: pure, Worker- and Node-safe whole-track pre-analysis memoized in WeakMap<Timeline>.
+// Computes musical signals M1–M14 (ignoring M15 beat-grid), calibrated 3-regime starHeat gradient (R5)
+// incorporating peakEnergyRms & spectralCentroidHz, stateless flux decay envelope (M9/R8), smooth climax
+// and nebula-canyon envelopes, climax roll events (R3), and deterministic top-2 macro-event selection (R12).
+// Zero Three.js or DOM imports.
 import { SILENCE_LEVEL, type Timeline } from '../../audio/intelligence/timeline.ts';
 import {
   blur2,
@@ -47,31 +48,32 @@ export interface SolarLoomAnalysis {
   readonly isSilent: boolean;
   readonly isCalmEnding: boolean;
 
-  /** Global real-intensity & acoustic parameters (M10, M11). */
+  /** Global real-intensity & acoustic signature (M10, M11). */
   readonly peakEnergyRms: number;
+  readonly spectralCentroidHz: number;
   readonly intensityCeiling: number;
   readonly percussiveIndex: number;
   readonly macroEvents: readonly MacroEventPlacement[];
 
-  /** 100 Hz precomputed stateless curves (M1–M5, M9, R5, R7). */
+  /** 100 Hz precomputed stateless curves (M1–M5, M9, R5). */
   readonly section: Float32Array;
   readonly mood: Float32Array;
   readonly valley: Float32Array;
   readonly buildup: Float32Array;
+  /** Continuous 3-regime thermal gradient: Blue [0..0.32] -> Gold/Emerald [0.32..0.68] -> Crimson Red Giant [0.68..1.0]. */
   readonly starHeat: Float32Array;
   readonly fluxEnvelope: Float32Array;
-  /** 0 = pure Quantum Ribbon (G2), 1 = pure Induction Rings (G3), smooth ~2.0 s crossfade. */
-  readonly ringMode: Float32Array;
+  /** Smooth [0, 1] climax intensity envelope (drives ring plasma lightning, central spine streamlining, warp streaks). */
+  readonly climaxWeight: Float32Array;
+  /** Smooth [0, 1] golden/harmonic nebula canyon pillar density envelope. */
+  readonly canyonWeight: Float32Array;
   readonly climaxSpans: readonly TimeSpan[];
   readonly rollEvents: readonly RollEvent[];
 }
 
 const DEFAULT_FALLBACK_PEAK_RMS = 0.22;
+const DEFAULT_FALLBACK_CENTROID_HZ = 1600;
 const FLUX_DECAY_TAU_S = 0.15;
-const RING_ENTER_THRESHOLD = 0.58;
-const RING_EXIT_THRESHOLD = 0.42;
-const RING_MIN_DWELL_S = 12.0;
-const RING_TAIL_RIBBON_S = 6.0;
 const CORKSCREW_MIN_DURATION_S = 8.0;
 const MIN_CLIMAX_SPAN_S = 3.5;
 const CALM_ENDING_WINDOW_S = 10.0;
@@ -99,7 +101,7 @@ export function sampleCurve(curve: Float32Array, rate: number, t: number): numbe
   return curve[i]! * (1 - f) + curve[j]! * f;
 }
 
-/** Computes or retrieves memoized whole-track pre-analysis for The Solar Loom. */
+/** Computes or retrieves memoized whole-track pre-analysis for The Solar Loom v2. */
 export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoomAnalysis {
   let bySeed = cache.get(timeline);
   const key = seedKey(worldSeed);
@@ -128,6 +130,7 @@ export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoom
   }
 
   const providedPeakRms = timeline.data.peakEnergyRms;
+  const spectralCentroidHz = timeline.data.spectralCentroidHz ?? DEFAULT_FALLBACK_CENTROID_HZ;
   const sectionBlurred = blur2(rawIntensity, 1.5, rate);
   const sectionNormResult = meanCenteredNormalize(sectionBlurred, energy, SILENCE_LEVEL);
   const isSilent =
@@ -145,6 +148,7 @@ export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoom
       isSilent: true,
       isCalmEnding: true,
       peakEnergyRms: 0,
+      spectralCentroidHz,
       intensityCeiling: 0,
       percussiveIndex: 0,
       macroEvents: [],
@@ -154,7 +158,8 @@ export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoom
       buildup: new Float32Array(n),
       starHeat: new Float32Array(n),
       fluxEnvelope: new Float32Array(n),
-      ringMode: new Float32Array(n),
+      climaxWeight: new Float32Array(n),
+      canyonWeight: new Float32Array(n),
       climaxSpans: [],
       rollEvents: [],
     };
@@ -221,12 +226,17 @@ export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoom
     endFrame: climaxEndFrame,
   });
 
-  // Climax mask for starHeat boost (R5).
+  // Smooth climax envelope for plasma lightning, central spine streamlining, and peripheral streaks.
   const climaxMask = new Float64Array(n);
   for (const span of climaxSpans) {
     const i0 = clamp(Math.floor(span.t0 * rate), 0, n - 1);
     const i1 = clamp(Math.ceil(span.t1 * rate), 0, n - 1);
     for (let i = i0; i <= i1; i++) climaxMask[i] = 1;
+  }
+  const climaxBlurred = blur2(climaxMask, 1.2, rate);
+  const climaxWeight = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    climaxWeight[i] = i >= musicEndFrame ? 0 : clamp(climaxBlurred[i]!, 0, 1);
   }
 
   // R3: Deterministic corkscrew-360 (>= 8.0 s) or acceleration-capped symmetric bank (< 8.0 s).
@@ -257,17 +267,22 @@ export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoom
     }
   }
 
-  // M10 & R5: Real track intensity ceiling + continuous zero-lag starHeat curve.
+  // M10 & R5: Real track intensity ceiling + subtle spectral centroid warmth nudge -> 3-regime starHeat.
   const peakEnergyRms = providedPeakRms ?? DEFAULT_FALLBACK_PEAK_RMS;
   const intensityCeiling = clamp(
-    smoothstep(0.06, 0.34, peakEnergyRms) * (0.80 + 0.20 * percussiveIndex),
-    0.15,
+    smoothstep(0.05, 0.28, peakEnergyRms) * (0.82 + 0.18 * percussiveIndex),
+    0.18,
     1.0,
   );
+  const centroidWarmth = clamp((2200 - spectralCentroidHz) / 1400, -0.08, 0.08);
   const rawHeat = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     const localHeat = clamp(
-      0.55 * sectionNorm64[i]! + 0.30 * moodNorm64[i]! + 0.25 * climaxMask[i]! - 0.30 * valley[i]!,
+      0.55 * sectionNorm64[i]! +
+        0.28 * moodNorm64[i]! +
+        0.28 * climaxMask[i]! -
+        0.30 * valley[i]! +
+        centroidWarmth,
       0,
       1,
     );
@@ -286,40 +301,6 @@ export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoom
   for (let i = 0; i < n; i++) {
     envVal = Math.max(flux[i]!, envVal * decay);
     fluxEnvelope[i] = clamp(envVal, 0, 1);
-  }
-
-  // R7: Hybrid track mode schedule with >= 12 s hysteresis and ~2.0 s smooth overlap.
-  const rawRing = new Float64Array(n);
-  const minDwellFrames = Math.round(RING_MIN_DWELL_S * rate);
-  const forcedRibbonFrame = Math.max(0, Math.floor((musicEndS - RING_TAIL_RIBBON_S) * rate));
-  let modeState = 0;
-  let dwellFrames = 0;
-  for (let i = 0; i < n; i++) {
-    if (i >= forcedRibbonFrame) {
-      modeState = 0;
-      dwellFrames = 0;
-    } else {
-      const drive = 0.55 * sectionNorm64[i]! + 0.45 * percussiveIndex;
-      if (dwellFrames >= minDwellFrames) {
-        if (modeState === 0 && drive >= RING_ENTER_THRESHOLD) {
-          modeState = 1;
-          dwellFrames = 0;
-        } else if (modeState === 1 && drive <= RING_EXIT_THRESHOLD) {
-          modeState = 0;
-          dwellFrames = 0;
-        } else {
-          dwellFrames++;
-        }
-      } else {
-        dwellFrames++;
-      }
-    }
-    rawRing[i] = modeState;
-  }
-  const blurredRing = blur2(rawRing, 1.0, rate);
-  const ringMode = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    ringMode[i] = i >= musicEndFrame ? 0 : clamp(blurredRing[i]!, 0, 1);
   }
 
   // Copy section and mood into Float32Arrays.
@@ -346,6 +327,22 @@ export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoom
     climaxSpans,
   });
 
+  // Smooth nebula canyon density curve: strongest in golden/harmonic stretches and amplified when nebula-rift is selected.
+  const hasRift = macroEvents.some((e) => e.kind === 'nebula-rift');
+  const rawCanyon = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    if (i >= musicEndFrame) continue;
+    const h = starHeat[i]!;
+    const goldenBand = smoothstep(0.18, 0.44, h) * (1 - 0.55 * smoothstep(0.72, 0.94, h));
+    const baseGain = hasRift ? 0.55 + 0.45 * goldenBand : 0.65 * goldenBand * (1 - 0.5 * climaxWeight[i]!);
+    rawCanyon[i] = clamp(baseGain * (1 - 0.35 * valley[i]!), 0, 1);
+  }
+  const canyonBlurred = blur2(rawCanyon, 1.5, rate);
+  const canyonWeight = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    canyonWeight[i] = clamp(canyonBlurred[i]!, 0, 1);
+  }
+
   const result: SolarLoomAnalysis = {
     rate,
     durationS,
@@ -353,6 +350,7 @@ export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoom
     isSilent: false,
     isCalmEnding,
     peakEnergyRms,
+    spectralCentroidHz,
     intensityCeiling,
     percussiveIndex,
     macroEvents,
@@ -362,7 +360,8 @@ export function analyzeSolarLoom(timeline: Timeline, worldSeed: Seed): SolarLoom
     buildup,
     starHeat,
     fluxEnvelope,
-    ringMode,
+    climaxWeight,
+    canyonWeight,
     climaxSpans,
     rollEvents,
   };
@@ -423,9 +422,9 @@ function selectMacroEvents(m: MacroInput): MacroEventPlacement[] {
     }
   }
   const astAnchorS = astAnchorFrame / m.rate;
-  const astHalf = Math.max(10, m.musicEndS * 0.20);
+  const astHalf = Math.max(10, m.musicEndS * 0.22);
 
-  // Kerr Black Hole anchor: longest/strongest climax span (or 0.68 * musicEndS).
+  // Relativistic Black Hole anchor: longest/strongest climax span (or 0.68 * musicEndS).
   let bhAnchorS = m.musicEndS * 0.68;
   let bhBestSpan = -1;
   for (const span of m.climaxSpans) {
@@ -457,15 +456,15 @@ function selectMacroEvents(m: MacroInput): MacroEventPlacement[] {
       anchorTimeS: bhAnchorS,
       startS: Math.max(0, bhAnchorS - bhHalf),
       endS: Math.min(m.musicEndS + 5, bhAnchorS + bhHalf),
-      azimuthOffsetRad: sideSign(1) * (24 + rand(tieSeed, 21) * 14) * DEG,
-      elevationOffsetRad: (10 + rand(tieSeed, 31) * 12) * DEG * sideSign(11),
+      azimuthOffsetRad: sideSign(1) * (20 + rand(tieSeed, 21) * 12) * DEG,
+      elevationOffsetRad: (6 + rand(tieSeed, 31) * 10) * DEG * sideSign(11),
     },
     {
       kind: 'ionic-comet',
       score: 0.65 * dynRange + 0.35 * maxBuildup + tieBreak(2),
       anchorTimeS: cometAnchorS,
-      startS: Math.max(0, cometAnchorS - 14),
-      endS: Math.min(m.musicEndS, cometAnchorS + 16),
+      startS: Math.max(0, cometAnchorS - 16),
+      endS: Math.min(m.musicEndS, cometAnchorS + 18),
       azimuthOffsetRad: sideSign(2) * (18 + rand(tieSeed, 22) * 16) * DEG,
       elevationOffsetRad: (12 + rand(tieSeed, 32) * 14) * DEG,
     },
@@ -475,7 +474,7 @@ function selectMacroEvents(m: MacroInput): MacroEventPlacement[] {
       anchorTimeS: m.musicEndS * 0.5,
       startS: 0,
       endS: m.musicEndS + 5,
-      azimuthOffsetRad: (rand(tieSeed, 23) * 360) * DEG,
+      azimuthOffsetRad: rand(tieSeed, 23) * 360 * DEG,
       elevationOffsetRad: (rand(tieSeed, 33) * 40 - 20) * DEG,
     },
   ];

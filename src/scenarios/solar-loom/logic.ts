@@ -1,6 +1,6 @@
-// The Solar Loom: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
-// Defines scenario metadata (id: 'solar-loom', version: 1), streaming configuration,
-// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and segment builder.
+// The Solar Loom v2: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
+// Defines scenario metadata (id: 'solar-loom', version: 2), streaming configuration,
+// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v2 segment builder.
 import type { Features } from '../../audio/intelligence/timeline.ts';
 import type { Seed } from '../../world/identity/seed.ts';
 import { sigmoidResponse } from '../dynamics.ts';
@@ -10,30 +10,30 @@ import { createSolarLoomPath, SOLAR_LOOM_SPEED } from './path.ts';
 
 /** Isolated live micro-parameters ordered strictly G1..G8 with zero cross-group leakage. */
 export interface SolarLoomParams {
-  // G1 — Living Star (subtle outer corona elasticity & coronal loom arc ripple only)
+  // G1 — Living Star (subtle outer corona elasticity & solar limb prominence ripple)
   readonly starCoronaPulse: number;
-  readonly starArcWave: number;
+  readonly starProminenceWave: number;
 
-  // G2 — Quantum Ribbon (harmonic warp filament wave & subtle live guide shimmer)
+  // G2 — Continuous Reflective Glass Track (harmonic deck filament shimmer & rail edge pulse)
   readonly ribbonFilamentWave: number;
-  readonly ribbonGuideSpark: number;
+  readonly ribbonRailSpark: number;
 
-  // G3 — Induction Rings (instant transient sharpness; stateless decay is in analysis.fluxEnvelope)
-  readonly ringMicroAccent: number;
+  // G3 — Spaced Heavy Mega-Ring Portals & Plasma Arcs (instant transient plasma sharpness)
+  readonly ringPlasmaAccent: number;
 
-  // G4 — Crystalline Asteroid Belt (subtle rim specular contrast)
+  // G4 — Backlit Asteroid Belt & Quartz/Ice Shards (subtle backlit rim contrast)
   readonly asteroidRimBoost: number;
 
-  // G5 — Kerr Black Hole (subtle relativistic accretion turbulence boost)
+  // G5 — Relativistic Double-Arch Black Hole (accretion spiral energy)
   readonly blackHoleDiskEnergy: number;
 
-  // G6 — Ionic Comet (plasma tail ionization modulation)
+  // G6 — Monumental Filamentous Ionic Comet (plasma tail ionization brightness)
   readonly cometTailGlow: number;
 
-  // G7 — Foreground Dust & Ice Crystals (crystalline Fresnel twinkle)
+  // G7 — Foreground Crystal Dust & Climax Speed Streaks (crystalline Fresnel sparkle)
   readonly dustSparkle: number;
 
-  // G8 — 360° Cosmic Dome & Nebula Rift (gentle bounded ambient breath, never strobes)
+  // G8 — Deep Velvet Cosmic Dome & 3D Nebula Canyon Pillars (bounded ambient breath, never strobes)
   readonly domeAmbientLift: number;
 }
 
@@ -41,7 +41,7 @@ const DEFAULT_SEED: Seed = [0, 0, 0, 0];
 
 export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = {
   id: 'solar-loom',
-  version: 1,
+  version: 2,
   config: {
     segmentLength: 120,
     speed: SOLAR_LOOM_SPEED.cruiseMs,
@@ -68,31 +68,31 @@ export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = 
     const domeSig = sigmoidResponse(features.energy, 3.0);
 
     return {
-      // G1: bass -> subtle outer corona pulse; mid -> coronal loom arcs
+      // G1: bass -> subtle outer corona elasticity; mid -> limb prominence ripple
       starCoronaPulse: bassSig,
-      starArcWave: 0.10 + 0.75 * midSig,
+      starProminenceWave: 0.12 + 0.78 * midSig,
 
-      // G2: mid -> warp filament wave; flux -> guide edge shimmer
-      ribbonFilamentWave: 0.10 + 0.75 * midSig,
-      ribbonGuideSpark: 0.10 + 0.90 * fluxSig,
+      // G2: mid -> circuit/truss filament shimmer; flux -> dual rail edge spark
+      ribbonFilamentWave: 0.12 + 0.78 * midSig,
+      ribbonRailSpark: 0.10 + 0.90 * fluxSig,
 
-      // G3: flux -> instant transient sharpness
-      ringMicroAccent: 0.10 + 0.90 * fluxSig,
+      // G3: flux -> instant transient plasma sharpness on mega-ring inner linings
+      ringPlasmaAccent: 0.10 + 0.90 * fluxSig,
 
-      // G4: energy -> subtle obsidian/ice rim contrast
+      // G4: energy -> subtle backlit rim contrast
       asteroidRimBoost: energySig,
 
-      // G5: bass -> relativistic disk turbulence
+      // G5: bass -> relativistic accretion turbulence energy
       blackHoleDiskEnergy: bassDiskSig,
 
-      // G6: mid -> ionic plasma tail brightness
+      // G6: mid -> ionic plasma tail ionization glow
       cometTailGlow: midSig,
 
       // G7: high -> crystalline Fresnel sparkle
       dustSparkle: 0.12 + 0.88 * highSig,
 
-      // G8: energy -> bounded [0..0.12] ambient breath (never strobes)
-      domeAmbientLift: 0.12 * domeSig,
+      // G8: energy -> bounded [0..0.10] ambient breath (never strobes)
+      domeAmbientLift: 0.10 * domeSig,
     };
   },
 

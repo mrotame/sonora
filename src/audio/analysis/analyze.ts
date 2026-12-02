@@ -50,6 +50,9 @@ export function analyzeTrack(
     return Math.sqrt(e);
   };
 
+  let centroidNum = 0;
+  let centroidDen = 0;
+
   for (let f = 0; f < frames; f++) {
     const start = Math.round(f * hop) - WINDOW / 2; // window centered on the frame time
     let sumSq = 0;
@@ -62,14 +65,27 @@ export function analyzeTrack(
     }
     fft.transform(re, im);
 
+    const rms = Math.sqrt(sumSq / WINDOW);
     let flux = 0;
+    let frameSpecNum = 0;
+    let frameSpecDen = 0;
     for (let k = 0; k < WINDOW / 2; k++) {
-      mag[k] = Math.hypot(re[k]!, im[k]!);
-      const d = mag[k]! - prev[k]!;
+      const m = Math.hypot(re[k]!, im[k]!);
+      mag[k] = m;
+      const d = m - prev[k]!;
       if (d > 0) flux += d;
-      prev[k] = mag[k]!;
+      prev[k] = m;
+      if (k > 0) {
+        const m2 = m * m;
+        frameSpecNum += k * binHz * m2;
+        frameSpecDen += m2;
+      }
     }
-    tracks.energy[f] = Math.sqrt(sumSq / WINDOW);
+    if (rms > 1e-4 && frameSpecDen > 1e-12) {
+      centroidNum += frameSpecNum;
+      centroidDen += frameSpecDen;
+    }
+    tracks.energy[f] = rms;
     tracks.bass[f] = bandEnergy(bands.bass);
     tracks.mid[f] = bandEnergy(bands.mid);
     tracks.high[f] = bandEnergy(bands.high);
@@ -78,13 +94,16 @@ export function analyzeTrack(
     if (onProgress && f % 2000 === 0) onProgress(f / frames);
   }
 
+  let peakEnergyRms = 0;
   for (const name of TRACK_NAMES) {
     const track = tracks[name];
     const ref = percentile(track, NORMALIZATION_PERCENTILE);
+    if (name === 'energy') peakEnergyRms = ref;
     // A track that is silent throughout stays zero instead of amplifying noise.
     const scale = ref > 1e-9 ? 1 / ref : 0;
     for (let i = 0; i < track.length; i++) track[i] = Math.min(1, track[i]! * scale);
   }
+  const spectralCentroidHz = centroidDen > 1e-12 ? centroidNum / centroidDen : 1600;
   onProgress?.(1);
-  return { rate: FEATURE_RATE_HZ, durationS: left.length / sampleRate, tracks };
+  return { rate: FEATURE_RATE_HZ, durationS: left.length / sampleRate, tracks, peakEnergyRms, spectralCentroidHz };
 }

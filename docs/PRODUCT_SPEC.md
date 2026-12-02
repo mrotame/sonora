@@ -39,7 +39,7 @@ The experience must go beyond a conventional audio visualizer or equalizer. Musi
 6. When preparation is complete, music playback and the visual experience start automatically.
 7. The experience and world progression end when the music ends.
 
-**DECIDED — Initial screen design (2026-11-18, user-approved prototype)** — The brand "Sonora" sits at the top-left of the page. The URL field, the scenario selector and the start button are three separated blocks inside one dark neon-outlined panel (16:9 on wide screens). The scenario selector is a set of icon tiles (one per scenario, selected one highlighted), not a dropdown. Behind the panel, under a translucent purple veil, a blurred real screenshot of the selected scenario is shown: Synthwave Dimension shows its sunset with the city; Voxel Dreamscape shows the Overworld and the Nether split by a diagonal. On a phone in portrait the tiles stack one per row; in landscape they sit side by side and wrap onto new rows. The loading screen reuses the same background and panel and shows the current step, a progress bar and a percentage. The percentage is an estimate, not a measurement of remaining time: only the music analysis reports real progress, while the other steps (audio acquisition, decoding, world building) advance by estimated ranges and never go backwards or reach the next step early. The current UI copy and error messages are in Brazilian Portuguese.
+**DECIDED — Initial screen design (2026-11-18, user-approved prototype; updated 2026-12-01 for 3rd scenario)** — The brand "Sonora" sits at the top-left of the page. The URL field, the scenario selector and the start button are three separated blocks inside one dark neon-outlined panel (16:9 on wide screens). The scenario selector is a set of icon tiles (one per scenario, selected one highlighted), not a dropdown. Behind the panel, under a translucent purple veil, a blurred real screenshot of the selected scenario is shown: Synthwave Dimension shows its sunset with the city; Voxel Dreamscape shows the Overworld and the Nether split by a diagonal; The Solar Loom shows its curved reflective glass orbital highway, boiling star, dark megastructure conduits, and nebula vista. On a phone in portrait the tiles stack one per row; in landscape they sit side by side and wrap onto new rows. The loading screen reuses the same background and panel and shows the current step, a progress bar and a percentage. The percentage is an estimate, not a measurement of remaining time: only the music analysis reports real progress, while the other steps (audio acquisition, decoding, world building) advance by estimated ranges and never go backwards or reach the next step early. The current UI copy and error messages are in Brazilian Portuguese.
 
 ### 2.2 Playback behavior and controls
 
@@ -98,7 +98,7 @@ This restriction applies to the user interface and MVP interaction model. It doe
 - Unstable tempo or no clear pulse: low beat confidence; scenarios rely on energy and transients.
 - Tracks over 10 minutes: rejected at backend validation with a specific message.
 
-**DECIDED — End of experience** — When the music ends, a 5-second epilogue follows: the camera keeps moving slowly (50 km/h in Synthwave Dimension, 25 km/h in Voxel Dreamscape) while the screen fades to black, and then the experience ends and returns directly to the initial screen (`HomeScreen`) with a status banner. (Changed 2026-11-15, user-authorized; previously the experience ended exactly when the audio ended.)
+**DECIDED — End of experience** — When the music ends, a 5-second epilogue follows: the camera keeps moving slowly (50 km/h in Synthwave Dimension, 25 km/h in Voxel Dreamscape, 38 km/h in The Solar Loom) while the screen fades to black, and then the experience ends and returns directly to the initial screen (`HomeScreen`) with a status banner. (Changed 2026-11-15, user-authorized; previously the experience ended exactly when the audio ended.)
 
 **DECIDED — Voxel Dreamscape pace (2026-11-15, user-requested; camera updated 2026-11-16)** — In Voxel Dreamscape the camera speed follows the music's intensity on its own scale (40..100 km/h, cruise 63 km/h) and its field of view widens with the speed (2026-11-17, user-requested: the whole range is 40% wider, and it widens further inside the Nether, returning to normal after leaving it). The speed graph (Section 7.1) is shown, as in Synthwave. The epilogue speed is 25 km/h. The camera rides at a fixed height above a straight road; it rises and falls only with bridges (see the next entry) and, inside the Nether, with the descent. The view does not pitch with those slopes (2026-11-18, user-requested, Voxel only): as when walking in the block game it stays level while the camera goes up and down.
 
@@ -107,6 +107,8 @@ This restriction applies to the user interface and MVP interaction model. It doe
 **DECIDED — Synthwave Dimension musical dynamics (implemented, `version: 18`)** — Synthwave Dimension uses mean-centered intensity normalization, smooth S-curve slope saturation, and bounded minimum elevation contrast (keeping silent tracks flat), paired with a speed/slope-driven dynamic vertical field of view (60°–86°, settling smoothly to 70° on calm endings and the epilogue), slope-responsive color temperature (cooler blue-violet on climbs, warmer magenta-orange on descents), S-curved reactive lighting, instanced luminous geometric climax archways along the top 15%–20% most intense passages (excluding calm endings), and musical valley/buildup atmosphere (clearer stars, softer solar halo, and gentler ember sway in valleys; heightened solar halo and horizon glow during buildups).
 
 **DECIDED — Calm ending (Synthwave Dimension, 2026-11-15, user-requested)** — When the last 10 seconds of music are calm or fade out, the road becomes straight and flat for them, so the final shot shows the city and the sunset together. An intense ending keeps following the music.
+
+**DECIDED — The Solar Loom cosmic orbital journey (implemented, `version: 2`, 2026-12-01)** — The Solar Loom is a deep-space orbital journey riding a continuously curving, banking, and rolling 3D reflective glass highway through a high-contrast velvet-black cosmos toward an anchoring Living Star. Camera orientation follows a twist-free 3D Bishop Frame along the spline (`60–240 km/h`, `38 km/h` epilogue) strictly within vestibular comfort bounds (`ω_turn ≤ 15°/s`, `α_turn ≤ 25°/s²`, `ω_roll ≤ 60°/s`, `α_roll ≤ 60°/s²`) with bounded local look offsets composed relative to the curved frame, keeping the Living Star in forward view for at least 70% of the track. Absolute loudness (`peakEnergyRms`) and global spectral brightness (`spectralCentroidHz`) calibrate a continuous 3-regime thermal ceiling (Cool Blue/Indigo → Golden Sun + Emerald/Amber Nebula → Crimson Red Giant Climax), ensuring silent or gentle tracks stay cool while loud passages erupt into blazing gold and crimson. Visual elements remain strictly separated across 8 groups: a boiling convective Living Star with 360° limb prominences and real-occlusion crepuscular sunbeams; an always-continuous mirrored glass track with glowing dual rails, dark metallic guardrails, regime-tailored surface artistry, and curved structural hardware; spaced monumental portals of 3–5 heavy beveled mega-rings that ignite with crackling white-gold plasma lightning at climaxes; asymmetric floating dark obsidian tori and towering vertical megastructure conduits; episodic 3D-parallax nebula canyon pillars; backlit dark craggy asteroid silhouettes and outer faceted quartz shards; deterministic top-2 astrophysical macro-events per track (Relativistic Black Hole with double gravitationally lensed arches, Filamentous Ionic Comet, Starfield Rift, or Nebula Canyon); and foreground faceted crystal stardust plus peripheral climax speed streaks above 170 km/h. All world obstacles maintain a strict `>= 6.0 m` clearance cylinder around the camera eye.
 
 ## 3. Visual experience and scenarios
 
@@ -121,11 +123,11 @@ This restriction applies to the user interface and MVP interaction model. It doe
 
 ### 3.2 Initial scenarios
 
-**DECIDED** — The MVP will include these three visual directions:
+**DECIDED** — The MVP ships these three distinct visual worlds:
 
 1. **Voxel Dreamscape** — a surreal voxel world built like a block-building game: natural terrain, a cobblestone road with bridges and caves, a day/night cycle, journeys into a Nether driven by the intense parts of the music, and drifting floating blocks as the surreal signature.
 2. **Synthwave Dimension** — a retro-futuristic geometric environment with stylized mountains, luminous grid-like surfaces or lines, and a synthwave horizon.
-3. **Cybernetic Corridor** — a dark futuristic industrial environment with dense metallic/mechanical architecture and directional technological lighting. **Implementation status (2026-11-18):** not implemented yet; the app ships Voxel Dreamscape and Synthwave Dimension.
+3. **The Solar Loom** — a deep-space orbital highway weaving along a 3D reflective glass spline through velvet-black nebulae, monumental megastructure rings and conduits, backlit asteroid fields, and relativistic cosmic landmarks toward a living thermally evolving star (`version: 2`, replacing the earlier provisional `Cybernetic Corridor` placeholder, user-authorized 2026-12-01).
 
 These names are provisional identifiers for discussion, not final product names. The supplied concept arts are visual references, not a requirement to reproduce every pixel or detail literally.
 
@@ -375,6 +377,7 @@ The MVP does not guarantee that a previously generated world can be retrieved fr
 **DECIDED — Current segment lengths and retention windows**
 - Synthwave Dimension: 80 m near segments / 500 m far segments (`src/scenarios/synthwave/logic.ts`).
 - Voxel Dreamscape: 64 m near segments (8 ahead) / 256 m far segments (`src/scenarios/voxel/logic.ts`).
+- The Solar Loom: 120 m near segments (8 ahead, 1 behind; `src/scenarios/solar-loom/logic.ts`).
 - Further calibration for lower-end mobile devices remains **OPEN**.
 
 ## 8. Execution and performance constraints
@@ -407,8 +410,8 @@ Exact minimum hardware, minimum acceptable frame rate, and quality adaptation re
 - A loading/preparation screen after the user starts the experience.
 - Backend-assisted audio acquisition and delivery, with decoding, analysis, music intelligence, procedural generation, and rendering on the client.
 - Temporary in-memory processing without persistent storage of music-related data (except the local IndexedDB audio-byte cache, Section 6.7).
-- Whole-track pre-analysis in a Web Worker producing 5 continuous 100 Hz reactive tracks (`energy`, `bass`, `mid`, `high`, `flux`); scenario-local rhythmic/section heuristics in Voxel Dreamscape; shared rhythmic/structural analysis and optional real-time `AnalyserNode` refinement remain future work.
-- Two shipped scenarios (Synthwave Dimension and Voxel Dreamscape); Cybernetic Corridor is planned and pending.
+- Whole-track pre-analysis in a Web Worker producing 5 continuous 100 Hz reactive tracks (`energy`, `bass`, `mid`, `high`, `flux`) plus global track intensity scalars (`peakEnergyRms`, `spectralCentroidHz`); scenario-local rhythmic/section heuristics in Voxel Dreamscape and thermal/macro-event analysis in The Solar Loom; shared rhythmic/structural analysis and optional real-time `AnalyserNode` refinement remain future work.
+- Three shipped scenarios (Synthwave Dimension, Voxel Dreamscape, and The Solar Loom).
 - Automatic playback and world progression once preparation is complete.
 - No user-facing transport controls (pause, resume, seek, rewind, fast-forward, or playback-speed controls); a persistent bottom-left volume slider is provided.
 - A continuously forward-moving first-person camera with horizontal look limited to ±65° and vertical look to +55° up and -30° down, independently.
@@ -444,7 +447,7 @@ The following are not approved requirements unless explicitly added later:
 ## 11. Open product questions
 
 1. What is the minimum acceptable frame rate floor and hardware capability (the 60 FPS at 1080p target is decided)?
-2. When should shared rhythmic/structural timeline events and the third scenario (Cybernetic Corridor) be prioritized?
+2. When should shared rhythmic/structural timeline events be promoted from scenario-local heuristics into the shared `Timeline`?
 
 ## 12. Change policy
 

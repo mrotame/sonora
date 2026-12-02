@@ -4,11 +4,37 @@ import type { Features, Timeline } from '../audio/intelligence/timeline.ts';
 import type { Seed } from '../world/identity/seed.ts';
 import type * as THREE from 'three';
 
+/** Full 3D orthonormal orbital pose at arbitrary track time t (optional TrackPath extension). */
+export interface PathPose {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  /** Unit forward tangent along the 3D orbital spline. */
+  readonly fx: number;
+  readonly fy: number;
+  readonly fz: number;
+  /** Unit parallel-transport up vector (including axial roll), orthogonal to F. */
+  readonly ux: number;
+  readonly uy: number;
+  readonly uz: number;
+  /** Cumulative axial roll angle in radians. */
+  readonly roll: number;
+}
+
+/** Read-only whole-track context delivered once before prepare() to scenes implementing attach(). */
+export interface ScenarioSceneContext {
+  readonly timeline: Timeline;
+  readonly worldSeed: Seed;
+  readonly path?: TrackPath;
+}
+
 /** Main-thread, Three.js side of a scenario: owns its meshes, materials and disposal. */
 export interface ScenarioScene {
   readonly scene: THREE.Scene;
   /** Clear color matching the scenario's horizon. */
   readonly background: THREE.Color;
+  /** Optional: receives whole-track read-only context once before prepare(). */
+  attach?(ctx: ScenarioSceneContext): void;
   /** Optional: resolves once the scene's assets (textures) are loaded; awaited before the first frame. */
   ready?(): Promise<void>;
   addSegment(index: number, descriptor: unknown, startDistance: number): void;
@@ -76,6 +102,8 @@ export interface TrackPath {
   slopeAt(t: number): number;
   /** Optional vertical field of view (degrees) at track time t; absent = the controller's default (70). */
   fovAt?(t: number): number;
+  /** Optional full 3D orbital pose at track time t; absent = straight-line travel along -Z with pitch tilt. */
+  poseAt?(t: number): PathPose;
 }
 
 export interface SegmentInput {

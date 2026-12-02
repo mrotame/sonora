@@ -246,7 +246,8 @@ export function createSolarLoomPath(timeline: Timeline, worldSeed: Seed): TrackP
   if (!analysis.isSilent) {
     const nodeSeed = deriveSeed(worldSeed, 'path-nodes');
     const musicDist = dist[Math.min(n - 1, Math.round(musicEndS * PATH_RATE_HZ))]!;
-    const stepDist = analysis.durationS < 25 ? 56 : 100;
+    // Shorter node spacing yields clearly visible sweeping S-curves 80..450 m ahead within strict vestibular caps.
+    const stepDist = analysis.durationS < 25 ? 48 : 78;
     const nodeCount = Math.max(3, Math.ceil(musicDist / stepDist) + 2);
     const nodeYaw = new Float64Array(nodeCount);
     const nodePitch = new Float64Array(nodeCount);
@@ -267,33 +268,38 @@ export function createSolarLoomPath(timeline: Timeline, worldSeed: Seed): TrackP
       const r0 = rand(nodeSeed, k * 3);
       const r1 = rand(nodeSeed, k * 3 + 1);
       const r2 = rand(nodeSeed, k * 3 + 2);
-      const compSign = lateralBias > 0.15 ? -1 : lateralBias < -0.15 ? 1 : r2 < 0.5 ? -1 : 1;
+      const compSign = lateralBias > 0.12 ? -1 : lateralBias < -0.12 ? 1 : r2 < 0.5 ? -1 : 1;
 
       let chosen: readonly [number, number];
       if (inClimax || sec > 0.62) {
         // Descending 4 (gravity-slingshot dive: negative pitch = red on SpeedGraph).
-        const idx = inClimax && r0 > 0.45 ? 3 : Math.min(2, Math.floor(r0 * 3));
+        const idx = inClimax && r0 > 0.40 ? 3 : Math.min(2, Math.floor(r0 * 3));
         const base = DESCENDING_DIRS[idx]!;
         chosen = [idx === 3 ? compSign * base[0] : base[0], base[1]];
       } else if (val > 0.25 || bui > 0.25 || sec < 0.45) {
         // Ascending 4 (calm / valley / buildup climb: positive pitch = green on SpeedGraph).
-        const idx = bui > 0.35 && r0 > 0.4 ? 3 : Math.min(2, Math.floor(r0 * 3));
-        const base = ASCENDING_DIRS[idx]!;
-        chosen = [idx === 3 ? compSign * base[0] : base[0], base[1]];
+        // Keep early intro/deep valleys straighter so mirrored horizon shots read cleanly (Ref 3).
+        if (val > 0.68 && r0 < 0.55) {
+          chosen = [0, 8];
+        } else {
+          const idx = bui > 0.30 && r0 > 0.35 ? 3 : Math.min(2, Math.floor(r0 * 3));
+          const base = ASCENDING_DIRS[idx]!;
+          chosen = [idx === 3 ? compSign * base[0] : base[0], base[1]];
+        }
       } else {
-        // Horizontal 4 (flowing orbital cruise).
-        const idx = Math.abs(lateralBias) > 0.25 ? 3 : Math.min(2, Math.floor(r0 * 3));
+        // Horizontal 4 (flowing S-curve orbital cruise).
+        const idx = Math.abs(lateralBias) > 0.18 ? 3 : Math.min(2, Math.floor(r0 * 3));
         const base = HORIZONTAL_DIRS[idx]!;
         chosen = [idx === 3 ? compSign * base[0] : base[0], base[1]];
       }
 
-      // Scale angle intensity smoothly by how far section departs from neutral, keeping subtle motion in flat cruises.
-      const energyMod = 0.65 + 0.35 * clamp(Math.abs(sec - 0.5) * 2 + bui * 0.4 + (inClimax ? 0.4 : 0), 0, 1);
-      const yRad = clamp(chosen[0] * DEG * energyMod * (0.85 + 0.3 * r1), -MAX_YAW_RAD, MAX_YAW_RAD);
+      // Scale angle intensity smoothly by how far section departs from neutral, preserving graceful sweeping arcs.
+      const energyMod = 0.72 + 0.28 * clamp(Math.abs(sec - 0.5) * 2 + bui * 0.4 + (inClimax ? 0.4 : 0), 0, 1);
+      const yRad = clamp(chosen[0] * DEG * energyMod * (0.88 + 0.24 * r1), -MAX_YAW_RAD, MAX_YAW_RAD);
       const pRad = clamp(chosen[1] * DEG * energyMod, -MAX_PITCH_RAD, MAX_PITCH_RAD);
       nodeYaw[k] = yRad;
       nodePitch[k] = pRad;
-      lateralBias = clamp(lateralBias * 0.7 + yRad, -1, 1);
+      lateralBias = clamp(lateralBias * 0.62 + yRad, -1, 1);
     }
 
     // Evaluate Catmull-Rom spline along arc-length distance onto the 50 Hz time grid.

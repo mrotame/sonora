@@ -14,6 +14,10 @@ export interface TimelineData {
   durationS: number;
   /** Frame i describes time i / rate. All tracks have the same length. */
   tracks: Record<TrackName, Float32Array>;
+  /** Optional unnormalized 98th-percentile RMS energy captured before per-track normalization. */
+  peakEnergyRms?: number;
+  /** Optional energy-weighted global spectral centroid in Hz computed during whole-track FFT analysis. */
+  spectralCentroidHz?: number;
 }
 
 /** Normalized energy (relative to the track's 98th percentile) below which a frame counts as silence (about -40 dB). */

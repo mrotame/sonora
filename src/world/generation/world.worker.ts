@@ -53,6 +53,8 @@ function init(req: Extract<WorkerRequest, { type: 'init' }>): void {
     rate: data.rate,
     durationS: data.durationS,
     tracks: Object.fromEntries(TRACK_NAMES.map((n) => [n, data.tracks[n].slice()])) as TimelineData['tracks'],
+    peakEnergyRms: data.peakEnergyRms,
+    spectralCentroidHz: data.spectralCentroidHz,
   };
   ctx.postMessage({ type: 'timeline', data: copy }, TRACK_NAMES.map((n) => copy.tracks[n].buffer));
 }
