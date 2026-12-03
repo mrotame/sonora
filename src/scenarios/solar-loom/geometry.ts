@@ -12,23 +12,38 @@
 import type { SegmentInput } from '../types.ts';
 import { smoothstep } from '../dynamics.ts';
 import { deriveSeed, rand } from '../../world/identity/seed.ts';
-import { analyzeSolarLoom, sampleCurve } from './analysis.ts';
+import { analyzeSolarLoom, CLIMAX_FOCUS, sampleClimaxFocus, sampleCurve } from './analysis.ts';
 import { createSolarLoomPath } from './path.ts';
 
 export const SOLAR_LOOM_EYE_HEIGHT = 2.0;
 export const RIBBON_SAMPLES = 48;
 export const PORTAL_PERIOD = 310;
 export const PORTAL_RING_SPACING = 28;
-export const PORTAL_CLIMAX_RING_SPACING = 24;
+export const PORTAL_CLIMAX_RING_SPACING = 31;
+export const PORTAL_EXCLUSION_MARGIN = 45.0;
 export const MEGA_RING_INNER_RADIUS = 10.5;
 export const COLLAR_INNER_RADIUS = 6.5;
+export const ASTEROID_MAX_DIAMETER = 32.0;
 export const ASTEROID_MIN_SURFACE_CLEARANCE = 10.0;
+export const CRYSTAL_SLOT_SPACING = 13.0;
+export const CRYSTAL_HEAT_CUTOFF = 0.42;
+export const CRYSTAL_CLIMAX_CUTOFF = 0.42;
+export const CRYSTAL_SILENT_COLD_WEIGHT = 0.65;
 
 const HARDWARE_SPACING = 20;
 const TORUS_SLOT_SPACING = 56;
 const SPIRE_SLOT_SPACING = 84;
 const PILLAR_SLOT_SPACING = 115;
-const ASTEROID_SLOT_SPACING = 9.0;
+const ASTEROID_SLOT_SPACING = 12.5;
+
+interface PortalInterval {
+  readonly portalIndex: number;
+  readonly startD: number;
+  readonly endD: number;
+  readonly inClimax: boolean;
+  readonly ringCount: number;
+  readonly ringSpacingM: number;
+}
 
 export interface SolarLoomSegment {
   readonly index: number;
@@ -245,6 +260,55 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
     }
   }
 
+  // Pre-compute deterministic PortalIntervals overlapping [startDistance - 45, endDistance + 45]
+  // so every group (G2b, G3, G3b, G3c, G4a) enforces identical ±45 m portal breathing zones across seams.
+  const portalSeed = deriveSeed(worldSeed, 'portal-phase');
+  const portalIntervals: PortalInterval[] = [];
+  if (!analysis.isSilent) {
+    const firstPortal = Math.max(
+      0,
+      Math.floor((startDistance - PORTAL_PERIOD - PORTAL_EXCLUSION_MARGIN) / PORTAL_PERIOD),
+    );
+    const lastPortal = Math.floor((endDistance + PORTAL_EXCLUSION_MARGIN) / PORTAL_PERIOD);
+    for (let pIdx = firstPortal; pIdx <= lastPortal; pIdx++) {
+      const portalStartD = 140 + pIdx * PORTAL_PERIOD;
+      const portalStartT = path.timeAt(portalStartD);
+      if (portalStartT >= analysis.musicEndS - 6.0) continue;
+
+      const sec = sampleCurve(analysis.section, analysis.rate, portalStartT);
+      const heat = sampleCurve(analysis.starHeat, analysis.rate, portalStartT);
+      const climaxW = sampleCurve(analysis.climaxWeight, analysis.rate, portalStartT);
+      const val = sampleCurve(analysis.valley, analysis.rate, portalStartT);
+
+      if (val > 0.60 && climaxW < 0.15) continue;
+      if (sec < 0.30 && heat < 0.28 && climaxW < 0.15) continue;
+
+      const inClimax = climaxW > 0.30;
+      const ringCount = inClimax
+        ? 3 + (rand(portalSeed, pIdx * 7) < 0.55 ? 1 : 0) // 3..4 rings in climax
+        : 3 + Math.floor(rand(portalSeed, pIdx * 7) * 3); // 3..5 rings in moderate
+      const ringSpacingM = inClimax ? PORTAL_CLIMAX_RING_SPACING : PORTAL_RING_SPACING;
+      const portalEndD = portalStartD + (ringCount - 1) * ringSpacingM;
+      portalIntervals.push({
+        portalIndex: pIdx,
+        startD: portalStartD,
+        endD: portalEndD,
+        inClimax,
+        ringCount,
+        ringSpacingM,
+      });
+    }
+  }
+  const isInPortalExclusion = (d: number): boolean => {
+    for (let i = 0; i < portalIntervals.length; i++) {
+      const p = portalIntervals[i]!;
+      if (d >= p.startD - PORTAL_EXCLUSION_MARGIN && d <= p.endD + PORTAL_EXCLUSION_MARGIN) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   // -------------------------------------------------------------------------
   // 2. G2b — Spaced Curved Structural Edge Brackets & Eye-Cleared Collar Hoops
   // -------------------------------------------------------------------------
@@ -260,12 +324,14 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
       if (tk >= analysis.musicEndS - 2.0) continue;
       const heat = sampleCurve(analysis.starHeat, analysis.rate, tk);
       const climaxW = sampleCurve(analysis.climaxWeight, analysis.rate, tk);
+      const focus = sampleClimaxFocus(analysis, tk);
       const pose = path.poseAt!(tk);
       const [rx, ry, rz] = rightAxis(pose.fx, pose.fy, pose.fz, pose.ux, pose.uy, pose.uz);
 
       // High-heat crimson/red-giant passages: sleek metallic over-track collar hoops centered on camera eye
-      // (inner radius COLLAR_INNER_RADIUS = 6.5 m >= 6.0 m safety cylinder!).
-      if (heat >= 0.58 && climaxW < 0.75) {
+      // (inner radius COLLAR_INNER_RADIUS = 6.5 m >= 6.0 m safety cylinder!), excluded inside ±45 m portal zones
+      // and during portalsSingularity climax focus so collars never compete with mega-rings.
+      if (heat >= 0.58 && climaxW < 0.75 && !isInPortalExclusion(dk) && focus !== CLIMAX_FOCUS.portalsSingularity) {
         const cx = pose.x + pose.ux * SOLAR_LOOM_EYE_HEIGHT;
         const cy = pose.y + pose.uy * SOLAR_LOOM_EYE_HEIGHT;
         const cz = pose.z + pose.uz * SOLAR_LOOM_EYE_HEIGHT;
@@ -293,55 +359,33 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
   }
 
   // -------------------------------------------------------------------------
-  // 3. G3 — Spaced Monumental Portals of 3–5 Heavy Mega-Rings (No 35-Ring Slinky!)
+  // 3. G3 — Spaced Monumental Portals of 3–5 Heavy Mega-Rings (3–4 at 31 m in climax)
   // -------------------------------------------------------------------------
-  const portalSeed = deriveSeed(worldSeed, 'portal-phase');
   const ringMatrices: number[] = [];
   const ringMeta: number[] = [];
-  if (!analysis.isSilent) {
-    const firstPortal = Math.max(0, Math.floor((startDistance - PORTAL_PERIOD) / PORTAL_PERIOD));
-    const lastPortal = Math.floor(endDistance / PORTAL_PERIOD);
-    for (let pIdx = firstPortal; pIdx <= lastPortal; pIdx++) {
-      // Leave the very first 140 m open for a clean calm/mirrored opening shot (Refs 1, 3).
-      const portalStartD = 140 + pIdx * PORTAL_PERIOD;
-      const portalStartT = path.timeAt(portalStartD);
-      if (portalStartT >= analysis.musicEndS - 6.0) continue;
+  for (let p = 0; p < portalIntervals.length; p++) {
+    const portal = portalIntervals[p]!;
+    for (let r = 0; r < portal.ringCount; r++) {
+      const dk = portal.startD + r * portal.ringSpacingM;
+      if (dk < startDistance || dk >= endDistance) continue;
+      const tk = path.timeAt(dk);
+      if (tk >= analysis.musicEndS - 4.0) continue;
 
-      const sec = sampleCurve(analysis.section, analysis.rate, portalStartT);
-      const heat = sampleCurve(analysis.starHeat, analysis.rate, portalStartT);
-      const climaxW = sampleCurve(analysis.climaxWeight, analysis.rate, portalStartT);
-      const val = sampleCurve(analysis.valley, analysis.rate, portalStartT);
+      const pose = path.poseAt!(tk);
+      const [rx, ry, rz] = rightAxis(pose.fx, pose.fy, pose.fz, pose.ux, pose.uy, pose.uz);
+      const cx = pose.x + pose.ux * SOLAR_LOOM_EYE_HEIGHT;
+      const cy = pose.y + pose.uy * SOLAR_LOOM_EYE_HEIGHT;
+      const cz = pose.z + pose.uz * SOLAR_LOOM_EYE_HEIGHT;
 
-      // Skip portals in deep quiet valleys so mirror straightaways stay unobstructed.
-      if (val > 0.60 && climaxW < 0.15) continue;
-      if (sec < 0.30 && heat < 0.28 && climaxW < 0.15) continue;
-
-      const inClimax = climaxW > 0.30;
-      const ringCount = inClimax ? 5 : 3 + Math.floor(rand(portalSeed, pIdx * 7) * 3); // strictly 3..5 rings
-      const spacing = inClimax ? PORTAL_CLIMAX_RING_SPACING : PORTAL_RING_SPACING;
-
-      for (let r = 0; r < ringCount; r++) {
-        const dk = portalStartD + r * spacing;
-        if (dk < startDistance || dk >= endDistance) continue;
-        const tk = path.timeAt(dk);
-        if (tk >= analysis.musicEndS - 4.0) continue;
-
-        const pose = path.poseAt!(tk);
-        const [rx, ry, rz] = rightAxis(pose.fx, pose.fy, pose.fz, pose.ux, pose.uy, pose.uz);
-        const cx = pose.x + pose.ux * SOLAR_LOOM_EYE_HEIGHT;
-        const cy = pose.y + pose.uy * SOLAR_LOOM_EYE_HEIGHT;
-        const cz = pose.z + pose.uz * SOLAR_LOOM_EYE_HEIGHT;
-
-        pushBasisMatrix(
-          ringMatrices,
-          rx, ry, rz,
-          pose.ux, pose.uy, pose.uz,
-          -pose.fx, -pose.fy, -pose.fz,
-          cx, cy, cz,
-        );
-        const localClimax = sampleCurve(analysis.climaxWeight, analysis.rate, tk);
-        ringMeta.push(localClimax, rand(portalSeed, pIdx * 19 + r));
-      }
+      pushBasisMatrix(
+        ringMatrices,
+        rx, ry, rz,
+        pose.ux, pose.uy, pose.uz,
+        -pose.fx, -pose.fy, -pose.fz,
+        cx, cy, cz,
+      );
+      const localClimax = sampleCurve(analysis.climaxWeight, analysis.rate, tk);
+      ringMeta.push(localClimax, rand(portalSeed, portal.portalIndex * 19 + r));
     }
   }
 
@@ -360,6 +404,10 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
       if (ds < startDistance) continue;
       const ts = path.timeAt(ds);
       if (ts >= analysis.musicEndS - 5.0) continue;
+      if (isInPortalExclusion(ds) || sampleClimaxFocus(analysis, ts) !== CLIMAX_FOCUS.none) {
+        ord++;
+        continue;
+      }
 
       const heat = sampleCurve(analysis.starHeat, analysis.rate, ts);
       const val = sampleCurve(analysis.valley, analysis.rate, ts);
@@ -437,6 +485,19 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
       const vertShift = (rand(spireSeed, ord * 13 + 3) - 0.5) * 80.0;
       const prefSide = rand(spireSeed, ord * 13 + 1) < 0.5 ? -1 : 1;
 
+      const spireFocus = sampleClimaxFocus(analysis, ts);
+      if (isInPortalExclusion(ds) && latDist < 105.0) {
+        ord++;
+        continue;
+      }
+      if (
+        (spireFocus === CLIMAX_FOCUS.portalsSingularity || spireFocus === CLIMAX_FOCUS.asteroidBelt) &&
+        (latDist < 130.0 || rand(spireSeed, ord * 13 + 9) < 0.60)
+      ) {
+        ord++;
+        continue;
+      }
+
       const minClearance = 48.0 + radius;
       let chosenSide = 0;
       let wx = 0;
@@ -499,7 +560,8 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
       if (ds < startDistance) continue;
       const ts = path.timeAt(ds);
       const cw = sampleCurve(analysis.canyonWeight, analysis.rate, ts);
-      if (cw <= 0.25) {
+      const pillarFocus = sampleClimaxFocus(analysis, ts);
+      if (cw <= 0.25 || pillarFocus === CLIMAX_FOCUS.portalsSingularity || pillarFocus === CLIMAX_FOCUS.asteroidBelt) {
         ord++;
         continue;
       }
@@ -576,8 +638,10 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
 
       const pose = path.poseAt!(ts);
       const [rx, ry, rz] = rightAxis(pose.fx, pose.fy, pose.fz, pose.ux, pose.uy, pose.uz);
+      const inPortalZone = isInPortalExclusion(ds);
+      const astFocus = sampleClimaxFocus(analysis, ts);
 
-      // G4a: 1–2 dark craggy rocky boulders per slot with strong power-law scale hierarchy (1.8..50 m).
+      // G4a: 1–2 dark craggy rocky boulders per slot with restrained scale hierarchy (1.8..32 m).
       const rocksInSlot =
         rand(astSeed, localOrdinal * 17) < density * 0.82
           ? rand(astSeed, localOrdinal * 17 + 1) < density * 0.48
@@ -596,11 +660,19 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
         const rAz = rand(astSeed, hBase + 7) * 2 - 1;
         const rSpd = 0.08 + rand(astSeed, hBase + 8) * 0.34;
 
-        // Power-law diameter 1.8..50 m -> looming foreground boulders + dense smaller gravel.
-        const diameter = 1.8 + Math.pow(rScale, 2.6) * 48.2;
+        // Power-law diameter 1.8..32 m -> substantial boulders without oversized giant blocks.
+        const diameter = 1.8 + Math.pow(rScale, 2.8) * (ASTEROID_MAX_DIAMETER - 1.8);
         const radius = diameter * 0.5;
         // Surface strictly >= 10.0 m from spline (>= 8.0 m from camera eye).
         const rCenter = ASTEROID_MIN_SURFACE_CLEARANCE + radius + 4.0 + Math.pow(rDist, 1.25) * 85.0;
+        if (inPortalZone && (rCenter < 42.0 || diameter > 18.0)) continue;
+        if (
+          astFocus !== CLIMAX_FOCUS.none &&
+          astFocus !== CLIMAX_FOCUS.asteroidBelt &&
+          (rCenter < 42.0 || diameter > 16.0 || rand(astSeed, hBase + 14) > 0.45)
+        ) {
+          continue;
+        }
         const theta = rAngle * Math.PI * 2;
         const cosT = Math.cos(theta);
         const sinT = Math.sin(theta);
@@ -619,43 +691,83 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
         astSpin.push(rAx / axLen, rAy / axLen, rAz / axLen, rSpd);
       }
 
-      // G4b: Outer contrasting sparkling faceted quartz/ice shards (Ref 4 outer edges).
-      if (rand(astSeed, localOrdinal * 17 + 9) < density * 0.52) {
-        const hBase = (localOrdinal * 3 + 2) * 16;
-        const rScale = rand(astSeed, hBase);
-        const rAngle = rand(astSeed, hBase + 1);
-        const rDist = rand(astSeed, hBase + 2);
-        const rRotA = rand(astSeed, hBase + 3) * Math.PI * 2;
-        const rRotB = rand(astSeed, hBase + 4) * Math.PI * 2;
-        const rAx = rand(astSeed, hBase + 5) * 2 - 1;
-        const rAy = rand(astSeed, hBase + 6) * 2 - 1;
-        const rAz = rand(astSeed, hBase + 7) * 2 - 1;
-        const rSpd = 0.20 + rand(astSeed, hBase + 8) * 0.55;
-
-        const diameter = 1.4 + Math.pow(rScale, 1.8) * 5.6; // 1.4..7.0 m
-        const radius = diameter * 0.5;
-        const rCenter = ASTEROID_MIN_SURFACE_CLEARANCE + radius + 12.0 + Math.pow(rDist, 1.1) * 78.0;
-        // Bias toward left/right outer edges like Ref 4.
-        const side = rand(astSeed, hBase + 12) < 0.5 ? 0 : Math.PI;
-        const theta = side + (rAngle - 0.5) * 1.4;
-        const cosT = Math.cos(theta);
-        const sinT = Math.sin(theta);
-
-        const wx = pose.x + (rx * cosT + pose.ux * sinT) * rCenter;
-        const wy = pose.y + (ry * cosT + pose.uy * sinT) * rCenter;
-        const wz = pose.z + (rz * cosT + pose.uz * sinT) * rCenter;
-
-        const sx = radius * (0.45 + 0.35 * rand(astSeed, hBase + 9));
-        const sy = radius * (0.75 + 0.25 * rand(astSeed, hBase + 10));
-        const sz = radius * (0.45 + 0.35 * rand(astSeed, hBase + 11));
-        pushRotatedScaleMatrix(crysMatrices, rRotA, rRotB, sx, sy, sz, wx, wy, wz);
-
-        const axLen = Math.hypot(rAx, rAy, rAz) || 1;
-        crysSpin.push(rAx / axLen, rAy / axLen, rAz / axLen, rSpd);
-      }
-
       localOrdinal++;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // 8. G4b — Thermally Coherent Cool-Exclusive Ice Crystals (Active in Cool & Silent)
+  // -------------------------------------------------------------------------
+  const crysSeed = deriveSeed(seed, 'ice-crystals');
+  const firstC = Math.max(0, Math.ceil(startDistance / CRYSTAL_SLOT_SPACING));
+  let crysOrdinal = 0;
+  for (let slot = firstC; ; slot++) {
+    const ds = slot * CRYSTAL_SLOT_SPACING;
+    if (ds >= endDistance) break;
+    if (ds < startDistance) continue;
+    const ts = path.timeAt(ds);
+    if (!analysis.isSilent && ts >= analysis.musicEndS - 2.0) continue;
+
+    let coldWeight: number;
+    if (analysis.isSilent) {
+      coldWeight = CRYSTAL_SILENT_COLD_WEIGHT;
+    } else {
+      const heat = sampleCurve(analysis.starHeat, analysis.rate, ts);
+      const climaxW = sampleCurve(analysis.climaxWeight, analysis.rate, ts);
+      if (heat >= CRYSTAL_HEAT_CUTOFF || climaxW >= CRYSTAL_CLIMAX_CUTOFF) {
+        crysOrdinal++;
+        continue;
+      }
+      const val = sampleCurve(analysis.valley, analysis.rate, ts);
+      coldWeight =
+        (1 - smoothstep(0.26, CRYSTAL_HEAT_CUTOFF, heat)) *
+        (1 - smoothstep(0.15, CRYSTAL_CLIMAX_CUTOFF, climaxW)) *
+        (0.85 + 0.30 * val);
+    }
+
+    const pose = path.poseAt!(ts);
+    const [rx, ry, rz] = rightAxis(pose.fx, pose.fy, pose.fz, pose.ux, pose.uy, pose.uz);
+    const shardsInSlot =
+      rand(crysSeed, crysOrdinal * 17) < Math.min(0.92, coldWeight * 0.85)
+        ? rand(crysSeed, crysOrdinal * 17 + 1) < Math.min(0.55, coldWeight * 0.42)
+          ? 2
+          : 1
+        : 0;
+
+    for (let m = 0; m < shardsInSlot; m++) {
+      const hBase = (crysOrdinal * 2 + m) * 16;
+      const rScale = rand(crysSeed, hBase);
+      const rAngle = rand(crysSeed, hBase + 1);
+      const rDist = rand(crysSeed, hBase + 2);
+      const rRotA = rand(crysSeed, hBase + 3) * Math.PI * 2;
+      const rRotB = rand(crysSeed, hBase + 4) * Math.PI * 2;
+      const rAx = rand(crysSeed, hBase + 5) * 2 - 1;
+      const rAy = rand(crysSeed, hBase + 6) * 2 - 1;
+      const rAz = rand(crysSeed, hBase + 7) * 2 - 1;
+      const rSpd = 0.20 + rand(crysSeed, hBase + 8) * 0.55;
+
+      const diameter = 1.4 + Math.pow(rScale, 1.8) * 5.6; // 1.4..7.0 m
+      const radius = diameter * 0.5;
+      const rCenter = ASTEROID_MIN_SURFACE_CLEARANCE + radius + 12.0 + Math.pow(rDist, 1.1) * 78.0;
+      const side = rand(crysSeed, hBase + 12) < 0.5 ? 0 : Math.PI;
+      const theta = side + (rAngle - 0.5) * 1.4;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+
+      const wx = pose.x + (rx * cosT + pose.ux * sinT) * rCenter;
+      const wy = pose.y + (ry * cosT + pose.uy * sinT) * rCenter;
+      const wz = pose.z + (rz * cosT + pose.uz * sinT) * rCenter;
+
+      const sx = radius * (0.45 + 0.35 * rand(crysSeed, hBase + 9));
+      const sy = radius * (0.75 + 0.25 * rand(crysSeed, hBase + 10));
+      const sz = radius * (0.45 + 0.35 * rand(crysSeed, hBase + 11));
+      pushRotatedScaleMatrix(crysMatrices, rRotA, rRotB, sx, sy, sz, wx, wy, wz);
+
+      const axLen = Math.hypot(rAx, rAy, rAz) || 1;
+      crysSpin.push(rAx / axLen, rAy / axLen, rAz / axLen, rSpd);
+    }
+
+    crysOrdinal++;
   }
 
   return {

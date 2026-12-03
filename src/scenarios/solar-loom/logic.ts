@@ -1,6 +1,6 @@
-// The Solar Loom v3: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
-// Defines scenario metadata (id: 'solar-loom', version: 3), streaming configuration,
-// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v3 segment builder.
+// The Solar Loom v4: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
+// Defines scenario metadata (id: 'solar-loom', version: 4), streaming configuration,
+// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v4 segment builder.
 import type { Features } from '../../audio/intelligence/timeline.ts';
 import type { Seed } from '../../world/identity/seed.ts';
 import { sigmoidResponse } from '../dynamics.ts';
@@ -41,7 +41,7 @@ const DEFAULT_SEED: Seed = [0, 0, 0, 0];
 
 export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = {
   id: 'solar-loom',
-  version: 3,
+  version: 4,
   config: {
     segmentLength: 120,
     speed: SOLAR_LOOM_SPEED.cruiseMs,

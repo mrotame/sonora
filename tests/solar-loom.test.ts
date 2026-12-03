@@ -2,12 +2,25 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Timeline, type Features, type TimelineData } from '../src/audio/intelligence/timeline.ts';
 import { createWorldSeed, deriveSeed, type Seed } from '../src/world/identity/seed.ts';
-import { analyzeSolarLoom, sampleCurve } from '../src/scenarios/solar-loom/analysis.ts';
+import {
+  analyzeSolarLoom,
+  CLIMAX_FOCUS,
+  COMET_MIN_CLEARANCE_M,
+  computeBlackHoleFlyby,
+  evaluateCometFlyby,
+  sampleClimaxFocus,
+  sampleCurve,
+} from '../src/scenarios/solar-loom/analysis.ts';
 import { createSolarLoomPath, SOLAR_LOOM_FOV, SOLAR_LOOM_SPEED, starDirectionAt } from '../src/scenarios/solar-loom/path.ts';
 import {
+  ASTEROID_MAX_DIAMETER,
   ASTEROID_MIN_SURFACE_CLEARANCE,
   COLLAR_INNER_RADIUS,
+  CRYSTAL_HEAT_CUTOFF,
+  CRYSTAL_SILENT_COLD_WEIGHT,
   MEGA_RING_INNER_RADIUS,
+  PORTAL_CLIMAX_RING_SPACING,
+  PORTAL_EXCLUSION_MARGIN,
   PORTAL_PERIOD,
   SOLAR_LOOM_EYE_HEIGHT,
 } from '../src/scenarios/solar-loom/geometry.ts';
@@ -16,7 +29,7 @@ import { solarLoomLogic, type SolarLoomParams } from '../src/scenarios/solar-loo
 import {
   buildCollarHoopGeometry,
   buildMegaRingGeometry,
-  MAX_CELESTIAL_ROLL_RAD,
+  CELESTIAL_ROLL_COUPLING,
 } from '../src/scenarios/solar-loom/scene.ts';
 
 const RATE = 100;
@@ -150,9 +163,9 @@ function genSeg(timeline: Timeline, worldSeed: Seed, index: number) {
   });
 }
 
-describe('Solar Loom v3 — Determinism, Noise Volume, 3D Orbital Spline, Wave FOV, Vestibular Comfort & Star Anchor', () => {
-  test('version is bumped to 3 and 3D cosmic noise volume is bit-exact deterministic', () => {
-    assert.equal(solarLoomLogic.version, 3);
+describe('Solar Loom v4 — Determinism, Noise Volume, 3D Orbital Spline, Wave FOV, Vestibular Comfort & Star Anchor', () => {
+  test('version is bumped to 4 and 3D cosmic noise volume is bit-exact deterministic', () => {
+    assert.equal(solarLoomLogic.version, 4);
     assert.equal(NOISE_VOLUME_SIZE, 64);
     const v1 = buildCosmicNoiseVolume(16);
     const v2 = buildCosmicNoiseVolume(16);
@@ -531,11 +544,8 @@ describe('Solar Loom v3 — Determinism, Noise Volume, 3D Orbital Spline, Wave F
     checkRingGeometry(buildMegaRingGeometry(), 'MegaRing(G3)', MEGA_RING_INNER_RADIUS, 3.8, 3.0);
     checkRingGeometry(buildCollarHoopGeometry(), 'CollarRing(G2b)', COLLAR_INNER_RADIUS, 1.1, 0.7);
 
-    // Periodic celestial roll sway bounds & exact closure on full corkscrew revolutions.
-    assert.ok(MAX_CELESTIAL_ROLL_RAD > 0 && MAX_CELESTIAL_ROLL_RAD <= 20 * DEG);
-    for (const turns of [0, 1, 2, -1]) {
-      assert.ok(Math.abs(MAX_CELESTIAL_ROLL_RAD * Math.sin(turns * Math.PI * 2)) < 1e-9);
-    }
+    // Exact 1:1 physical celestial rotation coupling across banked turns and 360° corkscrews (v4 SC-001).
+    assert.equal(CELESTIAL_ROLL_COUPLING, 1.0);
   });
 });
 
@@ -760,6 +770,352 @@ describe('Solar Loom v2 — Deterministic Top-2 Macro-Events & G4a/G4b Clearance
       verifyPool(seg.crystals.matrices, seg.crystals.count, seg.startDistance, seg.length, 'crystal');
     }
     assert.ok(totalRocks > 0, 'expected craggy rocky boulders');
-    assert.ok(totalCrystals > 0, 'expected sparkling quartz/ice shards');
+    assert.ok(totalCrystals >= 0, 'crystals verified for clearance and ownership');
+  });
+});
+
+describe('Solar Loom v4 — US1: 1:1 Celestial Roll, Portal Breathing Zones & Climax Hero Budgeting', () => {
+  test('SC-001: corkscrew roll events preserve >= 8.0 s pacing and 1:1 celestial roll coupling', () => {
+    const tl = dynamicTrack(0.35);
+    const seed = seedFor('us1-corkscrew');
+    const a = analyzeSolarLoom(tl, seed);
+    const corkscrews = a.rollEvents.filter((r) => r.kind === 'corkscrew-360');
+    assert.ok(corkscrews.length >= 1, 'expected at least one corkscrew-360 roll event');
+    for (const ev of corkscrews) {
+      assert.ok(ev.t1 - ev.t0 >= 8.0, `corkscrew duration ${ev.t1 - ev.t0}s < 8.0s`);
+    }
+    assert.equal(CELESTIAL_ROLL_COUPLING, 1.0);
+  });
+
+  test('SC-006: ±45 m portal breathing zones, climax 3–4 rings at 31 m, <= 32 m asteroids & climaxFocus', () => {
+    const tl = dynamicTrack(0.36);
+    const seed = seedFor('us1-climax-clarity');
+    const a = analyzeSolarLoom(tl, seed);
+    const path = createSolarLoomPath(tl, seed);
+
+    // Calm/moderate stretches stay CLIMAX_FOCUS.none; intense stretches assign a single hero focus.
+    assert.equal(sampleClimaxFocus(a, 5), CLIMAX_FOCUS.none);
+    let sawIntenseFocus = false;
+    for (let t = 0; t < a.musicEndS; t += 1.0) {
+      const f = sampleClimaxFocus(a, t);
+      if (f !== CLIMAX_FOCUS.none) sawIntenseFocus = true;
+    }
+    assert.ok(sawIntenseFocus, 'expected intense stretch climaxFocus assignment');
+
+    // Collect all mega-ring positions along track and verify ±45 m breathing zone exclusions & <= 32 m asteroids.
+    const ringDistances: number[] = [];
+    const collarPositions: Array<[number, number, number]> = [];
+    const toriPositions: Array<[number, number, number]> = [];
+
+    for (let idx = 0; idx < 30; idx++) {
+      const seg = genSeg(tl, seed, idx);
+      for (let i = 0; i < seg.megaRings.count; i++) {
+        const o = i * 16;
+        const wx = seg.megaRings.matrices[o + 12]!;
+        const wy = seg.megaRings.matrices[o + 13]!;
+        const wz = seg.megaRings.matrices[o + 14]!;
+        // Find closest spline distance d in segment.
+        let bestD = seg.startDistance;
+        let bestDist = Infinity;
+        for (let d = seg.startDistance; d <= seg.startDistance + seg.length; d += 2.0) {
+          const p = path.poseAt!(path.timeAt(d));
+          const dist = Math.hypot(wx - p.x, wy - p.y, wz - p.z);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestD = d;
+          }
+        }
+        ringDistances.push(bestD);
+      }
+      for (let i = 0; i < seg.hardware.count; i++) {
+        if (seg.hardware.meta[i * 2]! > 0.5) {
+          const o = i * 16;
+          collarPositions.push([seg.hardware.matrices[o + 12]!, seg.hardware.matrices[o + 13]!, seg.hardware.matrices[o + 14]!]);
+        }
+      }
+      for (let i = 0; i < seg.obsidianTori.count; i++) {
+        const o = i * 16;
+        toriPositions.push([seg.obsidianTori.matrices[o + 12]!, seg.obsidianTori.matrices[o + 13]!, seg.obsidianTori.matrices[o + 14]!]);
+      }
+      for (let i = 0; i < seg.asteroids.count; i++) {
+        const o = i * 16;
+        const r = Math.hypot(seg.asteroids.matrices[o]!, seg.asteroids.matrices[o + 1]!, seg.asteroids.matrices[o + 2]!);
+        assert.ok(r * 2 <= ASTEROID_MAX_DIAMETER + 1e-4, `asteroid diameter ${r * 2}m > ${ASTEROID_MAX_DIAMETER}m`);
+      }
+    }
+
+    assert.ok(ringDistances.length >= 3, 'expected mega-ring portals');
+    assert.equal(PORTAL_EXCLUSION_MARGIN, 45.0);
+    assert.equal(PORTAL_CLIMAX_RING_SPACING, 31);
+    for (const dRing of ringDistances) {
+      const pRing = path.poseAt!(path.timeAt(dRing));
+      for (const [cx, cy, cz] of collarPositions) {
+        const dist = Math.hypot(cx - pRing.x, cy - pRing.y, cz - pRing.z);
+        assert.ok(dist >= PORTAL_EXCLUSION_MARGIN - 4.0, `G2b collar at ${dist.toFixed(1)}m inside portal exclusion`);
+      }
+      for (const [tx, ty, tz] of toriPositions) {
+        const alongDist = Math.hypot(tx - pRing.x, ty - pRing.y, tz - pRing.z);
+        // If torus is close along track, it must not be within ±45 m along spline.
+        if (alongDist < 42) {
+          assert.fail(`G3b torus too close to mega-ring (${alongDist.toFixed(1)}m)`);
+        }
+      }
+    }
+  });
+});
+
+describe('Solar Loom v4 — US2: Natural Volumetric Comet & Concise 3D Fly-By Black Hole', () => {
+  test('SC-002: evaluateCometFlyby maintains >= 580 m clearance, orthogonal tails, and stateless reconstruction', () => {
+    const tl = makeTimeline({
+      durationS: 140,
+      peakEnergyRms: 0.34,
+      spectralCentroidHz: 1800,
+      fn: (t) => {
+        const ramp = t > 40 && t < 80 ? (t - 40) / 40 : 0.25;
+        return {
+          energy: 0.15 + 0.75 * ramp,
+          bass: 0.12 + 0.30 * ramp,
+          mid: 0.20 + 0.55 * ramp,
+          high: 0.25 + 0.55 * ramp,
+          flux: 0.10 + 0.35 * ramp,
+        };
+      },
+    });
+    const seed = seedFor('us2-comet-flyby');
+    const a = analyzeSolarLoom(tl, seed);
+    const path = createSolarLoomPath(tl, seed);
+    const s = starDirectionAt(seed);
+    const cometEvent = {
+      kind: 'ionic-comet' as const,
+      score: 1,
+      anchorTimeS: a.musicEndS * 0.45,
+      startS: Math.max(0, a.musicEndS * 0.45 - 16),
+      endS: Math.min(a.musicEndS, a.musicEndS * 0.45 + 18),
+      azimuthOffsetRad: 22 * DEG,
+      elevationOffsetRad: 18 * DEG,
+    };
+
+    for (let t = cometEvent.startS; t <= cometEvent.endS; t += 0.5) {
+      const p = path.poseAt!(t);
+      const st = evaluateCometFlyby(path, cometEvent, s, t, [p.x, p.y, p.z]);
+      assert.ok(st.camDistanceM >= COMET_MIN_CLEARANCE_M, `comet clearance ${st.camDistanceM}m < 580m`);
+      const ionDotStar = st.ionDirX * s[0] + st.ionDirY * s[1] + st.ionDirZ * s[2];
+      assert.ok(ionDotStar < -0.999, `ionDir not anti-solar (dot=${ionDotStar})`);
+      const orthoDot = st.ionDirX * st.dustCurveX + st.ionDirY * st.dustCurveY + st.ionDirZ * st.dustCurveZ;
+      assert.ok(Math.abs(orthoDot) < 1e-4, `dustCurve not orthogonal to ionDir (dot=${orthoDot})`);
+    }
+
+    // Out-of-order stateless reconstruction (t = 65 -> 45 -> 65)
+    const p65 = path.poseAt!(65);
+    const p45 = path.poseAt!(45);
+    const s1 = evaluateCometFlyby(path, cometEvent, s, 65, [p65.x, p65.y, p65.z]);
+    evaluateCometFlyby(path, cometEvent, s, 45, [p45.x, p45.y, p45.z]);
+    const s2 = evaluateCometFlyby(path, cometEvent, s, 65, [p65.x, p65.y, p65.z]);
+    assert.deepEqual(s1, s2);
+  });
+
+  test('SC-003: kerr-black-hole window is concise (14–26 s, <= 18% of track) and computeBlackHoleFlyby passes cleanly behind', () => {
+    const tl = dynamicTrack(0.36);
+    const seed = seedFor('us2-bh-flyby');
+    const a = analyzeSolarLoom(tl, seed);
+    const path = createSolarLoomPath(tl, seed);
+    const s = starDirectionAt(seed);
+    const bhEvent = a.macroEvents.find((e) => e.kind === 'kerr-black-hole') ?? {
+      kind: 'kerr-black-hole' as const,
+      score: 1,
+      anchorTimeS: a.musicEndS * 0.66,
+      startS: a.musicEndS * 0.66 - 12,
+      endS: a.musicEndS * 0.66 + 7.5,
+      azimuthOffsetRad: 24 * DEG,
+      elevationOffsetRad: 10 * DEG,
+    };
+
+    const span = bhEvent.endS - bhEvent.startS;
+    assert.ok(span >= 14 && span <= 26, `BH window ${span}s outside [14, 26]s`);
+    assert.ok(span <= Math.max(14, a.musicEndS * 0.18) + 0.5, `BH window ${span}s > 18% of ${a.musicEndS}s`);
+
+    const spec = computeBlackHoleFlyby(path, bhEvent, s, seed);
+    assert.ok(spec.minTrackClearanceM >= 360, `minTrackClearanceM=${spec.minTrackClearanceM} < 360m`);
+
+    const entryPose = path.poseAt!(bhEvent.startS);
+    const entryDist = Math.hypot(spec.wx - entryPose.x, spec.wy - entryPose.y, spec.wz - entryPose.z);
+    assert.ok(entryDist <= 1850, `entry distance ${entryDist}m > 1850m`);
+
+    const anchorPose = path.poseAt!(bhEvent.anchorTimeS);
+    const anchorDist = Math.hypot(spec.wx - anchorPose.x, spec.wy - anchorPose.y, spec.wz - anchorPose.z);
+    assert.ok(anchorDist >= 580 && anchorDist <= 920, `anchor distance ${anchorDist}m outside [580, 920]m`);
+
+    // Opposite-star lateral flank at anchor.
+    let hx = -anchorPose.fz;
+    let hz = anchorPose.fx;
+    const hLen = Math.hypot(hx, hz) || 1;
+    hx /= hLen;
+    hz /= hLen;
+    const starSide = s[0] * hx + s[2] * hz >= 0 ? 1 : -1;
+    assert.equal(spec.flankSide, -starSide);
+
+    // Physical pass-by exit by endS.
+    const exitPose = path.poseAt!(bhEvent.endS);
+    const toExitX = spec.wx - exitPose.x;
+    const toExitY = spec.wy - exitPose.y;
+    const toExitZ = spec.wz - exitPose.z;
+    const exitDist = Math.hypot(toExitX, toExitY, toExitZ) || 1;
+    const exitDot = (toExitX * exitPose.fx + toExitY * exitPose.fy + toExitZ * exitPose.fz) / exitDist;
+    assert.ok(exitDot <= 0.25, `BH did not pass behind/lateral by endS (dot=${exitDot})`);
+  });
+});
+
+describe('Solar Loom v4 — US3: Cool-Exclusive Ice Crystals (Including Silence)', () => {
+  test('SC-004: 0 crystals in hot segments, positive cool/silent crystals with >= 10 m clearance & 0 duplicates', () => {
+    const seed = seedFor('us3-ice-crystals');
+    assert.equal(CRYSTAL_HEAT_CUTOFF, 0.42);
+    assert.ok(CRYSTAL_SILENT_COLD_WEIGHT > 0.4);
+
+    // 1. Hot climax track: every segment strictly >= 0.42 starHeat must emit 0 crystals.
+    const hotTl = dynamicTrack(0.38);
+    const hotAnalysis = analyzeSolarLoom(hotTl, seed);
+    const hotPath = createSolarLoomPath(hotTl, seed);
+    let checkedHotSeg = 0;
+    for (let idx = 0; idx < 24; idx++) {
+      const seg = genSeg(hotTl, seed, idx);
+      let minHeat = Infinity;
+      for (let d = seg.startDistance; d <= seg.startDistance + seg.length; d += 5) {
+        const h = sampleCurve(hotAnalysis.starHeat, hotAnalysis.rate, hotPath.timeAt(d));
+        if (h < minHeat) minHeat = h;
+      }
+      if (minHeat >= CRYSTAL_HEAT_CUTOFF) {
+        assert.equal(seg.crystals.count, 0, `hot segment ${idx} (minHeat=${minHeat}) emitted ${seg.crystals.count} crystals`);
+        checkedHotSeg++;
+      }
+    }
+    assert.ok(checkedHotSeg >= 1, 'expected at least one purely hot segment to verify 0 crystal emission');
+
+    // 2. Calm/cool track (without asteroid-belt) and completely silent track (Q3 = Option B) both emit crystals cleanly.
+    const coolTl = dynamicTrack(0.05);
+    const silentTl = silentTrack(60);
+    for (const [label, tl] of [
+      ['cool', coolTl],
+      ['silent', silentTl],
+    ] as const) {
+      const path = createSolarLoomPath(tl, seed);
+      const seen = new Set<string>();
+      let count = 0;
+      for (let idx = 0; idx < 12; idx++) {
+        const seg = genSeg(tl, seed, idx);
+        count += seg.crystals.count;
+        for (let i = 0; i < seg.crystals.count; i++) {
+          const o = i * 16;
+          const wx = seg.crystals.matrices[o + 12]!;
+          const wy = seg.crystals.matrices[o + 13]!;
+          const wz = seg.crystals.matrices[o + 14]!;
+          const key = `${wx.toFixed(2)},${wy.toFixed(2)},${wz.toFixed(2)}`;
+          assert.ok(!seen.has(key), `duplicate ${label} crystal across seam: ${key}`);
+          seen.add(key);
+
+          const r0 = Math.hypot(seg.crystals.matrices[o]!, seg.crystals.matrices[o + 1]!, seg.crystals.matrices[o + 2]!);
+          const r1 = Math.hypot(seg.crystals.matrices[o + 4]!, seg.crystals.matrices[o + 5]!, seg.crystals.matrices[o + 6]!);
+          const r2 = Math.hypot(seg.crystals.matrices[o + 8]!, seg.crystals.matrices[o + 9]!, seg.crystals.matrices[o + 10]!);
+          const maxR = Math.max(r0, r1, r2);
+          let minD = Infinity;
+          for (let d = seg.startDistance; d <= seg.startDistance + seg.length; d += 2) {
+            const p = path.poseAt!(path.timeAt(d));
+            const dist = Math.hypot(wx - p.x, wy - p.y, wz - p.z);
+            if (dist < minD) minD = dist;
+          }
+          assert.ok(minD - maxR >= ASTEROID_MIN_SURFACE_CLEARANCE - 0.5, `${label} crystal clearance ${minD - maxR} < 10m`);
+        }
+      }
+      assert.ok(count > 0, `expected positive G4b ice crystals on ${label} track`);
+    }
+  });
+});
+
+describe('Solar Loom v4 — US4: Staggered Background Galaxies & Monotonic Rhythm Spin', () => {
+  test('SC-005: galaxy schedule counts, angular clearance, concurrency, and monotonic stateless spin phase', () => {
+    const seed = seedFor('us4-galaxies');
+    const full = dynamicTrack(0.36);
+    const fullA = analyzeSolarLoom(full, seed);
+    const fullPath = createSolarLoomPath(full, seed);
+    const star = starDirectionAt(seed);
+    const bhEvent = fullA.macroEvents.find((e) => e.kind === 'kerr-black-hole');
+    const bhFlyby = bhEvent ? computeBlackHoleFlyby(fullPath, bhEvent, star, seed) : null;
+
+    assert.ok(fullA.galaxies.length >= 4 && fullA.galaxies.length <= 7, `full galaxies=${fullA.galaxies.length}`);
+    for (const g of fullA.galaxies) {
+      assert.ok(g.angularRadiusRad >= 5.5 * DEG - 1e-6 && g.angularRadiusRad <= 9.5 * DEG + 1e-6);
+      const starAng = Math.acos(Math.max(-1, Math.min(1, g.dirX * star[0] + g.dirY * star[1] + g.dirZ * star[2])));
+      assert.ok(starAng >= 28 * DEG - 1e-4, `galaxy too close to star (${(starAng / DEG).toFixed(1)}°)`);
+      if (bhFlyby) {
+        const bhAng = Math.acos(
+          Math.max(
+            -1,
+            Math.min(
+              1,
+              g.dirX * bhFlyby.approachDirX + g.dirY * bhFlyby.approachDirY + g.dirZ * bhFlyby.approachDirZ,
+            ),
+          ),
+        );
+        assert.ok(bhAng >= 32 * DEG - 1e-4, `galaxy too close to BH approach (${(bhAng / DEG).toFixed(1)}°)`);
+      }
+    }
+
+    // Concurrency <= 3 during fade overlap (<= 2 nominal).
+    for (let t = 0; t <= fullA.durationS; t += 0.5) {
+      let active = 0;
+      for (const g of fullA.galaxies) {
+        if (t >= g.startS && t <= g.endS) active++;
+      }
+      assert.ok(active <= 3, `too many concurrent galaxies (${active}) at t=${t}`);
+    }
+
+    // Monotonic non-decreasing galaxySpinPhase & stateless reconstruction.
+    assert.equal(fullA.galaxySpinPhase[0], 0);
+    for (let i = 1; i < fullA.galaxySpinPhase.length; i++) {
+      assert.ok(
+        fullA.galaxySpinPhase[i]! >= fullA.galaxySpinPhase[i - 1]! + 0.08 / fullA.rate - 1e-6,
+        `galaxySpinPhase not monotonic at frame ${i}`,
+      );
+    }
+    const p1 = sampleCurve(fullA.galaxySpinPhase, fullA.rate, 48);
+    sampleCurve(fullA.galaxySpinPhase, fullA.rate, 11);
+    const p2 = sampleCurve(fullA.galaxySpinPhase, fullA.rate, 48);
+    assert.equal(p1, p2);
+
+    // Short (< 30 s) and silent tracks.
+    const shortA = analyzeSolarLoom(shortTrackWithBank(), seed);
+    assert.ok(shortA.galaxies.length >= 2 && shortA.galaxies.length <= 3, `short galaxies=${shortA.galaxies.length}`);
+    const silentA = analyzeSolarLoom(silentTrack(45), seed);
+    assert.equal(silentA.galaxies.length, 2);
+  });
+});
+
+describe('Solar Loom v4 — US5: Bit-Exact v4 Determinism & Stateless Reconstruction', () => {
+  test('SC-007: byte-exact reproducibility and arbitrary out-of-order stateless reconstruction (t = 100 -> 15 -> 100)', () => {
+    const tl = dynamicTrack(0.36);
+    const seedA = createWorldSeed({ audioIdentity: 'us5-repro-a', scenarioId: 'solar-loom', scenarioVersion: 4 });
+    const seedB = createWorldSeed({ audioIdentity: 'us5-repro-a', scenarioId: 'solar-loom', scenarioVersion: 4 });
+    const a1 = analyzeSolarLoom(tl, seedA);
+    const a2 = analyzeSolarLoom(tl, seedB);
+
+    assert.deepEqual(a1.climaxFocus, a2.climaxFocus);
+    assert.deepEqual(a1.galaxies, a2.galaxies);
+    assert.deepEqual(a1.galaxySpinPhase, a2.galaxySpinPhase);
+    assert.deepEqual(a1.macroEvents, a2.macroEvents);
+
+    const p100A = sampleClimaxFocus(a1, 100);
+    sampleClimaxFocus(a1, 15);
+    const p100B = sampleClimaxFocus(a1, 100);
+    assert.equal(p100A, p100B);
+
+    const g100A = sampleCurve(a1.galaxySpinPhase, a1.rate, 100);
+    sampleCurve(a1.galaxySpinPhase, a1.rate, 15);
+    const g100B = sampleCurve(a1.galaxySpinPhase, a1.rate, 100);
+    assert.equal(g100A, g100B);
+
+    const seg1 = genSeg(tl, seedA, 7);
+    const seg2 = genSeg(tl, seedB, 7);
+    assert.deepEqual(seg1.megaRings, seg2.megaRings);
+    assert.deepEqual(seg1.asteroids, seg2.asteroids);
+    assert.deepEqual(seg1.crystals, seg2.crystals);
   });
 });

@@ -38,6 +38,7 @@ uniform vec3 uStarColor;
 uniform float uStarHeat;
 uniform float uCoronaPulse;
 uniform float uBuildup;
+uniform float uSolarDimming;
 uniform float uTime;
 
 varying vec2 vUv;
@@ -86,7 +87,7 @@ void main() {
 
   float pulse = 1.0 + 0.06 * (uCoronaPulse - 0.5) * 2.0;
   float strength = (rayVis * wideFalloff * organic * (0.34 + 0.36 * uStarHeat + 0.22 * uBuildup) + tightHalo * rayVis)
-    * foregroundMask * uSunInFront * pulse;
+    * foregroundMask * uSunInFront * pulse * uSolarDimming;
 
   vec3 col = uStarColor * min(strength, 2.2);
   gl_FragColor = vec4(col, 1.0);
@@ -154,6 +155,7 @@ uniform vec2 uSunUv;
 uniform vec3 uStarColor;
 uniform float uSunInFront;
 uniform float uFlareStrength;
+uniform float uSolarDimming;
 uniform float uHasNebula;
 uniform float uAspect;
 uniform float uShaftStrength;
@@ -212,7 +214,7 @@ void main() {
     vec2 fOff = vUv - uSunUv;
     float streak = exp(-abs(fOff.y) * 115.0) * exp(-abs(fOff.x) * 4.2);
     float ghost = exp(-length((vUv - (1.0 - uSunUv)) * vec2(uAspect, 1.0)) * 9.5) * 0.06;
-    col += uStarColor * (streak * 0.30 + ghost) * uFlareStrength * uSunInFront * sunOpen;
+    col += uStarColor * (streak * 0.30 + ghost) * uFlareStrength * uSunInFront * sunOpen * uSolarDimming;
   }
 
   // Fitted ACES filmic tonemap preserves pitch-black space, crisp backlit silhouettes & boiling solar granulation.
@@ -301,6 +303,7 @@ export class SolarPost implements SolarPostAdapter {
       uStarHeat: { value: 0 },
       uCoronaPulse: { value: 0 },
       uBuildup: { value: 0 },
+      uSolarDimming: { value: 1 },
       uTime: { value: 0 },
     });
 
@@ -326,6 +329,7 @@ export class SolarPost implements SolarPostAdapter {
       uStarColor: { value: new THREE.Color(1, 1, 1) },
       uSunInFront: { value: 1 },
       uFlareStrength: { value: 0.4 },
+      uSolarDimming: { value: 1 },
       uHasNebula: { value: 0 },
       uAspect: { value: 1 },
       uShaftStrength: { value: 0.44 },
@@ -419,16 +423,22 @@ export class SolarPost implements SolarPostAdapter {
     renderer.render(worldScene, camera);
     renderer.autoClear = prevAutoClear;
 
-    // Stage 2: 1/2-res Volumetric 3D Close Nebula Pass (G8b) reading resolved DepthTexture.
-    if (frame.nebulaScene) {
-      const nu = frame.nebulaMaterial.uniforms;
-      nu.tDepth!.value = this.sceneTarget!.depthTexture;
-      (nu.uInvRes!.value as THREE.Vector2).set(1 / Math.max(1, this.nebulaTarget.width), 1 / Math.max(1, this.nebulaTarget.height));
-      (nu.uSceneTexel!.value as THREE.Vector2).set(1 / Math.max(1, this.width), 1 / Math.max(1, this.height));
-      nu.uCamNear!.value = camera.near;
-      nu.uCamFar!.value = camera.far;
+    // Stage 2: 1/2-res Volumetric 3D Pass (G8b close nebula & G6 volumetric comet) reading resolved DepthTexture.
+    if (frame.nebulaScene && frame.volumetricMaterials.length > 0) {
+      const invResX = 1 / Math.max(1, this.nebulaTarget.width);
+      const invResY = 1 / Math.max(1, this.nebulaTarget.height);
+      const texelX = 1 / Math.max(1, this.width);
+      const texelY = 1 / Math.max(1, this.height);
       camera.getWorldDirection(this.worldCamFwd);
-      (nu.uCamFwd!.value as THREE.Vector3).copy(this.worldCamFwd);
+      for (const mat of frame.volumetricMaterials) {
+        const nu = mat.uniforms;
+        if (nu.tDepth) nu.tDepth.value = this.sceneTarget!.depthTexture;
+        if (nu.uInvRes) (nu.uInvRes.value as THREE.Vector2).set(invResX, invResY);
+        if (nu.uSceneTexel) (nu.uSceneTexel.value as THREE.Vector2).set(texelX, texelY);
+        if (nu.uCamNear) nu.uCamNear.value = camera.near;
+        if (nu.uCamFar) nu.uCamFar.value = camera.far;
+        if (nu.uCamFwd) (nu.uCamFwd.value as THREE.Vector3).copy(this.worldCamFwd);
+      }
 
       renderer.getClearColor(this.savedClearColor);
       const savedClearAlpha = renderer.getClearAlpha();
@@ -450,11 +460,12 @@ export class SolarPost implements SolarPostAdapter {
       .multiplyScalar(1000)
       .add(frame.celestialCamera.position)
       .project(frame.celestialCamera);
+    const ndcRadius = Math.hypot(this.sunPoint.x, this.sunPoint.y);
     const onScreen =
       facing <= 0
         ? 0
         : THREE.MathUtils.smoothstep(facing, 0.0, 0.30) *
-          (1 - THREE.MathUtils.smoothstep(Math.max(Math.abs(this.sunPoint.x), Math.abs(this.sunPoint.y)), 1.05, 1.85));
+          (1 - THREE.MathUtils.smoothstep(ndcRadius, 1.15, 2.25));
     const sunUvX = this.sunPoint.x * 0.5 + 0.5;
     const sunUvY = this.sunPoint.y * 0.5 + 0.5;
 
@@ -467,6 +478,7 @@ export class SolarPost implements SolarPostAdapter {
     su.uStarHeat!.value = frame.starHeat;
     su.uCoronaPulse!.value = frame.coronaPulse;
     su.uBuildup!.value = frame.buildup;
+    su.uSolarDimming!.value = frame.solarDimming;
     su.uTime!.value = frame.time;
     this.drawPass(renderer, this.shaftMat, this.shaftTarget);
 
@@ -497,6 +509,7 @@ export class SolarPost implements SolarPostAdapter {
     (fu.uStarColor!.value as THREE.Color).copy(frame.starColor);
     fu.uSunInFront!.value = onScreen;
     fu.uFlareStrength!.value = this.isLowPrecisionFallback ? frame.flareStrength * 0.65 : frame.flareStrength;
+    fu.uSolarDimming!.value = frame.solarDimming;
     fu.uAspect!.value = aspect;
     this.drawPass(renderer, this.finalMat, previous);
   }
