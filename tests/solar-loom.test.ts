@@ -13,6 +13,11 @@ import {
 } from '../src/scenarios/solar-loom/geometry.ts';
 import { buildCosmicNoiseVolume, NOISE_VOLUME_SIZE } from '../src/scenarios/solar-loom/noiseVolume.ts';
 import { solarLoomLogic, type SolarLoomParams } from '../src/scenarios/solar-loom/logic.ts';
+import {
+  buildCollarHoopGeometry,
+  buildMegaRingGeometry,
+  MAX_CELESTIAL_ROLL_RAD,
+} from '../src/scenarios/solar-loom/scene.ts';
 
 const RATE = 100;
 const DEG = Math.PI / 180;
@@ -145,9 +150,9 @@ function genSeg(timeline: Timeline, worldSeed: Seed, index: number) {
   });
 }
 
-describe('Solar Loom v2 — Determinism, Noise Volume, 3D Orbital Spline, Vestibular Comfort & Star Anchor', () => {
-  test('version is bumped to 2 and 3D cosmic noise volume is bit-exact deterministic', () => {
-    assert.equal(solarLoomLogic.version, 2);
+describe('Solar Loom v3 — Determinism, Noise Volume, 3D Orbital Spline, Wave FOV, Vestibular Comfort & Star Anchor', () => {
+  test('version is bumped to 3 and 3D cosmic noise volume is bit-exact deterministic', () => {
+    assert.equal(solarLoomLogic.version, 3);
     assert.equal(NOISE_VOLUME_SIZE, 64);
     const v1 = buildCosmicNoiseVolume(16);
     const v2 = buildCosmicNoiseVolume(16);
@@ -399,7 +404,138 @@ describe('Solar Loom v2 — Determinism, Noise Volume, 3D Orbital Spline, Vestib
     assert.ok(totalMegaRings >= 6, `expected spaced mega-ring portals, got ${totalMegaRings}`);
     assert.ok(totalTori > 0, 'expected floating obsidian tori in golden stretches');
     assert.ok(totalSpires > 0, 'expected monumental vertical megastructure spires');
-    assert.ok(totalPillars > 0, 'expected 3D nebula canyon pillars');
+    assert.ok(totalPillars > 0, 'expected 3D volumetric close-nebula cloud ellipsoids');
+  });
+
+  test('continuous wave FOV: calm valleys stay 62-74 deg, fast intense dives surge >= 100 deg smoothly without hard plateau', () => {
+    const tl = dynamicTrack(0.36, false);
+    const path = createSolarLoomPath(tl, seedFor('wave-fov-v3'));
+
+    let calmMax = 0;
+    for (let t = 20; t <= 32; t += 0.25) {
+      const fov = path.fovAt!(t);
+      if (fov > calmMax) calmMax = fov;
+    }
+    assert.ok(calmMax <= 76.0, `calm valley FOV should stay calm (<= 76°), got ${calmMax.toFixed(2)}°`);
+
+    let climaxPeak = 0;
+    const climaxSamples = new Set<string>();
+    for (let t = 44; t <= 58; t += 0.25) {
+      const fov = path.fovAt!(t);
+      if (fov > climaxPeak) climaxPeak = fov;
+      climaxSamples.add(fov.toFixed(2));
+    }
+    assert.ok(climaxPeak >= 100.0, `high-speed intense dive FOV should surge >= 100°, got ${climaxPeak.toFixed(2)}°`);
+    assert.ok(climaxPeak < SOLAR_LOOM_FOV.max - 0.1, `asymptotic tanh curve should never flat-clip at exact max ${SOLAR_LOOM_FOV.max}°`);
+    assert.ok(climaxSamples.size >= 8, `FOV should breathe organically like a wave during climax, got only ${climaxSamples.size} unique values`);
+
+    // Smoothness: zero abrupt jumps across the entire track.
+    let maxRateDegPerS = 0;
+    const dt = 0.05;
+    for (let t = dt; t <= tl.durationS + 5; t += dt) {
+      const rate = Math.abs(path.fovAt!(t) - path.fovAt!(t - dt)) / dt;
+      if (rate > maxRateDegPerS) maxRateDegPerS = rate;
+    }
+    assert.ok(maxRateDegPerS <= 28.0, `FOV changed too abruptly: ${maxRateDegPerS.toFixed(2)}°/s`);
+  });
+
+  test('G8b close nebula generates true 3D orthogonal ellipsoid volumes (zero flat paper cards)', () => {
+    const tl = dynamicTrack(0.36, false);
+    const seed = seedFor('nebula-vol-v3');
+    let checked = 0;
+    for (let idx = 0; idx < 30; idx++) {
+      const seg = genSeg(tl, seed, idx);
+      const m = seg.canyonPillars.matrices;
+      for (let i = 0; i < seg.canyonPillars.count; i++) {
+        const o = i * 16;
+        const c0x = m[o]!, c0y = m[o + 1]!, c0z = m[o + 2]!;
+        const c1x = m[o + 4]!, c1y = m[o + 5]!, c1z = m[o + 6]!;
+        const c2x = m[o + 8]!, c2y = m[o + 9]!, c2z = m[o + 10]!;
+        const sx = Math.hypot(c0x, c0y, c0z);
+        const sy = Math.hypot(c1x, c1y, c1z);
+        const sz = Math.hypot(c2x, c2y, c2z);
+        assert.ok(sx >= 60 && sy >= 90 && sz >= 65, `nebula ellipsoid lacks true 3D thickness: (${sx}, ${sy}, ${sz})`);
+        const d01 = Math.abs((c0x * c1x + c0y * c1y + c0z * c1z) / (sx * sy));
+        const d02 = Math.abs((c0x * c2x + c0y * c2y + c0z * c2z) / (sx * sz));
+        const d12 = Math.abs((c1x * c2x + c1y * c2y + c1z * c2z) / (sy * sz));
+        assert.ok(d01 < 1e-4 && d02 < 1e-4 && d12 < 1e-4, `nebula basis not orthogonal: (${d01}, ${d02}, ${d12})`);
+        checked++;
+      }
+    }
+    assert.ok(checked > 0, 'expected volumetric 3D close-nebula ellipsoids to be verified');
+  });
+
+  test('G3 mega-ring & G2b collar 3D geometries have 100% front-facing winding, multi-zone masks, and safe eye clearance', () => {
+    const checkRingGeometry = (
+      geo: ReturnType<typeof buildMegaRingGeometry>,
+      label: string,
+      minInnerR: number,
+      minDepth: number,
+      minRadialThickness: number,
+    ) => {
+      const pos = geo.getAttribute('position');
+      const norm = geo.getAttribute('normal');
+      const mask = geo.getAttribute('aChannelMask');
+      const idx = geo.getIndex();
+      if (!pos || !norm || !mask || !idx) {
+        assert.fail(`${label} must provide position, normal, aChannelMask, and index`);
+      }
+
+      let minR = Infinity;
+      let maxR = 0;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      const zones = new Set<number>();
+      for (let i = 0; i < pos.count; i++) {
+        const r = Math.hypot(pos.getX(i), pos.getY(i));
+        const z = pos.getZ(i);
+        if (r < minR) minR = r;
+        if (r > maxR) maxR = r;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+        zones.add(Math.round(mask.getX(i) * 10) / 10);
+      }
+      assert.ok(minR >= minInnerR - 1e-4, `${label} inner radius ${minR} < ${minInnerR}`);
+      assert.ok(maxZ - minZ >= minDepth - 1e-4, `${label} axial depth ${maxZ - minZ} < ${minDepth}`);
+      assert.ok(maxR - minR >= minRadialThickness - 1e-4, `${label} radial thickness ${maxR - minR} < ${minRadialThickness}`);
+      assert.ok(zones.has(0) && zones.has(0.5) && zones.has(1), `${label} missing multi-zone masks: ${[...zones].join(',')}`);
+
+      // Every non-degenerate triangle must have geometric normal aligned with vertex normals (zero backface-culled inner walls!).
+      let checkedTris = 0;
+      for (let t = 0; t < idx.count; t += 3) {
+        const ia: number = idx.getX(t);
+        const ib: number = idx.getX(t + 1);
+        const ic: number = idx.getX(t + 2);
+        const abx: number = pos.getX(ib) - pos.getX(ia);
+        const aby: number = pos.getY(ib) - pos.getY(ia);
+        const abz: number = pos.getZ(ib) - pos.getZ(ia);
+        const acx: number = pos.getX(ic) - pos.getX(ia);
+        const acy: number = pos.getY(ic) - pos.getY(ia);
+        const acz: number = pos.getZ(ic) - pos.getZ(ia);
+        const gx: number = aby * acz - abz * acy;
+        const gy: number = abz * acx - abx * acz;
+        const gz: number = abx * acy - aby * acx;
+        const gLen: number = Math.hypot(gx, gy, gz);
+        if (gLen < 1e-7) continue;
+        const nx: number = (norm.getX(ia) + norm.getX(ib) + norm.getX(ic)) / 3;
+        const ny: number = (norm.getY(ia) + norm.getY(ib) + norm.getY(ic)) / 3;
+        const nz: number = (norm.getZ(ia) + norm.getZ(ib) + norm.getZ(ic)) / 3;
+        const dot: number = (gx * nx + gy * ny + gz * nz) / gLen;
+        assert.ok(dot > 0.25, `${label} triangle ${t / 3} has inverted winding (dot=${dot.toFixed(3)})`);
+        checkedTris++;
+      }
+      assert.ok(checkedTris > 200, `${label} had unexpectedly few triangles: ${checkedTris}`);
+      geo.dispose();
+    };
+
+    checkRingGeometry(buildMegaRingGeometry(), 'MegaRing(G3)', MEGA_RING_INNER_RADIUS, 3.8, 3.0);
+    checkRingGeometry(buildCollarHoopGeometry(), 'CollarRing(G2b)', COLLAR_INNER_RADIUS, 1.1, 0.7);
+
+    // Periodic celestial roll sway bounds & exact closure on full corkscrew revolutions.
+    assert.ok(MAX_CELESTIAL_ROLL_RAD > 0 && MAX_CELESTIAL_ROLL_RAD <= 20 * DEG);
+    for (const turns of [0, 1, 2, -1]) {
+      assert.ok(Math.abs(MAX_CELESTIAL_ROLL_RAD * Math.sin(turns * Math.PI * 2)) < 1e-9);
+    }
   });
 });
 

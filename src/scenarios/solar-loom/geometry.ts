@@ -1,11 +1,11 @@
-// The Solar Loom v2: pure, Worker- and Node-safe procedural segment geometry generator.
+// The Solar Loom v3: pure, Worker- and Node-safe procedural segment geometry generator.
 // Produces zero-copy transferable TypedArrays (depth <= 1) for:
 //   G2  — Always-continuous 19-vertex multi-layered reflective glass track (never fades to 0)
-//   G2b — Spaced curved edge brackets & eye-cleared fiery track collar hoops
+//   G2b — Spaced curved edge brackets & eye-cleared volumetric track collar rings
 //   G3  — Spaced monumental portals of 3–5 heavy mega-rings (innerR = 10.5 m >= 6.0 m eye clearance)
 //   G3b — Asymmetric floating smooth glossy dark obsidian torus rings
 //   G3c — Towering vertical dark megastructure conduits & distant monolith spires
-//   G8b — 3D-parallax volumetric nebula canyon pillar layers
+//   G8b — 3D volumetric raymarched close-nebula cloud ellipsoids flanking & veiling the corridor
 //   G4a — Backlit craggy rocky asteroids (power-law 1.8..50 m, surface >= 10.0 m clear)
 //   G4b — Contrasting sparkling faceted quartz/ice shards
 // Zero Three.js or DOM imports; strict origin-point ownership d ∈ [startDistance, startDistance + length).
@@ -27,7 +27,7 @@ export const ASTEROID_MIN_SURFACE_CLEARANCE = 10.0;
 const HARDWARE_SPACING = 20;
 const TORUS_SLOT_SPACING = 56;
 const SPIRE_SLOT_SPACING = 84;
-const PILLAR_SLOT_SPACING = 135;
+const PILLAR_SLOT_SPACING = 115;
 const ASTEROID_SLOT_SPACING = 9.0;
 
 export interface SolarLoomSegment {
@@ -76,7 +76,7 @@ export interface SolarLoomSegment {
     readonly count: number;
   };
 
-  /** G8b — 3D-parallax volumetric nebula canyon pillar planes flanking harmonic/golden curves. */
+  /** G8b — 3D volumetric close-nebula ellipsoid clouds flanking harmonic/golden curves (orthogonal scaled basis). */
   readonly canyonPillars: {
     readonly matrices: Float32Array;
     /** Stride 4: [colorMix (0=emerald, 0.5=violet, 1=amber), density, seedPhase, flipSign]. */
@@ -483,7 +483,9 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
   }
 
   // -------------------------------------------------------------------------
-  // 6. G8b — 3D-Parallax Volumetric Nebula Canyon Pillars (Ref 6)
+  // 6. G8b — 3D Volumetric Close-Nebula Cloud Ellipsoids (Closed 3D Volumes)
+  //    Instance matrix columns are strictly orthogonal [rx*e0, ry*e1, rz*e2, pos]
+  //    so the 1/2-res volumetric raymarch shader inverts local ray space analytically.
   // -------------------------------------------------------------------------
   const pillarMatrices: number[] = [];
   const pillarMeta: number[] = [];
@@ -497,44 +499,51 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
       if (ds < startDistance) continue;
       const ts = path.timeAt(ds);
       const cw = sampleCurve(analysis.canyonWeight, analysis.rate, ts);
-      if (cw <= 0.34) {
+      if (cw <= 0.25) {
         ord++;
         continue;
       }
 
       const pose = path.poseAt!(ts);
       const [rx, ry, rz] = rightAxis(pose.fx, pose.fy, pose.fz, pose.ux, pose.uy, pose.uz);
-      // Pair left & right flanking pillars for true cosmic canyon framing.
+      // Pair left & right flanking 3D volumetric mist banks for immersive cosmic corridor depth.
       for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
         const h = (ord * 2 + sideIdx) * 11;
-        if (rand(pillarSeed, h) > cw * 0.95) continue;
+        if (rand(pillarSeed, h) > cw * 0.96) continue;
         const side = sideIdx === 0 ? -1 : 1;
-        const latDist = 80.0 + rand(pillarSeed, h + 1) * 140.0; // 80..220 m off-axis
-        const vertOff = (rand(pillarSeed, h + 2) - 0.5) * 110.0;
+        // Center 58..162 m off-axis; large 3D semi-axes allow outer wispy mist to veil spires/track gently.
+        const latDist = 58.0 + rand(pillarSeed, h + 1) * 104.0;
+        const vertOff = (rand(pillarSeed, h + 2) - 0.5) * 96.0;
         const wx = pose.x + rx * (side * latDist) + pose.ux * vertOff;
         const wy = pose.y + ry * (side * latDist) + pose.uy * vertOff;
         const wz = pose.z + rz * (side * latDist) + pose.uz * vertOff;
 
-        const wScale = 115.0 + rand(pillarSeed, h + 3) * 85.0;
-        const hScale = 250.0 + rand(pillarSeed, h + 4) * 180.0;
-        // Face roughly back toward the approaching corridor with slight organic angle variation.
-        const yawOff = (rand(pillarSeed, h + 5) - 0.5) * 0.55;
+        // True 3D ellipsoid semi-axes (half-extents in meters for BoxGeometry(2,2,2) local [-1, 1]^3).
+        const rxScale = 64.0 + rand(pillarSeed, h + 3) * 52.0;   // 128..232 m full width
+        const ryScale = 95.0 + rand(pillarSeed, h + 4) * 85.0;   // 190..360 m full height
+        const rzScale = 72.0 + rand(pillarSeed, h + 9) * 62.0;   // 144..268 m full axial depth
+
+        // Strictly orthogonal local frame rotated around track-up by organic yawOff.
+        const yawOff = (rand(pillarSeed, h + 5) - 0.5) * 0.70;
         const cy = Math.cos(yawOff);
         const sy = Math.sin(yawOff);
-        const pxX = (rx * cy - pose.fx * sy) * wScale;
-        const pxY = (ry * cy - pose.fy * sy) * wScale;
-        const pxZ = (rz * cy - pose.fz * sy) * wScale;
-        const pyX = pose.ux * hScale;
-        const pyY = pose.uy * hScale;
-        const pyZ = pose.uz * hScale;
-        const pzX = -pose.fx * cy - rx * sy;
-        const pzY = -pose.fy * cy - ry * sy;
-        const pzZ = -pose.fz * cy - rz * sy;
+        const e0x = rx * cy - pose.fx * sy;
+        const e0y = ry * cy - pose.fy * sy;
+        const e0z = rz * cy - pose.fz * sy;
+        const e2x = -pose.fx * cy - rx * sy;
+        const e2y = -pose.fy * cy - ry * sy;
+        const e2z = -pose.fz * cy - rz * sy;
 
-        pushBasisMatrix(pillarMatrices, pxX, pxY, pxZ, pyX, pyY, pyZ, pzX, pzY, pzZ, wx, wy, wz);
+        pushBasisMatrix(
+          pillarMatrices,
+          e0x * rxScale, e0y * rxScale, e0z * rxScale,
+          pose.ux * ryScale, pose.uy * ryScale, pose.uz * ryScale,
+          e2x * rzScale, e2y * rzScale, e2z * rzScale,
+          wx, wy, wz,
+        );
         // colorMix: 0 = emerald-teal, 0.5 = violet-magenta, 1.0 = golden-amber
         const colorMix = rand(pillarSeed, h + 6);
-        pillarMeta.push(colorMix, cw * (0.65 + 0.35 * rand(pillarSeed, h + 7)), rand(pillarSeed, h + 8), side);
+        pillarMeta.push(colorMix, cw * (0.68 + 0.32 * rand(pillarSeed, h + 7)), rand(pillarSeed, h + 8), side);
       }
       ord++;
     }

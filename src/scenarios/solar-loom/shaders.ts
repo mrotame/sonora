@@ -1,8 +1,11 @@
-// The Solar Loom v2: Modest-GPU GLSL ES 3.00 shaders for all isolated visual groups (G1–G8b).
-// Uses precomputed 64^3 RGBA periodic Data3DTexture (`tNoise`) instead of heavy per-pixel 3D Simplex loops
-// (~6x lower sky GPU cost while delivering high-contrast velvet space, boiling convective star, occluded
-// crepuscular shafts, analytical glass reflections, plasma mega-rings, backlit rocks, double-arch BH & comet).
-// Occlusion alpha convention: sky dome & star core write alpha = 0.0; opaque world geometry writes alpha = 1.0.
+// The Solar Loom v3: Modest-GPU GLSL ES 3.00 shaders for all isolated visual groups (G1–G8b).
+// Uses precomputed 64^3 RGBA periodic Data3DTexture (`tNoise`) instead of heavy per-pixel 3D Simplex loops.
+// v3 upgrades:
+//   - G1 Unified analytic Ray-Sphere Living Star + 360° celestial-anchored prominences (zero off-axis detachment / facets)
+//   - G2b & G3 Volumetric multi-zone chamfered rings with dual HDR neon strips + gleaming analytical solar barrel reflection
+//   - G5 Celestial ray-space Relativistic Black Hole preserving dstAlpha = 0.0
+//   - G8b 1/2-res 3D volumetric raymarched close nebula clouds reading resolved DepthTexture (zero flat PNG look)
+// Occlusion alpha convention: celestial pass writes alpha = 0.0; opaque world geometry writes alpha = 1.0.
 
 export const IGN_GLSL = /* glsl */ `
 float ign(vec2 p) {
@@ -234,148 +237,140 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// G1 — Living Star Core (Boiling Convective Granulation Preserved Inside ACES)
-// Writes alpha = 0.0 (emitter source for crepuscular god-rays).
+// G1 — Unified Analytic Ray-Sphere Living Star + 360° Celestial Prominences (2 tris!)
+// Evaluates exact 3D ray-sphere intersection & prominences in the same celestial angular cone
+// around uStarDir (mathematically immune to off-axis perspective detachment at any FOV up to 120°+).
+// Rendered with premultiplied-over RGB (One / OneMinusSrcAlpha) and Zero/One alpha (preserves dstAlpha = 0.0):
+//   - Inside disc (discMask = 1): opaque photosphere replaces sky dome behind star
+//   - Outside disc (discMask = 0): pure additive prominences & corona over sky dome
 // ---------------------------------------------------------------------------
-export const STAR_CORE_VERT = /* glsl */ `
-varying vec3 vObjPos;
-varying vec3 vWorldNormal;
-varying vec3 vViewDir;
+export const STAR_UNIFIED_VERT = /* glsl */ `
+varying vec3 vWorldDir;
 
 void main() {
-  vObjPos = position;
   vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWorldNormal = normalize(mat3(modelMatrix) * normal);
-  vViewDir = normalize(cameraPosition - wp.xyz);
+  vWorldDir = wp.xyz - cameraPosition;
   gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
 
-export const STAR_CORE_FRAG = /* glsl */ `
+export const STAR_UNIFIED_FRAG = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
 ${SOLAR_PALETTE_GLSL}
 
 uniform sampler3D tNoise;
 uniform float uTime;
+uniform vec3 uStarDir;
+uniform vec3 uStarRight;
+uniform vec3 uStarUp;
+uniform float uStarRadiusRad;
 uniform float uStarHeat;
 uniform float uCoronaPulse;
+uniform float uProminenceWave;
+uniform float uBuildup;
 uniform float uSlopeBias;
 
-varying vec3 vObjPos;
-varying vec3 vWorldNormal;
-varying vec3 vViewDir;
+varying vec3 vWorldDir;
 
 void main() {
-  vec3 n = normalize(vWorldNormal);
-  vec3 v = normalize(vViewDir);
-  float ndotv = clamp(dot(n, v), 0.0, 1.0);
+  vec3 dir = normalize(vWorldDir);
+  float cosA = dot(dir, uStarDir);
+  if (cosA <= 0.0) discard;
 
-  // Slow autonomous convective plasma rotation + 2-tap domain-warped 3D cellular granulation (R14).
-  vec3 p = normalize(vObjPos);
-  float rot = uTime * 0.028;
-  float cr = cos(rot), sr = sin(rot);
-  p.xz = mat2(cr, -sr, sr, cr) * p.xz;
+  // Exact 3D celestial tangent coordinates anchored to uStarDir (never tied to screen/camera roll!).
+  float px = dot(dir, uStarRight);
+  float py = dot(dir, uStarUp);
+  float sinA = length(vec2(px, py));
+  float angle = atan(sinA, cosA);
 
-  vec4 c1 = texture(tNoise, p * 0.85 + vec3(0.0, uTime * 0.011, -uTime * 0.007));
-  vec4 c2 = texture(tNoise, p * 2.05 + (c1.rgb - 0.5) * 0.30 - vec3(uTime * 0.016, 0.0, uTime * 0.010));
-  vec4 c3 = texture(tNoise, p * 4.10 - (c2.rgb - 0.5) * 0.18 + vec3(uTime * 0.009, -uTime * 0.012, 0.0));
-
-  float cells = c1.g * 0.45 + c2.g * 0.35 + c3.b * 0.20;
-  float pore = smoothstep(0.42, 0.12, cells);
-  float activeFissure = smoothstep(0.60, 0.92, c2.b * 0.55 + cells * 0.45);
-  float hotSpot = smoothstep(0.76, 0.96, c1.r * 0.5 + c2.g * 0.5);
+  float theta = max(uStarRadiusRad, 1e-4);
+  float rNorm = angle / theta;
+  if (rNorm > 2.28) discard;
 
   float effHeat = clamp(uStarHeat + uSlopeBias * 0.06, 0.0, 1.0);
   vec3 poreCol = starPorePalette(effHeat);
   vec3 coreCol = starCorePalette(effHeat);
-  vec3 hotCol = starHotPalette(effHeat);
-  vec3 rimCol = starRimPalette(effHeat);
+  vec3 hotCol  = starHotPalette(effHeat);
+  vec3 rimCol  = starRimPalette(effHeat);
 
-  // Physical limb darkening + bold boiling convective contrast calibrated strictly BELOW ACES white-clip!
-  float limb = pow(ndotv, 0.65);
-  vec3 surface = mix(poreCol * 0.85, coreCol, 0.25 + 0.75 * limb);
-  surface = mix(surface, poreCol * 0.42, pore * 0.82);
-  surface = mix(surface, hotCol, activeFissure * (0.42 + 0.35 * limb) + hotSpot * 0.36);
+  // Sub-pixel anti-aliased limb mask aligned identically to the analytic ray-sphere silhouette (rNorm == 1.0).
+  float aa = max(fwidth(rNorm), 0.004);
+  float discMask = smoothstep(1.0 + aa, 1.0 - aa, rNorm);
 
-  // Delicate incandescent chromosphere edge (modulated subtly by bass, R6 — never hollow!).
-  float outerRim = pow(1.0 - ndotv, 4.2);
-  vec3 rimGlow = mix(rimCol, hotCol, 0.25) * outerRim * (0.95 + 0.20 * uCoronaPulse);
+  // 1) Analytic 3D ray-sphere photosphere with boiling convective granulation (zero polygon facets!).
+  vec3 photosphere = vec3(0.0);
+  if (discMask > 0.001) {
+    float sinTheta = sin(theta);
+    float sinClamped = min(sinA, sinTheta);
+    float disc = max(sinTheta * sinTheta - sinClamped * sinClamped, 0.0);
+    float ndotv = sqrt(disc) / max(sinTheta, 1e-5);
+    float u = cosA - sqrt(disc);
+    vec3 sphereN = normalize((u * dir - uStarDir) / max(sinTheta, 1e-5));
 
-  // Calibrated ~0.85-1.15 linear body preserves fiery boiling cells & dark pores inside ACES (Refs 2, 4, 7),
-  // while hot convective fissures & thin rim reach 1.8-2.4 HDR for crisp selective bloom.
-  float baseGain = mix(0.88, 1.08, smoothstep(0.15, 0.75, effHeat));
-  vec3 col = surface * baseGain + hotCol * (hotSpot * 0.52 + activeFissure * 0.32) + rimGlow;
+    // Express sphere surface point in star's celestial local frame and rotate slowly (R14).
+    vec3 p = vec3(dot(sphereN, uStarRight), dot(sphereN, uStarUp), dot(sphereN, uStarDir));
+    float rot = uTime * 0.028;
+    float cr = cos(rot), sr = sin(rot);
+    p.xz = mat2(cr, -sr, sr, cr) * p.xz;
 
-  // Alpha = 0.0 marks emitter so crepuscular rays originate cleanly from the star.
-  gl_FragColor = vec4(col, 0.0);
-}
-`;
+    vec4 c1 = textureLod(tNoise, p * 0.85 + vec3(0.0, uTime * 0.011, -uTime * 0.007), 0.0);
+    vec4 c2 = textureLod(tNoise, p * 2.05 + (c1.rgb - 0.5) * 0.30 - vec3(uTime * 0.016, 0.0, uTime * 0.010), 0.0);
+    vec4 c3 = textureLod(tNoise, p * 4.10 - (c2.rgb - 0.5) * 0.18 + vec3(uTime * 0.009, -uTime * 0.012, 0.0), 0.0);
 
-// ---------------------------------------------------------------------------
-// G1 — Single-Quad 360° Solar Limb Prominences & Corona Plumes (2 triangles!)
-// Rendered with CustomBlending (additive RGB, destination alpha unchanged).
-// ---------------------------------------------------------------------------
-export const STAR_PROMINENCE_VERT = /* glsl */ `
-varying vec2 vUv;
+    float cells = c1.g * 0.45 + c2.g * 0.35 + c3.b * 0.20;
+    float pore = smoothstep(0.42, 0.12, cells);
+    float activeFissure = smoothstep(0.60, 0.92, c2.b * 0.55 + cells * 0.45);
+    float hotSpot = smoothstep(0.76, 0.96, c1.r * 0.5 + c2.g * 0.5);
 
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}
-`;
+    float limb = pow(ndotv, 0.65);
+    vec3 surface = mix(poreCol * 0.85, coreCol, 0.25 + 0.75 * limb);
+    surface = mix(surface, poreCol * 0.42, pore * 0.82);
+    surface = mix(surface, hotCol, activeFissure * (0.42 + 0.35 * limb) + hotSpot * 0.36);
 
-export const STAR_PROMINENCE_FRAG = /* glsl */ `
-precision highp float;
-precision highp sampler3D;
-${SOLAR_PALETTE_GLSL}
+    float outerRim = pow(1.0 - ndotv, 4.2);
+    vec3 rimGlow = mix(rimCol, hotCol, 0.25) * outerRim * (0.95 + 0.20 * uCoronaPulse);
 
-uniform sampler3D tNoise;
-uniform float uTime;
-uniform float uStarHeat;
-uniform float uProminenceWave;
-uniform float uBuildup;
+    float baseGain = mix(0.88, 1.08, smoothstep(0.15, 0.75, effHeat));
+    photosphere = surface * baseGain + hotCol * (hotSpot * 0.52 + activeFissure * 0.32) + rimGlow;
+  }
 
-varying vec2 vUv;
+  // 2) 360° Celestial-Anchored Solar Prominences & Corona Plumes locked strictly to rNorm = 1.0!
+  vec3 promRgb = vec3(0.0);
+  if (rNorm > 0.92) {
+    vec2 dir2 = sinA > 1e-5 ? (vec2(px, py) / sinA) : vec2(1.0, 0.0);
+    float ang = atan(dir2.y, dir2.x);
+    float rMapped = rNorm * 0.455; // maps limb rNorm=1.0 -> 0.455, outer 2.20 -> 1.0
+    float edgeDist = max(0.0, rNorm - 1.0) * 0.455;
+    float coronaElastic = 1.0 + 0.08 * (uCoronaPulse - 0.5) * 2.0;
 
-void main() {
-  vec2 p = vUv * 2.0 - 1.0;
-  float r = length(p);
-  // Star sphere radius maps to r ~= 0.455 inside the billboard quad.
-  if (r > 0.99 || r < 0.435) discard;
+    vec3 q1 = vec3(dir2 * 0.55, rMapped * 0.75 - uTime * 0.036);
+    vec3 q2 = vec3(dir2 * 1.25, rMapped * 1.35 - uTime * 0.062);
+    vec4 n1 = textureLod(tNoise, q1, 0.0);
+    vec4 n2 = textureLod(tNoise, q2 + (n1.rgb - 0.5) * 0.22, 0.0);
 
-  float ang = atan(p.y, p.x);
-  vec2 dir2 = p / max(r, 1e-4);
+    float warmPhase = smoothstep(0.28, 0.72, uStarHeat);
+    float archGroup = pow(0.5 + 0.5 * sin(ang * 3.0 + 0.7 + n1.r * 2.4) * cos(ang * 2.0 - 1.1), 1.35);
+    float flareReach = mix(0.14, 0.36, warmPhase) * coronaElastic
+      * (0.65 + 0.75 * archGroup) * (0.85 + 0.25 * uProminenceWave + 0.20 * uBuildup);
+    float plumeShape = smoothstep(flareReach * (0.45 + 0.75 * n1.g), 0.0, edgeDist);
+    float arches = smoothstep(0.48, 0.86, n1.g * 0.60 + n2.b * 0.40) * plumeShape * warmPhase;
 
-  // Polar-wrapped 3D noise lookup + angular arch grouping for graceful localized magnetic loops (Refs 2, 4, 5).
-  vec3 q1 = vec3(dir2 * 0.55, r * 0.75 - uTime * 0.036);
-  vec3 q2 = vec3(dir2 * 1.25, r * 1.35 - uTime * 0.062);
-  vec4 n1 = texture(tNoise, q1);
-  vec4 n2 = texture(tNoise, q2 + (n1.rgb - 0.5) * 0.22);
+    // Chromosphere edge sits strictly along the mathematical sphere boundary rNorm = 1.0 (never detached!).
+    float softRim = exp(-edgeDist * mix(18.0, 12.0, uStarHeat)) * smoothstep(0.94, 1.015, rNorm);
+    float outerHalo = exp(-edgeDist * 5.6 / coronaElastic) * (0.18 + 0.35 * n1.r) * smoothstep(2.26, 1.45, rNorm);
+    float blueCorona = (1.0 - warmPhase) * exp(-edgeDist * 7.2) * (0.28 + 0.38 * n1.r);
 
-  float edgeDist = max(0.0, r - 0.455);
-  float warmPhase = smoothstep(0.28, 0.72, uStarHeat);
-  // Group eruptions into 4-5 distinct asymmetric solar prominence arcs rather than uniform fuzzy fire.
-  float archGroup = pow(0.5 + 0.5 * sin(ang * 3.0 + 0.7 + n1.r * 2.4) * cos(ang * 2.0 - 1.1), 1.35);
-  float flareReach = mix(0.14, 0.34, warmPhase) * (0.65 + 0.75 * archGroup) * (0.85 + 0.25 * uProminenceWave + 0.20 * uBuildup);
-  float plumeShape = smoothstep(flareReach * (0.45 + 0.75 * n1.g), 0.0, edgeDist);
-  float arches = smoothstep(0.48, 0.86, n1.g * 0.60 + n2.b * 0.40) * plumeShape * warmPhase;
+    vec3 promTint = mix(rimCol, hotCol, clamp(softRim * 0.55 + arches * 0.45, 0.0, 1.0));
+    float intensity = (softRim * (0.46 + 0.34 * warmPhase)
+                    + arches * (0.75 + 0.95 * uStarHeat) * (0.70 + 0.45 * uProminenceWave)
+                    + outerHalo * (0.26 + 0.35 * uBuildup)
+                    + blueCorona * 0.45) * smoothstep(2.28, 1.78, rNorm);
+    promRgb = promTint * intensity * 0.95;
+  }
 
-  // Soft seamless chromosphere transition (eliminates hollow white ring artifact!).
-  float softRim = exp(-edgeDist * mix(18.0, 12.0, uStarHeat)) * smoothstep(0.435, 0.468, r);
-  float outerHalo = exp(-edgeDist * 5.8) * (0.18 + 0.35 * n1.r) * smoothstep(0.99, 0.65, r);
-  float blueCorona = (1.0 - warmPhase) * exp(-edgeDist * 7.5) * (0.28 + 0.38 * n1.r);
-
-  vec3 rimCol = starRimPalette(uStarHeat);
-  vec3 hotCol = starHotPalette(uStarHeat);
-  vec3 col = mix(rimCol, hotCol, clamp(softRim * 0.55 + arches * 0.45, 0.0, 1.0));
-  float intensity = softRim * (0.48 + 0.36 * warmPhase)
-                  + arches * (0.75 + 0.95 * uStarHeat) * (0.70 + 0.45 * uProminenceWave)
-                  + outerHalo * (0.26 + 0.35 * uBuildup)
-                  + blueCorona * 0.45;
-
-  float alpha = clamp(intensity * smoothstep(0.99, 0.78, r), 0.0, 1.0);
-  gl_FragColor = vec4(col * intensity * 0.95, alpha);
+  // Premultiplied-over composite: RGB = photosphere * discMask + promRgb, Alpha = discMask (dstAlpha preserved as 0.0!).
+  gl_FragColor = vec4(photosphere * discMask + promRgb, discMask);
 }
 `;
 
@@ -539,16 +534,23 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// G2b — Spaced Curved Structural Edge Brackets & Eye-Cleared Metallic Collar Hoops (Refs 1, 2, 4)
+// G2b — Spaced Curved Structural Edge Brackets & Volumetric Chamfered Collar Rings
+// Multi-zone aChannelMask: 0.0 = beveled dark gunmetal shell, 0.5 = sunlit inner metallic barrel,
+// 1.0 = crisp inner HDR neon strip (matches G3 mega-ring aesthetic on sleeker G2b scale).
 // ---------------------------------------------------------------------------
 export const HARDWARE_VERT = /* glsl */ `
+attribute float aChannelMask;
 attribute vec2 aHwMeta;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
+varying vec3 vLocalPos;
+varying float vChannelMask;
 varying vec2 vHwMeta;
 
 void main() {
+  vLocalPos = position;
+  vChannelMask = aChannelMask;
   vHwMeta = aHwMeta;
   vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
   vWorldPos = wp.xyz;
@@ -559,15 +561,24 @@ void main() {
 
 export const HARDWARE_FRAG = /* glsl */ `
 precision highp float;
+precision highp sampler3D;
+${SOLAR_PALETTE_GLSL}
+
+uniform sampler3D tNoise;
+uniform float uSalt;
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
 uniform vec3 uAccentColor;
+uniform float uStarHeat;
+uniform float uSlopeBias;
 uniform float uFluxGlow;
 uniform vec2 uFadeRange;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
+varying vec3 vLocalPos;
+varying float vChannelMask;
 varying vec2 vHwMeta;
 
 void main() {
@@ -580,20 +591,54 @@ void main() {
   vec3 l = normalize(uStarDir);
   float ndotl = max(dot(n, l), 0.0);
   float ndotv = max(dot(n, v), 0.0);
-  float fresnel = pow(1.0 - ndotv, 3.2);
+  float fresnel = pow(1.0 - ndotv, 3.0);
   vec3 h = normalize(l + v);
-  // Crisp gleaming specular highlight across the upper metallic arch (Ref 4).
-  float spec = pow(max(dot(n, h), 0.0), 84.0);
+  vec3 reflDir = reflect(-v, n);
 
-  vec3 darkMetal = vec3(0.018, 0.022, 0.030) * (0.35 + 1.05 * ndotl);
-  vec3 glint = mix(vec3(1.0), uStarColor, 0.45) * spec * (1.55 + 0.55 * vHwMeta.x);
-  vec3 rim = mix(uStarColor, uAccentColor, 0.45) * fresnel * (0.48 + 0.35 * uFluxGlow);
-  gl_FragColor = vec4((darkMetal + glint + rim) * fade, fade);
+  // Subtle cosmic nebula environment reflection so backlit dark gunmetal chamfers always read volumetrically.
+  vec4 envTex = texture(tNoise, reflDir * 0.50 + vec3(uSalt * 0.37, 0.14, -uSalt * 0.29));
+  vec3 nebA, nebB;
+  nebulaDualPalette(uStarHeat, uSlopeBias, nebA, nebB);
+  vec3 envNeb = mix(nebA, nebB, smoothstep(0.26, 0.74, envTex.g)) * (0.55 + 1.15 * envTex.r);
+
+  float isNeon = smoothstep(0.75, 0.90, vChannelMask);
+  float isInnerMetal = smoothstep(0.25, 0.45, vChannelMask) * (1.0 - isNeon);
+  float isShell = clamp(1.0 - isNeon - isInnerMetal, 0.0, 1.0);
+
+  // 1) Dark beveled metallic shell / edge brackets.
+  float specShell = pow(max(dot(n, h), 0.0), 72.0);
+  float sunReflShell = pow(max(dot(reflDir, l), 0.0), 18.0);
+  vec3 shellCol = vec3(0.022, 0.026, 0.036) * (0.48 + 0.95 * ndotl)
+    + envNeb * (0.28 + 0.55 * fresnel)
+    + mix(vec3(1.0), uStarColor, 0.48) * (specShell * 1.45 + sunReflShell * 0.30)
+    + mix(uStarColor, uAccentColor, 0.45) * fresnel * (0.42 + 0.28 * uFluxGlow);
+
+  // 2) Polished curved inner barrel reflecting bright golden/thermal solar light + nebula sheen.
+  float sunReflBroad = pow(max(dot(reflDir, l), 0.0), 8.0);
+  float sunReflMed   = pow(max(dot(reflDir, l), 0.0), 32.0);
+  float sunReflSharp = pow(max(dot(reflDir, l), 0.0), 110.0);
+  float wrapSun = clamp(dot(n, l) * 0.65 + 0.35, 0.0, 1.0);
+  vec3 hotSolar = mix(uStarColor, starHotPalette(uStarHeat), 0.52);
+  vec3 innerMetalCol = vec3(0.032, 0.038, 0.050) * (0.55 + 0.85 * wrapSun)
+    + envNeb * (0.48 + 0.85 * fresnel)
+    + uStarColor * (sunReflBroad * 0.85 + wrapSun * 0.24)
+    + hotSolar * (sunReflMed * 1.45 + sunReflSharp * 2.10)
+    + uAccentColor * (0.18 + 0.22 * uFluxGlow);
+
+  // 3) Crisp inner HDR neon accent band.
+  vec3 neonCol = mix(uAccentColor, starHotPalette(uStarHeat), 0.38) * (1.35 + 1.15 * uFluxGlow);
+
+  vec3 col = shellCol * isShell + innerMetalCol * isInnerMetal + neonCol * isNeon;
+  gl_FragColor = vec4(col * fade, fade);
 }
 `;
 
 // ---------------------------------------------------------------------------
-// G3 — Heavy 48-Segment Monumental Mega-Ring Portals + Climax Plasma Lightning (Refs 5, 7)
+// G3 — Heavy 48-Segment Volumetric Mega-Ring Portals + Dual Neon Strips + Solar Inner Reflection
+// Multi-zone aChannelMask:
+//   0.0 = dark stepped titanium shell & beveled front face (with subtle nebula + bounce fill)
+//   0.5 = wide polished curved inner metallic barrel reflecting intense sunlight
+//   1.0 = dual HDR neon strips framing inner front & rear chamfers (+ climax plasma lightning)
 // Writes alpha = 1.0 so mega-rings slice crepuscular god-rays cleanly!
 // ---------------------------------------------------------------------------
 export const RING_VERT = /* glsl */ `
@@ -620,14 +665,18 @@ void main() {
 
 export const RING_FRAG = /* glsl */ `
 precision highp float;
+precision highp sampler3D;
 ${SOLAR_PALETTE_GLSL}
 
+uniform sampler3D tNoise;
 uniform float uTime;
+uniform float uSalt;
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
 uniform vec3 uAccentColor;
 uniform float uStarHeat;
+uniform float uSlopeBias;
 uniform float uFluxGlow;
 uniform float uRingAccent;
 uniform vec2 uFadeRange;
@@ -664,45 +713,72 @@ void main() {
   float ndotv = max(dot(n, v), 0.0);
   float fresnel = pow(1.0 - ndotv, 3.0);
   vec3 h = normalize(l + v);
-  float spec = pow(max(dot(n, h), 0.0), 44.0);
+  vec3 reflDir = reflect(-v, n);
+  float spec = pow(max(dot(n, h), 0.0), 48.0);
 
-  // Heavy paneled dark industrial titanium shell (Refs 5 & 7 — zero stubby pegs!).
+  // Analytical cosmic nebula reflection so both dark shell bevels and polished inner barrel stay alive in backlight.
+  vec4 envTex = texture(tNoise, reflDir * 0.48 + vec3(uSalt * 0.37, 0.12, -uSalt * 0.29));
+  vec3 nebA, nebB;
+  nebulaDualPalette(uStarHeat, uSlopeBias, nebA, nebB);
+  vec3 envNeb = mix(nebA, nebB, smoothstep(0.28, 0.72, envTex.g)) * (0.55 + 1.25 * envTex.r);
+
+  // Heavy paneled dark industrial titanium shell with circumferential seams & subtle radial ribs.
   float ang = atan(vLocalPos.y, vLocalPos.x);
   float panelPhase = fract((ang / 6.2831853 + 0.5) * 16.0);
   float panelSeam = smoothstep(0.0, 0.04, panelPhase) * smoothstep(1.0, 0.96, panelPhase);
-  float ribBand = 0.86 + 0.14 * sin(ang * 32.0 + vRingMeta.y * 6.28318);
-  float rNorm = clamp((length(vLocalPos.xy) - 10.5) / 3.3, 0.0, 1.0);
-  float recessAo = (0.42 + 0.58 * rNorm) * (0.72 + 0.28 * panelSeam);
+  float ribBand = 0.84 + 0.16 * sin(ang * 32.0 + vRingMeta.y * 6.28318);
+  float rNorm = clamp((length(vLocalPos.xy) - 10.5) / 3.5, 0.0, 1.0);
+  float recessAo = (0.48 + 0.52 * rNorm) * (0.74 + 0.26 * panelSeam);
 
-  // Subtle warm inner bounce on dark beveled faces near the glowing inner lining (Ref 7).
-  float innerBounce = exp(-rNorm * 6.0) * (0.22 + 0.30 * uFluxGlow);
-  vec3 shell = vec3(0.011, 0.014, 0.020) * recessAo * (0.24 + 0.72 * ndotl)
-             + uStarColor * (0.38 * spec * ribBand + 0.20 * fresnel)
-             + uAccentColor * innerBounce;
+  // Zone masks from multi-zone lathe geometry: 0.0 = outer shell, 0.5 = sunlit inner metallic barrel, 1.0 = dual neon strips.
+  float isNeon = smoothstep(0.75, 0.90, vChannelMask);
+  float isInnerBarrel = smoothstep(0.25, 0.45, vChannelMask) * (1.0 - isNeon);
+  float isShell = clamp(1.0 - isNeon - isInnerBarrel, 0.0, 1.0);
 
-  // Wide glowing inner lining (Ref 7 golden band) + climax crackling white-gold plasma lightning arcs (Ref 5!).
-  float climaxPlasma = clamp(vRingMeta.x, 0.0, 1.0);
-  float zNorm = clamp(vLocalPos.z / 1.15, -1.0, 1.0);
-  float baseLining = smoothstep(0.95, 0.22, abs(zNorm));
+  // 1) Dark beveled titanium shell: readable volumetric gunmetal with chamfer speculars, nebula sheen & warm inner neon bounce.
+  float sunReflBevel = pow(max(dot(reflDir, l), 0.0), 16.0);
+  float innerBounce = exp(-rNorm * 4.5) * (0.36 + 0.42 * uFluxGlow);
+  float outerRimAccent = smoothstep(0.92, 0.99, rNorm) * (0.14 + 0.16 * uFluxGlow);
+  vec3 shell = vec3(0.018, 0.022, 0.032) * recessAo * (0.45 + 0.85 * ndotl)
+             + envNeb * (0.28 + 0.65 * fresnel) * recessAo
+             + uStarColor * (0.52 * spec * ribBand + 0.34 * sunReflBevel * ribBand + 0.28 * fresnel)
+             + uAccentColor * (innerBounce + outerRimAccent);
 
   // Procedural jagged high-voltage lightning arc dancing along inner circumference in climaxes.
+  float climaxPlasma = clamp(vRingMeta.x, 0.0, 1.0);
+  float zNorm = clamp(vLocalPos.z / 1.55, -1.0, 1.0);
   float arcCoord = ang * 8.5 + vRingMeta.y * 19.0;
   float jag1 = noise1D(arcCoord + uTime * 11.0) - 0.5;
   float jag2 = (noise1D(arcCoord * 2.9 - uTime * 18.0) - 0.5) * 0.52;
-  float arcCenter = (jag1 + jag2) * 1.18;
+  float arcCenter = (jag1 + jag2) * 1.10;
   float boltA = exp(-abs(zNorm - arcCenter) * 16.0);
   float boltB = exp(-abs(zNorm + arcCenter * 0.78) * 20.0);
   float hotspots = pow(noise1D(ang * 5.0 + uTime * 7.5 + vRingMeta.y * 31.0), 3.4);
-  float lightning = (boltA * 1.2 + boltB * 0.8 + hotspots * 1.9) * climaxPlasma;
+  float lightning = (boltA * 1.15 + boltB * 0.75 + hotspots * 1.7) * climaxPlasma;
 
-  float steadyPower = (1.10 + 1.35 * uFluxGlow + 0.45 * uRingAccent) * baseLining;
-  vec3 liningCol = mix(uAccentColor, starHotPalette(uStarHeat), 0.35) * steadyPower
-                 + vec3(1.0, 0.94, 0.72) * lightning * (3.2 + 2.0 * uRingAccent);
+  // 2) Wide polished curved inner metallic barrel catching sweeping solar reflection (key visual landmark!).
+  float sunReflBroad = pow(max(dot(reflDir, l), 0.0), 6.5);
+  float sunReflMed   = pow(max(dot(reflDir, l), 0.0), 26.0);
+  float sunReflSharp = pow(max(dot(reflDir, l), 0.0), 96.0);
+  float wrapSun = clamp(dot(n, l) * 0.65 + 0.35, 0.0, 1.0);
+  float barrelBrush = 0.88 + 0.12 * sin(vLocalPos.z * 26.0 + ang * 16.0);
+  float edgeSpill = smoothstep(0.45, 0.98, abs(vLocalPos.z) / 1.22);
+  vec3 hotSolar = mix(uStarColor, starHotPalette(uStarHeat), 0.55);
+  vec3 innerBarrel = vec3(0.024, 0.028, 0.038) * recessAo * (0.50 + 0.85 * wrapSun)
+                   + envNeb * (0.52 + 0.95 * fresnel) * barrelBrush
+                   + uStarColor * (sunReflBroad * 1.05 + wrapSun * 0.30) * barrelBrush
+                   + hotSolar * (sunReflMed * 1.65 + sunReflSharp * 2.45) * barrelBrush
+                   + mix(uAccentColor, hotSolar, 0.30) * edgeSpill * (0.45 + 0.55 * uFluxGlow)
+                   + vec3(1.0, 0.94, 0.72) * lightning * (2.6 + 1.6 * uRingAccent);
 
-  float isGroove = step(0.5, vChannelMask);
-  vec3 col = mix(shell, liningCol, isGroove);
-  // Subtle plasma spill onto adjacent bevel rim during high-energy climaxes.
-  col += vec3(1.0, 0.88, 0.55) * lightning * exp(-rNorm * 9.0) * (1.0 - isGroove) * 0.95;
+  // 3) Dual HDR neon accent strips framing both sides of the inner barrel (readable near & far!).
+  float neonPower = 1.45 + 1.25 * uFluxGlow + 0.55 * uRingAccent;
+  vec3 neonStrip = mix(uAccentColor, starHotPalette(uStarHeat), 0.42) * neonPower
+                 + vec3(1.0, 0.95, 0.78) * lightning * (2.2 + 1.4 * uRingAccent);
+
+  vec3 col = shell * isShell + innerBarrel * isInnerBarrel + neonStrip * isNeon;
+  // Subtle plasma & neon spill onto adjacent front bevel during high-energy climaxes.
+  col += vec3(1.0, 0.88, 0.55) * lightning * exp(-rNorm * 8.0) * isShell * 0.85;
   gl_FragColor = vec4(col * distFade, distFade);
 }
 `;
@@ -821,23 +897,39 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// G8b — 3D-Parallax Volumetric Nebula Canyon Pillars (Ref 6: "Pillars of Creation")
-// CustomBlending: normal RGB alpha, destination alpha untouched (never carves boxy god-ray masks).
+// G8b — 1/2-Res 3D Volumetric Raymarched Close Nebula Clouds (Closed BackSide Ellipsoids)
+// Intersects camera ray against each local unit ellipsoid [max(0.25, tNear), min(tFar, sceneDepth)]
+// reading the resolved DepthTexture, and marches 8 IGN-jittered Beer-Lambert steps in world-anchored tNoise 64³.
+// Never looks paper-thin from any angle and never vanishes when approaching or flying through the mist!
 // ---------------------------------------------------------------------------
 export const CANYON_PILLAR_VERT = /* glsl */ `
 attribute vec4 aPillarMeta;
 
-varying vec2 vUv;
+uniform vec3 uCamPos;
+
 varying vec3 vWorldPos;
-varying vec3 vWorldNormal;
+varying vec3 vLocalPos;
+varying vec3 vLocalCam;
 varying vec4 vPillarMeta;
 
 void main() {
-  vUv = uv;
+  vLocalPos = position;
   vPillarMeta = aPillarMeta;
+
+  // Analytically invert strictly orthogonal scaled instanceMatrix columns [sx*e0, sy*e1, sz*e2, center].
+  vec3 c0 = instanceMatrix[0].xyz;
+  vec3 c1 = instanceMatrix[1].xyz;
+  vec3 c2 = instanceMatrix[2].xyz;
+  vec3 center = instanceMatrix[3].xyz;
+  vec3 camRel = uCamPos - center;
+  vLocalCam = vec3(
+    dot(camRel, c0) / max(dot(c0, c0), 1e-4),
+    dot(camRel, c1) / max(dot(c1, c1), 1e-4),
+    dot(camRel, c2) / max(dot(c2, c2), 1e-4)
+  );
+
   vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
   vWorldPos = wp.xyz;
-  vWorldNormal = normalize(mat3(modelMatrix) * (mat3(instanceMatrix) * normal));
   gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
@@ -845,67 +937,140 @@ void main() {
 export const CANYON_PILLAR_FRAG = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
+${IGN_GLSL}
 
 uniform sampler3D tNoise;
+uniform sampler2D tDepth;
 uniform float uTime;
 uniform vec3 uCamPos;
+uniform vec3 uCamFwd;
+uniform float uCamNear;
+uniform float uCamFar;
+uniform vec2 uInvRes;
+uniform vec2 uSceneTexel;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
 uniform float uStarHeat;
 uniform vec2 uFadeRange;
 
-varying vec2 vUv;
 varying vec3 vWorldPos;
-varying vec3 vWorldNormal;
+varying vec3 vLocalPos;
+varying vec3 vLocalCam;
 varying vec4 vPillarMeta;
 
+float linearViewZ(float d, float nearP, float farP) {
+  float ndc = d * 2.0 - 1.0;
+  return (2.0 * nearP * farP) / max(farP + nearP - ndc * (farP - nearP), 1e-4);
+}
+
 void main() {
-  float dist = length(vWorldPos - uCamPos);
-  float distFade = smoothstep(55.0, 140.0, dist) * smoothstep(uFadeRange.y * 1.1, uFadeRange.x * 0.85, dist);
-  if (distFade < 0.01) discard;
+  vec3 toBack = vWorldPos - uCamPos;
+  float distToBack = length(toBack);
+  if (distToBack < 0.2) discard;
+  vec3 worldRay = toBack / distToBack;
 
-  // Soft edge-on fade so 3D cloud cards never show flat planes at oblique look angles.
-  vec3 viewDir = normalize(uCamPos - vWorldPos);
-  float angleFade = smoothstep(0.12, 0.55, abs(dot(normalize(vWorldNormal), viewDir)));
-  if (angleFade < 0.01) discard;
+  // Ray in local ellipsoid coordinates parameterized directly by world-space distance t (meters).
+  vec3 ro = vLocalCam;
+  vec3 rd = (vLocalPos - vLocalCam) / distToBack;
 
-  // Tapered vertical pillar silhouette mask (wider base, wispy eroded top).
-  vec2 centered = vUv * 2.0 - 1.0;
-  float xTaper = abs(centered.x) / mix(0.88, 0.52, vUv.y);
-  float envMask = smoothstep(1.0, 0.25, xTaper) * smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.72, vUv.y);
-  if (envMask < 0.01) discard;
+  // Analytic ray vs. unit sphere (exact 3D ellipsoid in world space, zero box-corner artifacts).
+  float a = dot(rd, rd);
+  float b = dot(ro, rd);
+  float c = dot(ro, ro) - 1.0;
+  float disc = b * b - a * c;
+  if (disc <= 0.0) discard;
 
-  // 2-tap directional scattering toward the Star for dark dust cores + blazing ionized edges (Ref 6).
-  vec3 sampleP = vec3(vUv.x * 1.15 * vPillarMeta.w + vPillarMeta.z * 3.7, vUv.y * 1.65 - uTime * 0.008, vPillarMeta.z * 5.3);
-  vec4 n0 = texture(tNoise, sampleP);
-  vec4 nDetail = texture(tNoise, sampleP * 2.2 + (n0.rgb - 0.5) * 0.28);
-  float density = smoothstep(0.32, 0.82, (n0.r * 0.65 + nDetail.b * 0.35) * envMask * 1.35);
-  if (density < 0.01) discard;
+  float sqrtD = sqrt(disc);
+  float tEnter = (-b - sqrtD) / max(a, 1e-8);
+  float tExit  = (-b + sqrtD) / max(a, 1e-8);
+  if (tExit <= 0.25) discard;
 
-  // Offset toward sun side (inward edge facing corridor center / sun).
-  vec2 sunStep = vec2(-vPillarMeta.w * 0.09, 0.06);
-  float dSun = texture(tNoise, sampleP + vec3(sunStep, 0.0)).r * envMask;
-  float rimLit = clamp((density - dSun * 0.85) * 2.4 + smoothstep(0.35, 0.85, nDetail.g) * 0.35, 0.0, 1.0);
-  float darkCore = smoothstep(0.35, 0.85, density * (0.6 + 0.6 * n0.a));
+  // Clamp entry to near lens so approaching or flying INSIDE the nebula stays completely continuous!
+  float t0 = max(tEnter, 0.25);
 
-  // Rich saturated cosmic dust triad (Ref 6: deep dark dust core + glowing emerald/violet/amber sun-lit rims).
-  vec3 cEmerald = vec3(0.015, 0.24, 0.22);
-  vec3 cViolet  = vec3(0.18, 0.035, 0.28);
-  vec3 cAmber   = vec3(0.30, 0.12, 0.018);
+  // Conservative 2x2 min depth lookup from full-res DepthTexture so spires/rings/track cleanly occlude mist behind them.
+  vec2 screenUv = clamp(gl_FragCoord.xy * uInvRes, vec2(0.001), vec2(0.999));
+  vec2 ho = uSceneTexel * 0.5;
+  float d0 = textureLod(tDepth, clamp(screenUv + vec2(-ho.x, -ho.y), vec2(0.001), vec2(0.999)), 0.0).r;
+  float d1 = textureLod(tDepth, clamp(screenUv + vec2( ho.x, -ho.y), vec2(0.001), vec2(0.999)), 0.0).r;
+  float d2 = textureLod(tDepth, clamp(screenUv + vec2(-ho.x,  ho.y), vec2(0.001), vec2(0.999)), 0.0).r;
+  float d3 = textureLod(tDepth, clamp(screenUv + vec2( ho.x,  ho.y), vec2(0.001), vec2(0.999)), 0.0).r;
+  float rawDepth = min(min(d0, d1), min(d2, d3));
+
+  float cosView = max(dot(worldRay, uCamFwd), 0.05);
+  float sceneDist = rawDepth >= 0.99995 ? 1e5 : (linearViewZ(rawDepth, uCamNear, uCamFar) / cosView);
+  float t1 = min(tExit, sceneDist);
+  if (t1 <= t0 + 0.25) discard;
+
+  // Rich cosmic mist palette harmonized with the 3 thermal regimes (emerald / violet / amber / ember).
+  vec3 cEmerald = vec3(0.03, 0.34, 0.32);
+  vec3 cViolet  = vec3(0.26, 0.06, 0.42);
+  vec3 cAmber   = vec3(0.42, 0.18, 0.035);
   float cm = vPillarMeta.x;
   vec3 cloudHue = cm < 0.5 ? mix(cEmerald, cViolet, cm * 2.0) : mix(cViolet, cAmber, (cm - 0.5) * 2.0);
-  // Harmonize with thermal regime without ever turning chalky white/beige!
   float wBlue = 1.0 - smoothstep(0.18, 0.45, uStarHeat);
   float wRed  = smoothstep(0.64, 0.90, uStarHeat);
-  cloudHue = mix(cloudHue, mix(vec3(0.02, 0.07, 0.24), vec3(0.16, 0.04, 0.26), cm), wBlue * 0.75);
-  cloudHue = mix(cloudHue, mix(vec3(0.24, 0.022, 0.035), vec3(0.32, 0.08, 0.014), cm), wRed * 0.80);
+  cloudHue = mix(cloudHue, mix(vec3(0.04, 0.14, 0.38), vec3(0.24, 0.06, 0.40), cm), wBlue * 0.72);
+  cloudHue = mix(cloudHue, mix(vec3(0.34, 0.035, 0.055), vec3(0.46, 0.12, 0.025), cm), wRed * 0.78);
 
-  vec3 darkBody = vec3(0.005, 0.007, 0.014) + cloudHue * 0.10;
-  vec3 litEdge = cloudHue * (1.25 + 0.65 * uStarColor);
-  vec3 col = mix(litEdge * 0.65, darkBody, clamp(darkCore * 0.88, 0.0, 0.92)) + litEdge * rimLit * 0.48;
+  // Forward scattering toward the Living Star (Henyey-Greenstein-inspired backlit nebula glow).
+  float cosSun = dot(worldRay, normalize(uStarDir));
+  float forwardScatter = 0.45 + 0.85 * pow(max(cosSun * 0.5 + 0.5, 0.0), 3.0);
 
-  float alpha = clamp(density * vPillarMeta.y * distFade * angleFade * 0.68, 0.0, 0.74);
-  gl_FragColor = vec4(col, alpha);
+  const int STEPS = 8;
+  float marchLen = min(t1 - t0, 320.0);
+  float stepLen = marchLen / float(STEPS);
+  float jitter = ign(gl_FragCoord.xy);
+  vec3 seedShift = vec3(vPillarMeta.z * 3.7, -uTime * 0.008, vPillarMeta.z * 5.3);
+  vec3 sunStep = normalize(uStarDir) * 0.095;
+
+  float T = 1.0;
+  vec3 accum = vec3(0.0);
+
+  for (int i = 0; i < STEPS; i++) {
+    float t = t0 + (float(i) + jitter) * stepLen;
+    vec3 lp = ro + rd * t;
+    float r2 = dot(lp, lp);
+    if (r2 >= 1.0) continue;
+
+    // Soft organic 3D ellipsoid falloff (denser lower core, wispy feathered edges).
+    float env = pow(1.0 - r2, 1.35) * mix(1.05, 0.82, clamp(lp.y * 0.5 + 0.5, 0.0, 1.0));
+    float nearSoft = smoothstep(2.0, 14.0, t);
+    float farFade = smoothstep(uFadeRange.y * 1.15, uFadeRange.x * 0.82, t);
+    float mask = env * nearSoft * farFade;
+    if (mask < 0.005) continue;
+
+    // World-anchored 3D noise sampling guarantees genuine 3D parallax from every viewing angle!
+    vec3 wp = uCamPos + worldRay * t;
+    vec3 sampleP = wp * 0.0044 + seedShift;
+    vec4 n0 = textureLod(tNoise, sampleP, 0.0);
+    vec4 n1 = textureLod(tNoise, sampleP * 2.15 + (n0.rgb - 0.5) * 0.30, 0.0);
+    float rawD = n0.r * 0.62 + n1.b * 0.38;
+    float d = smoothstep(0.28, 0.80, rawD * (0.48 + 1.12 * env)) * mask * vPillarMeta.y;
+    if (d < 0.003) continue;
+
+    // 1 directional scattering tap toward the Sun for dark dust depth + glowing ionized mist edges.
+    float dSun = textureLod(tNoise, sampleP + sunStep, 0.0).r;
+    float selfShadow = exp(-max(dSun - 0.28, 0.0) * 2.2);
+    float dustCore = smoothstep(0.38, 0.82, n0.a * 0.65 + n1.a * 0.35);
+
+    vec3 darkDust = vec3(0.006, 0.009, 0.018) + cloudHue * 0.14;
+    vec3 mistLit = cloudHue * (0.85 + 0.65 * selfShadow * forwardScatter)
+                 + uStarColor * (0.28 * selfShadow * forwardScatter * (1.0 - 0.65 * dustCore));
+    vec3 scatter = mix(mistLit, darkDust, dustCore * 0.62);
+
+    float sigma = d * 0.0145;
+    float stepT = exp(-sigma * stepLen);
+    accum += T * scatter * (1.0 - stepT);
+    T *= stepT;
+    if (T < 0.05) break;
+  }
+
+  float rawAlpha = clamp(1.0 - T, 0.0, 1.0);
+  if (rawAlpha < 0.004) discard;
+  float alpha = min(rawAlpha, 0.78);
+  accum *= alpha / rawAlpha;
+  gl_FragColor = vec4(accum, alpha);
 }
 `;
 
@@ -1029,16 +1194,17 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// G5 — Single-Quad Analytical Double-Arch Relativistic Black Hole (Ref 5 — 2 tris!)
-// Renders pitch-black shadow (alpha = 1.0), razor-thin photon ring, Doppler swirling equatorial disk,
-// AND complete upper + lower gravitationally lensed halo arches without raymarching loops!
+// G5 — Celestial Ray-Space Analytical Double-Arch Relativistic Black Hole (2 tris!)
+// Evaluates exact 3D angular tangent coordinates around uBhDir in celestial space (immune to FOV warp
+// and camera lens roll!). Uses CustomBlending (Normal RGB, Zero/One Alpha) so tScene.a stays 0.0.
 // ---------------------------------------------------------------------------
 export const BH_QUAD_VERT = /* glsl */ `
-varying vec2 vUv;
+varying vec3 vWorldDir;
 
 void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorldDir = wp.xyz - cameraPosition;
+  gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
 
@@ -1048,18 +1214,34 @@ precision highp sampler3D;
 
 uniform sampler3D tNoise;
 uniform float uTime;
+uniform vec3 uBhDir;
+uniform vec3 uBhRight;
+uniform vec3 uBhUp;
+uniform float uBhShadowRad;
 uniform vec3 uStarColor;
 uniform vec3 uAccentColor;
 uniform float uDiskEnergy;
 uniform float uVisibility;
 
-varying vec2 vUv;
+varying vec3 vWorldDir;
 
 void main() {
   if (uVisibility < 0.01) discard;
 
-  // Map quad [-3.8..+3.8] rotated cleanly (-19 deg tilt like Ref 5).
-  vec2 p = (vUv * 2.0 - 1.0) * 3.8;
+  vec3 dir = normalize(vWorldDir);
+  float cosA = dot(dir, uBhDir);
+  if (cosA <= 0.0) discard;
+
+  // Exact 3D celestial angular coordinates anchored to uBhDir (length(p) == 1.0 at event horizon).
+  float px = dot(dir, uBhRight);
+  float py = dot(dir, uBhUp);
+  float sinA = length(vec2(px, py));
+  float angle = atan(sinA, cosA);
+  float rNorm = angle / max(uBhShadowRad, 1e-4);
+  if (rNorm > 3.75) discard;
+
+  vec2 p = (sinA > 1e-5 ? (vec2(px, py) / sinA) : vec2(0.0)) * rNorm;
+  // Artistic celestial tilt (-19 deg) fixed in deep space, never spinning with camera lens roll.
   float tilt = -0.34;
   float ct = cos(tilt), st = sin(tilt);
   vec2 pr = vec2(p.x * ct - p.y * st, p.x * st + p.y * ct);

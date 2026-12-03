@@ -19,7 +19,7 @@ export const SOLAR_LOOM_SPEED = {
 export const SOLAR_LOOM_FOV = {
   min: 62,
   neutral: 70,
-  max: 88,
+  max: 118,
 } as const;
 
 const PATH_RATE_HZ = 50;
@@ -541,30 +541,77 @@ export function createSolarLoomPath(timeline: Timeline, worldSeed: Seed): TrackP
     uz[i] = uzv / ul;
   }
 
-  // 4. Dynamic vertical FOV table (R4 + R13), strictly clamped [62°, 88°].
-  const rawFov = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    const t = i * dt;
-    if (analysis.isSilent) {
-      rawFov[i] = SOLAR_LOOM_FOV.neutral;
-    } else {
+  // 4. Dynamic vertical FOV table (R4 + R13): continuous multi-factor wave responding smoothly to
+  //    log-speed, continuous pitch descent/climb, musical intensity, and short-term energy micro-waves.
+  //    Uses an asymptotic tanh transfer (no hard plateau clamping, no binary climax step) + asymmetric
+  //    wave smoothing + zero-lag C² blur, strictly bounded inside [SOLAR_LOOM_FOV.min, SOLAR_LOOM_FOV.max].
+  const fovTable = new Float64Array(n);
+  if (analysis.isSilent) {
+    fovTable.fill(SOLAR_LOOM_FOV.neutral);
+  } else {
+    const rawEnergy50 = new Float64Array(n);
+    const energyTrack = timeline.data.tracks.energy;
+    for (let i = 0; i < n; i++) {
+      rawEnergy50[i] = sampleCurve(energyTrack, analysis.rate, i * dt);
+    }
+    const shortEnergy = blur2(rawEnergy50, 0.55, PATH_RATE_HZ);
+
+    const fovCenter = 0.5 * (SOLAR_LOOM_FOV.min + SOLAR_LOOM_FOV.max); // 90°
+    const fovHalfSpan = 0.5 * (SOLAR_LOOM_FOV.max - SOLAR_LOOM_FOV.min); // 28°
+    const waveTarget = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const t = i * dt;
+      const uSpeed = clamp(
+        (Math.log(Math.max(speed[i]!, SOLAR_LOOM_SPEED.minMs)) - lnMin) / Math.max(1e-6, lnMax - lnMin),
+        0,
+        1,
+      );
+      const dive = clamp(-pitch[i]! / (20 * DEG), 0, 1.15);
+      const climb = clamp(pitch[i]! / (20 * DEG), 0, 1.0);
+      const uDive = dive - 0.30 * climb;
       const sec = sampleCurve(analysis.section, analysis.rate, t);
       const val = sampleCurve(analysis.valley, analysis.rate, t);
       const bui = sampleCurve(analysis.buildup, analysis.rate, t);
-      const inClimax = analysis.climaxSpans.some((s) => t >= s.t0 && t <= s.t1) ? 1 : 0;
-      const baseFov = clamp(
-        SOLAR_LOOM_FOV.neutral - 8 * val + 8 * bui + 18 * inClimax * sec,
-        SOLAR_LOOM_FOV.min,
-        SOLAR_LOOM_FOV.max,
-      );
-      const epiU = smoothstep(0, EPILOGUE_S, t - musicEndS);
+      const climaxW = sampleCurve(analysis.climaxWeight, analysis.rate, t);
+      const eWave = clamp(shortEnergy[i]!, 0, 1);
+
+      const drive =
+        0.52 * uSpeed +
+        0.26 * uDive +
+        0.18 * sec +
+        0.12 * bui +
+        0.16 * climaxW +
+        0.10 * eWave -
+        0.18 * val;
+      // C∞ smooth asymptotic wave: ~64°–70° in calm valleys, ~80°–94° cruise/buildup, ~104°–115° fast dives/climax.
+      const baseFov = fovCenter + fovHalfSpan * Math.tanh(1.95 * drive - 1.12);
       const calmU = analysis.isCalmEnding ? smoothstep(Math.max(0, musicEndS - 4.0), musicEndS, t) : 0;
-      rawFov[i] = lerp(lerp(baseFov, SOLAR_LOOM_FOV.neutral, calmU), SOLAR_LOOM_FOV.neutral, epiU);
+      waveTarget[i] = lerp(baseFov, SOLAR_LOOM_FOV.neutral, calmU);
     }
-  }
-  const fovTable = analysis.isSilent ? rawFov : blur2(rawFov, 1.2, PATH_RATE_HZ);
-  for (let i = 0; i < n; i++) {
-    fovTable[i] = clamp(fovTable[i]!, SOLAR_LOOM_FOV.min, SOLAR_LOOM_FOV.max);
+
+    // Asymmetric wave envelope (opens smoothly on acceleration/dive, recedes gracefully like a wave).
+    const alphaOpen = 1 - Math.exp(-dt / 0.40);
+    const alphaClose = 1 - Math.exp(-dt / 0.85);
+    const waved = new Float64Array(n);
+    waved[0] = waveTarget[0]!;
+    for (let i = 1; i < n; i++) {
+      const prev = waved[i - 1]!;
+      const target = waveTarget[i]!;
+      const alpha = target >= prev ? alphaOpen : alphaClose;
+      waved[i] = prev + (target - prev) * alpha;
+    }
+
+    // Smooth epilogue return to neutral finished ahead of the C² blur radius so t = musicEndS + EPILOGUE_S lands cleanly on neutral.
+    for (let i = 0; i < n; i++) {
+      const t = i * dt;
+      const epiU = smoothstep(0, Math.max(0.5, EPILOGUE_S - 0.85), t - musicEndS);
+      waved[i] = lerp(waved[i]!, SOLAR_LOOM_FOV.neutral, epiU);
+    }
+
+    const smoothedFov = blur2(waved, 0.40, PATH_RATE_HZ);
+    for (let i = 0; i < n; i++) {
+      fovTable[i] = clamp(smoothedFov[i]!, SOLAR_LOOM_FOV.min, SOLAR_LOOM_FOV.max);
+    }
   }
 
   const lastT = (n - 1) * dt;

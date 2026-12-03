@@ -1,14 +1,18 @@
-// The Solar Loom v2: 5-stage modest-GPU HDR post-processing pipeline (SolarPost) for Three.js 0.187.0.
+// The Solar Loom v3: multi-stage modest-GPU HDR post-processing pipeline (SolarPost) for Three.js 0.187.0.
 // Stages:
-//   1. Adaptive MSAA HDR sceneTarget (HalfFloatType with automatic fallback to UnsignedByteType; 4x desktop, 0x high-DPR mobile)
-//      Convention: sky dome & star core write alpha = 0.0 (open sky/emitter); solid occluders write alpha = 1.0.
-//   2. 1/4-res Real-Occlusion Crepuscular Sunbeams (24-step IGN radial march reading 1 - tScene.a — zero foreground bleed!)
-//   3. 4-level Selective Dual-Stage Bloom mip chain (1/2 -> 1/4 -> 1/8 -> 1/16 -> 1/8 -> 1/4 -> 1/2)
-//   4. Final Composite (viewport-safe Schwarzschild Kerr lens + occluded shafts + bloom + subtle anamorphic flare + ACES + vignette + IGN dither)
+//   1. Adaptive MSAA HDR sceneTarget with resolved DepthTexture (HalfFloatType -> UnsignedByteType fallback;
+//      4x desktop, 0x high-DPR mobile):
+//      1a. Celestial Pass (celestialScene + celestialCamera with attenuated periodic roll: G8 sky, G1 ray-sphere Sun,
+//          G5 celestial Black Hole; writes alpha = 0.0).
+//      1b. clearDepth() + Main World Pass (worldScene + main camera: G2..G7 solid & glass geometry).
+//   2. 1/2-res Volumetric Close Nebula Pass (G8b raymarched 3D volumes reading resolved DepthTexture).
+//   3. 1/4-res Real-Occlusion Crepuscular Sunbeams (24-step IGN radial march reading 1 - tScene.a; uSunUv from celestialCamera).
+//   4. 4-level Selective Dual-Stage Bloom mip chain (1/2 -> 1/4 -> 1/8 -> 1/16 -> 1/8 -> 1/4 -> 1/2).
+//   5. Final Composite (foreground-masked Schwarzschild Kerr lens + 3D close nebula + occluded shafts + bloom + flare + ACES + IGN).
 // Zero per-frame allocations; 100% stateless; full GPU resource disposal.
 import * as THREE from 'three';
 import { IGN_GLSL } from './shaders.ts';
-import type { SolarPostAdapter } from './scene.ts';
+import type { SolarPostAdapter, SolarPostFrame } from './scene.ts';
 
 const BLOOM_LEVELS = 4;
 
@@ -142,6 +146,7 @@ precision highp float;
 ${IGN_GLSL}
 
 uniform sampler2D tScene;
+uniform sampler2D tNebula;
 uniform sampler2D tShafts;
 uniform sampler2D tBloom;
 uniform vec4 uBHScreen; // (uv.x, uv.y, apparentRadiusUv, strength)
@@ -149,6 +154,7 @@ uniform vec2 uSunUv;
 uniform vec3 uStarColor;
 uniform float uSunInFront;
 uniform float uFlareStrength;
+uniform float uHasNebula;
 uniform float uAspect;
 uniform float uShaftStrength;
 uniform float uBloomStrength;
@@ -161,27 +167,43 @@ vec3 acesTonemap(vec3 x) {
 }
 
 void main() {
-  vec2 sampleUv = vUv;
+  vec4 baseScene = texture(tScene, vUv);
+  vec2 bgUv = vUv;
+  vec3 col = baseScene.rgb;
 
-  // Conditional viewport-safe Schwarzschild gravitational lensing around G5 Relativistic Black Hole.
+  // Foreground-masked Schwarzschild gravitational lensing around G5 Relativistic Black Hole:
+  // Only warps open celestial background (tScene.a == 0) and never pulls pixels from foreground asteroids/rings!
   if (uBHScreen.w > 0.001) {
-    vec2 diff = (vUv - uBHScreen.xy) * vec2(uAspect, 1.0);
-    float dist = length(diff);
-    float r = max(uBHScreen.z, 0.015);
-    float outerEnv = smoothstep(2.6 * r, 1.05 * r, dist);
-    float innerEnv = smoothstep(0.45 * r, 1.05 * r, dist);
-    float edgeSafe = smoothstep(0.0, 0.06, vUv.x) * smoothstep(1.0, 0.94, vUv.x)
-                   * smoothstep(0.0, 0.06, vUv.y) * smoothstep(1.0, 0.94, vUv.y);
-    float deflect = min(0.048, (r * r / max(dist, r * 0.5)) * 0.42) * outerEnv * innerEnv * edgeSafe * uBHScreen.w;
-    if (dist > 1e-4 && deflect > 1e-5) {
-      vec2 dirUv = (diff / dist) / vec2(uAspect, 1.0);
-      sampleUv = clamp(vUv - dirUv * deflect, vec2(0.001), vec2(0.999));
+    float dstBgMask = smoothstep(0.18, 0.0, clamp(baseScene.a, 0.0, 1.0));
+    if (dstBgMask > 0.001) {
+      vec2 diff = (vUv - uBHScreen.xy) * vec2(uAspect, 1.0);
+      float dist = length(diff);
+      float r = max(uBHScreen.z, 0.015);
+      float outerEnv = smoothstep(2.6 * r, 1.05 * r, dist);
+      float innerEnv = smoothstep(0.45 * r, 1.05 * r, dist);
+      float edgeSafe = smoothstep(0.0, 0.06, vUv.x) * smoothstep(1.0, 0.94, vUv.x)
+                     * smoothstep(0.0, 0.06, vUv.y) * smoothstep(1.0, 0.94, vUv.y);
+      float deflect = min(0.048, (r * r / max(dist, r * 0.5)) * 0.42) * outerEnv * innerEnv * edgeSafe * uBHScreen.w * dstBgMask;
+      if (dist > 1e-4 && deflect > 1e-5) {
+        vec2 dirUv = (diff / dist) / vec2(uAspect, 1.0);
+        vec2 candidateUv = clamp(vUv - dirUv * deflect, vec2(0.001), vec2(0.999));
+        vec4 lensedScene = texture(tScene, candidateUv);
+        float srcBgMask = smoothstep(0.18, 0.0, clamp(lensedScene.a, 0.0, 1.0));
+        float lensMix = dstBgMask * srcBgMask;
+        col = mix(baseScene.rgb, lensedScene.rgb, lensMix);
+        bgUv = mix(vUv, candidateUv, lensMix);
+      }
     }
   }
 
-  vec3 col = texture(tScene, sampleUv).rgb;
-  col += texture(tShafts, sampleUv).rgb * uShaftStrength;
-  col += texture(tBloom, sampleUv).rgb * uBloomStrength;
+  // Composite 1/2-res 3D volumetric close nebula (premultiplied scattered light + absorption alpha) at unlensed vUv.
+  if (uHasNebula > 0.5) {
+    vec4 neb = texture(tNebula, vUv);
+    col = col * clamp(1.0 - neb.a, 0.0, 1.0) + neb.rgb;
+  }
+
+  col += texture(tShafts, bgUv).rgb * uShaftStrength;
+  col += texture(tBloom, vUv).rgb * uBloomStrength;
 
   // Subtle horizontal anamorphic solar flare in calm/canyon passages (Refs 3 & 6), occluded if star center is blocked.
   if (uSunInFront > 0.01 && uFlareStrength > 0.005) {
@@ -228,6 +250,7 @@ export class SolarPost implements SolarPostAdapter {
 
   private type: THREE.TextureDataType = THREE.HalfFloatType;
   private sceneTarget: THREE.WebGLRenderTarget | null = null;
+  private readonly nebulaTarget: THREE.WebGLRenderTarget;
   private readonly shaftTarget: THREE.WebGLRenderTarget;
   private readonly down: THREE.WebGLRenderTarget[] = [];
   private readonly up: THREE.WebGLRenderTarget[] = [];
@@ -240,6 +263,8 @@ export class SolarPost implements SolarPostAdapter {
   private readonly size = new THREE.Vector2();
   private readonly sunPoint = new THREE.Vector3();
   private readonly camFwd = new THREE.Vector3();
+  private readonly worldCamFwd = new THREE.Vector3();
+  private readonly savedClearColor = new THREE.Color();
   private width = 0;
   private height = 0;
   private isLowPrecisionFallback = false;
@@ -251,6 +276,7 @@ export class SolarPost implements SolarPostAdapter {
     this.quad.frustumCulled = false;
     this.quadScene.add(this.quad);
 
+    this.nebulaTarget = makeTarget(this.type);
     this.shaftTarget = makeTarget(this.type);
     for (let i = 0; i < BLOOM_LEVELS; i++) {
       this.down.push(makeTarget(this.type));
@@ -292,6 +318,7 @@ export class SolarPost implements SolarPostAdapter {
 
     this.finalMat = pass(FINAL_FRAG, {
       tScene: { value: null },
+      tNebula: { value: this.nebulaTarget.texture },
       tShafts: { value: this.shaftTarget.texture },
       tBloom: { value: this.up[0]!.texture },
       uBHScreen: { value: new THREE.Vector4(0.5, 0.5, 0, 0) },
@@ -299,6 +326,7 @@ export class SolarPost implements SolarPostAdapter {
       uStarColor: { value: new THREE.Color(1, 1, 1) },
       uSunInFront: { value: 1 },
       uFlareStrength: { value: 0.4 },
+      uHasNebula: { value: 0 },
       uAspect: { value: 1 },
       uShaftStrength: { value: 0.44 },
       uBloomStrength: { value: 0.28 },
@@ -320,18 +348,31 @@ export class SolarPost implements SolarPostAdapter {
       if (!ext.has('EXT_color_buffer_float') && !ext.has('EXT_color_buffer_half_float')) {
         this.type = THREE.UnsignedByteType;
         this.isLowPrecisionFallback = true;
-        for (const rt of [this.shaftTarget, ...this.down, ...this.up]) {
+        for (const rt of [this.nebulaTarget, this.shaftTarget, ...this.down, ...this.up]) {
           rt.texture.type = this.type;
         }
         this.finalMat.uniforms.uExposure!.value = 1.18;
         this.finalMat.uniforms.uBloomStrength!.value = 0.22;
       }
       // Adaptive MSAA: 4x on standard-DPR desktop; 0x on high-DPR mobile to keep 60 FPS smooth.
+      // Attach DepthTexture (UnsignedIntType -> DEPTH_COMPONENT24 matching MSAA depth renderbuffer) with
+      // resolveDepthBuffer + storeMultisampledDepthBuffer for WebGL2 MSAA depth resolve in Three.js 0.187.0.
       const samples = renderer.getPixelRatio() <= 1.25 ? 4 : 0;
-      this.sceneTarget = makeTarget(this.type, { depthBuffer: true, samples });
+      const depthTexture = new THREE.DepthTexture(w, h, THREE.UnsignedIntType);
+      depthTexture.format = THREE.DepthFormat;
+      depthTexture.minFilter = THREE.NearestFilter;
+      depthTexture.magFilter = THREE.NearestFilter;
+      this.sceneTarget = makeTarget(this.type, {
+        depthBuffer: true,
+        samples,
+        depthTexture,
+        resolveDepthBuffer: true,
+        storeMultisampledDepthBuffer: true,
+      });
     }
 
     this.sceneTarget.setSize(w, h);
+    this.nebulaTarget.setSize(Math.max(1, Math.ceil(w / 2)), Math.max(1, Math.ceil(h / 2)));
     this.shaftTarget.setSize(Math.max(1, Math.ceil(w / 4)), Math.max(1, Math.ceil(h / 4)));
     for (let i = 0; i < BLOOM_LEVELS; i++) {
       const div = 2 ** (i + 1);
@@ -356,33 +397,59 @@ export class SolarPost implements SolarPostAdapter {
 
   render(
     renderer: THREE.WebGLRenderer,
-    scene: THREE.Scene,
+    worldScene: THREE.Scene,
     camera: THREE.PerspectiveCamera,
-    frame: {
-      starDir: THREE.Vector3;
-      starColor: THREE.Color;
-      starHeat: number;
-      coronaPulse: number;
-      buildup: number;
-      flareStrength: number;
-      bhScreen: THREE.Vector4;
-      time: number;
-    },
+    frame: SolarPostFrame,
   ): void {
     this.resize(renderer);
     const previous = renderer.getRenderTarget();
 
-    // Stage 1: Celestial + Main World Pass into adaptive MSAA HDR sceneTarget.
-    // Sky dome & star write alpha = 0.0; opaque geometry writes alpha = 1.0 for real shaft occlusion.
+    // Stage 1a: Celestial Pass (G8 sky + G1 ray-sphere Sun + G5 celestial Black Hole) using celestialCamera.
+    // Guarantees all celestial bodies sit strictly behind every opaque & transparent world structure,
+    // while preserving tScene.a = 0.0 across the entire celestial backdrop.
     renderer.setRenderTarget(this.sceneTarget);
     renderer.setClearAlpha(0.0);
-    renderer.render(scene, camera);
+    renderer.render(frame.celestialScene, frame.celestialCamera);
 
-    // Project living star onto screen UV for occluded crepuscular shafts & horizontal anamorphic flare.
+    // Stage 1b: Main World Pass into the same MSAA HDR target (clearDepth only, color preserved).
+    // Resolves both HDR color texture and DepthTexture for the volumetric close nebula pass.
+    const prevAutoClear = renderer.autoClear;
+    renderer.autoClear = false;
+    renderer.clearDepth();
+    renderer.render(worldScene, camera);
+    renderer.autoClear = prevAutoClear;
+
+    // Stage 2: 1/2-res Volumetric 3D Close Nebula Pass (G8b) reading resolved DepthTexture.
+    if (frame.nebulaScene) {
+      const nu = frame.nebulaMaterial.uniforms;
+      nu.tDepth!.value = this.sceneTarget!.depthTexture;
+      (nu.uInvRes!.value as THREE.Vector2).set(1 / Math.max(1, this.nebulaTarget.width), 1 / Math.max(1, this.nebulaTarget.height));
+      (nu.uSceneTexel!.value as THREE.Vector2).set(1 / Math.max(1, this.width), 1 / Math.max(1, this.height));
+      nu.uCamNear!.value = camera.near;
+      nu.uCamFar!.value = camera.far;
+      camera.getWorldDirection(this.worldCamFwd);
+      (nu.uCamFwd!.value as THREE.Vector3).copy(this.worldCamFwd);
+
+      renderer.getClearColor(this.savedClearColor);
+      const savedClearAlpha = renderer.getClearAlpha();
+      renderer.setRenderTarget(this.nebulaTarget);
+      renderer.setClearColor(0x000000, 0.0);
+      renderer.render(frame.nebulaScene, camera);
+      renderer.setClearColor(this.savedClearColor, savedClearAlpha);
+      this.finalMat.uniforms.uHasNebula!.value = 1.0;
+    } else {
+      this.finalMat.uniforms.uHasNebula!.value = 0.0;
+    }
+
+    // Project living star onto screen UV using celestialCamera so crepuscular shafts & flare lock onto rendered G1 Sun.
     const aspect = this.width / Math.max(1, this.height);
-    camera.getWorldDirection(this.camFwd);
+    frame.celestialCamera.getWorldDirection(this.camFwd);
     const facing = this.camFwd.dot(frame.starDir);
-    this.sunPoint.copy(frame.starDir).multiplyScalar(1000).add(camera.position).project(camera);
+    this.sunPoint
+      .copy(frame.starDir)
+      .multiplyScalar(1000)
+      .add(frame.celestialCamera.position)
+      .project(frame.celestialCamera);
     const onScreen =
       facing <= 0
         ? 0
@@ -391,7 +458,7 @@ export class SolarPost implements SolarPostAdapter {
     const sunUvX = this.sunPoint.x * 0.5 + 0.5;
     const sunUvY = this.sunPoint.y * 0.5 + 0.5;
 
-    // Stage 2: 1/4-res Real-Occlusion Crepuscular Sunbeams (24-step IGN radial march).
+    // Stage 3: 1/4-res Real-Occlusion Crepuscular Sunbeams (24-step IGN radial march).
     const su = this.shaftMat.uniforms;
     (su.uSunUv!.value as THREE.Vector2).set(sunUvX, sunUvY);
     su.uSunInFront!.value = onScreen;
@@ -403,7 +470,7 @@ export class SolarPost implements SolarPostAdapter {
     su.uTime!.value = frame.time;
     this.drawPass(renderer, this.shaftMat, this.shaftTarget);
 
-    // Stage 3: 4-Level Selective Dual-Stage Bloom (1/2 -> 1/4 -> 1/8 -> 1/16 -> 1/8 -> 1/4 -> 1/2).
+    // Stage 4: 4-Level Selective Dual-Stage Bloom (1/2 -> 1/4 -> 1/8 -> 1/16 -> 1/8 -> 1/4 -> 1/2).
     const du = this.downMat.uniforms;
     const uu = this.upMat.uniforms;
     let src: THREE.WebGLRenderTarget = this.sceneTarget!;
@@ -423,7 +490,7 @@ export class SolarPost implements SolarPostAdapter {
       acc = this.up[i]!;
     }
 
-    // Stage 4: Final Composite (Conditional Kerr Lens + Occluded Shafts + Bloom + Flare + ACES + Vignette + IGN).
+    // Stage 5: Final Composite (Foreground-Masked Kerr Lens + 3D Close Nebula + Occluded Shafts + Bloom + Flare + ACES + IGN).
     const fu = this.finalMat.uniforms;
     (fu.uBHScreen!.value as THREE.Vector4).copy(frame.bhScreen);
     (fu.uSunUv!.value as THREE.Vector2).set(sunUvX, sunUvY);
@@ -435,7 +502,9 @@ export class SolarPost implements SolarPostAdapter {
   }
 
   dispose(): void {
+    this.sceneTarget?.depthTexture?.dispose();
     this.sceneTarget?.dispose();
+    this.nebulaTarget.dispose();
     this.shaftTarget.dispose();
     for (const rt of this.down) rt.dispose();
     for (const rt of this.up) rt.dispose();

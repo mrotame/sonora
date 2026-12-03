@@ -1,7 +1,8 @@
-// The Solar Loom v2: Three.js main-thread ScenarioScene managing all isolated visual groups (G1–G8b).
-// Uploads a single deterministic 64^3 RGBA periodic Data3DTexture (1.0 MiB) shared across shaders,
-// manages pooled InstancedMeshes for G2b/G3/G3b/G3c/G4a/G4b/G8b + G7/G7b particles, updates camera-aligned
-// billboards cleanly with zero per-frame allocations, and disposes every GPU resource on teardown.
+// The Solar Loom v3: Three.js main-thread ScenarioScene managing all isolated visual groups (G1–G8b).
+// Separates celestial backdrop (`celestialScene` + periodic roll-attenuated `celestialCamera`: G8 sky,
+// G1 unified ray-sphere Sun, G5 celestial Black Hole), main 3D world (`scene`: G2..G7), and 1/2-res
+// volumetric close nebula (`nebulaScene`: G8b raymarched 3D volumes reading resolved DepthTexture).
+// Zero per-frame allocations; 100% stateless; full GPU resource disposal.
 import * as THREE from 'three';
 import type { ScenarioScene, ScenarioSceneContext, TrackPath } from '../types.ts';
 import { sigmoidResponse, smoothstep } from '../dynamics.ts';
@@ -37,10 +38,8 @@ import {
   SKY_DOME_VERT,
   SPIRE_FRAG,
   SPIRE_VERT,
-  STAR_CORE_FRAG,
-  STAR_CORE_VERT,
-  STAR_PROMINENCE_FRAG,
-  STAR_PROMINENCE_VERT,
+  STAR_UNIFIED_FRAG,
+  STAR_UNIFIED_VERT,
   STREAK_FRAG,
   STREAK_VERT,
   TORUS_FRAG,
@@ -64,6 +63,8 @@ const BH_DISTANCE = 1150;
 const FADE_NEAR = 560;
 const FADE_FAR = 820;
 const DEG = Math.PI / 180;
+/** Periodic peak celestial horizon sway during 360° corkscrews (15° preserves immense astronomical scale). */
+export const MAX_CELESTIAL_ROLL_RAD = 15 * DEG;
 
 /** Additive RGB blend that leaves destination alpha untouched (never pollutes god-ray occlusion buffer). */
 const ADDITIVE_PRESERVE_ALPHA: Partial<THREE.ShaderMaterialParameters> = {
@@ -76,6 +77,61 @@ const ADDITIVE_PRESERVE_ALPHA: Partial<THREE.ShaderMaterialParameters> = {
   blendSrcAlpha: THREE.ZeroFactor,
   blendDstAlpha: THREE.OneFactor,
 };
+
+/** Normal RGB blend that leaves destination alpha untouched (G5 Black Hole in celestialScene keeps tScene.a = 0.0). */
+const NORMAL_PRESERVE_ALPHA: Partial<THREE.ShaderMaterialParameters> = {
+  transparent: true,
+  blending: THREE.CustomBlending,
+  blendEquation: THREE.AddEquation,
+  blendSrc: THREE.SrcAlphaFactor,
+  blendDst: THREE.OneMinusSrcAlphaFactor,
+  blendEquationAlpha: THREE.AddEquation,
+  blendSrcAlpha: THREE.ZeroFactor,
+  blendDstAlpha: THREE.OneFactor,
+};
+
+/** Premultiplied-over RGB blend preserving destination alpha (G1 opaque disc + additive prominences in 1 draw). */
+const PREMULTIPLIED_PRESERVE_ALPHA: Partial<THREE.ShaderMaterialParameters> = {
+  transparent: true,
+  blending: THREE.CustomBlending,
+  blendEquation: THREE.AddEquation,
+  blendSrc: THREE.OneFactor,
+  blendDst: THREE.OneMinusSrcAlphaFactor,
+  blendEquationAlpha: THREE.AddEquation,
+  blendSrcAlpha: THREE.ZeroFactor,
+  blendDstAlpha: THREE.OneFactor,
+};
+
+/** Premultiplied-over RGB + transmittance alpha accumulation for 1/2-res volumetric close nebula volumes. */
+const VOLUMETRIC_NEBULA_BLEND: Partial<THREE.ShaderMaterialParameters> = {
+  transparent: true,
+  blending: THREE.CustomBlending,
+  blendEquation: THREE.AddEquation,
+  blendSrc: THREE.OneFactor,
+  blendDst: THREE.OneMinusSrcAlphaFactor,
+  blendEquationAlpha: THREE.AddEquation,
+  blendSrcAlpha: THREE.OneFactor,
+  blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+};
+
+/** Builds a right-handed orthonormal celestial tangent basis [right, up, -dir] anchored to a fixed sky bearing. */
+function buildCelestialBasis(
+  dir: THREE.Vector3,
+  outRight: THREE.Vector3,
+  outUp: THREE.Vector3,
+  outQuat: THREE.Quaternion,
+  scratchMat: THREE.Matrix4,
+  scratchBack: THREE.Vector3,
+): void {
+  const refX = Math.abs(dir.y) < 0.9 ? 0 : 1;
+  const refY = Math.abs(dir.y) < 0.9 ? 1 : 0;
+  // right = normalize(dir x refUp) so dir=(0,0,-1), refUp=(0,1,0) -> right=(+1,0,0), up=(0,+1,0)
+  outRight.set(dir.y * 0 - dir.z * refY, dir.z * refX - dir.x * 0, dir.x * refY - dir.y * refX).normalize();
+  outUp.crossVectors(outRight, dir).normalize();
+  scratchBack.copy(dir).negate();
+  scratchMat.makeBasis(outRight, outUp, scratchBack);
+  outQuat.setFromRotationMatrix(scratchMat);
+}
 
 /** Evaluates continuous Cool Blue -> Golden Sun -> Vivid Crimson Red Giant linear RGB on CPU. */
 function evalStarColors(heat: number, outCore: THREE.Color, outAccent: THREE.Color): void {
@@ -101,8 +157,13 @@ function evalStarColors(heat: number, outCore: THREE.Color, outAccent: THREE.Col
   );
 }
 
-/** Builds heavy 48-segment chamfered monumental Mega-Ring geometry (innerR = 10.5 m, outerR = 13.8 m, 0 square pegs!). */
-function buildMegaRingGeometry(): THREE.BufferGeometry {
+/**
+ * Builds heavy 48-segment chamfered monumental Mega-Ring geometry (innerR = 10.5 m, outerR = 14.0 m, depth = 4.0 m).
+ * Winding convention: pushLathe triangle (a, c, b) yields geometric normal (+dz)*rHat + (-dr)*zHat,
+ * so outer shell steps -Z -> outer -> +Z (front-facing outward) and inner strips step +Z -> -Z (front-facing inward!).
+ * Multi-zone aChannelMask: 0.0 = beveled titanium shell, 0.5 = sunlit reflective inner barrel, 1.0 = dual HDR neon strips.
+ */
+export function buildMegaRingGeometry(): THREE.BufferGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const masks: number[] = [];
@@ -121,8 +182,9 @@ function buildMegaRingGeometry(): THREE.BufferGeometry {
       const sa = Math.sin(a);
       for (let k = 0; k < pv; k++) {
         const [r, z, nr, nz] = profile[k]!;
+        const nLen = Math.hypot(nr, nz) || 1;
         positions.push(ca * r, sa * r, z);
-        normals.push(ca * nr, sa * nr, nz);
+        normals.push(ca * (nr / nLen), sa * (nr / nLen), nz / nLen);
         masks.push(channelMask);
       }
     }
@@ -140,30 +202,52 @@ function buildMegaRingGeometry(): THREE.BufferGeometry {
   };
 
   const ir = MEGA_RING_INNER_RADIUS; // 10.5 m clear inner radius (>> 6.0 m safety cylinder)
-  // 1. Heavy beveled dark-metallic armored shell (10.85..13.80 m radius, depth 2.6 m).
+  // 1. Heavy stepped beveled titanium shell (10.95..14.00 m radius, 4.0 m axial depth, -Z -> outer -> +Z).
   pushLathe(
     48,
     [
-      [ir + 0.35, -1.05, -0.85, -0.52],
-      [ir + 0.70, -1.30, -0.25, -0.97],
-      [ir + 2.85, -1.30, 0.25, -0.97],
-      [ir + 3.30, -0.85, 0.94, -0.34],
-      [ir + 3.30, 0.85, 0.94, 0.34],
-      [ir + 2.85, 1.30, 0.25, 0.97],
-      [ir + 0.70, 1.30, -0.25, 0.97],
-      [ir + 0.35, 1.05, -0.85, 0.52],
+      [ir + 0.45, -1.65, -0.707, -0.707],
+      [ir + 0.95, -2.00, -0.28, -0.96],
+      [ir + 2.95, -2.00, 0.25, -0.97],
+      [ir + 3.50, -1.40, 0.94, -0.34],
+      [ir + 3.50, 1.40, 0.94, 0.34],
+      [ir + 2.95, 2.00, 0.25, 0.97],
+      [ir + 0.95, 2.00, -0.28, 0.96],
+      [ir + 0.45, 1.65, -0.707, 0.707],
     ],
     0.0,
   );
 
-  // 2. Wide continuous inner luminous lining (Refs 5 & 7, innerR = 10.5 m).
+  // 2. Front inner HDR neon chamfer strip (+Z -> inward, dz < 0 -> front-facing inward + forward!).
   pushLathe(
     48,
     [
-      [ir + 0.35, -1.05, -0.7, -0.7],
-      [ir, -0.88, -1.0, 0.0],
-      [ir, 0.88, -1.0, 0.0],
-      [ir + 0.35, 1.05, -0.7, 0.7],
+      [ir + 0.45, 1.65, -0.64, 0.77],
+      [ir + 0.12, 1.34, -0.74, 0.67],
+      [ir, 1.20, -1.0, 0.0],
+    ],
+    1.0,
+  );
+
+  // 3. Wide polished curved metallic inner barrel (+1.20 -> -1.20, dz < 0 -> normal strictly -rHat inward!).
+  pushLathe(
+    48,
+    [
+      [ir, 1.20, -1.0, 0.0],
+      [ir, 0.45, -1.0, 0.0],
+      [ir, -0.45, -1.0, 0.0],
+      [ir, -1.20, -1.0, 0.0],
+    ],
+    0.5,
+  );
+
+  // 4. Rear inner HDR neon chamfer strip (-1.20 -> -1.65, dz < 0 -> front-facing inward + backward!).
+  pushLathe(
+    48,
+    [
+      [ir, -1.20, -1.0, 0.0],
+      [ir + 0.12, -1.34, -0.74, -0.67],
+      [ir + 0.45, -1.65, -0.64, -0.77],
     ],
     1.0,
   );
@@ -176,10 +260,11 @@ function buildMegaRingGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-/** Builds paired curved outer track edge brackets (Refs 1, 2) sitting strictly outside |x| >= 4.05 m. */
+/** Builds paired curved outer track edge brackets sitting strictly outside |x| >= 4.05 m. */
 function buildBracketGeometry(): THREE.BufferGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
+  const masks: number[] = [];
   const indices: number[] = [];
 
   const pushBox = (sx: number, sy: number, sz: number, tx: number, ty: number, tz: number, rotZ: number): void => {
@@ -198,13 +283,14 @@ function buildBracketGeometry(): THREE.BufferGeometry {
       const nx = n.getX(i);
       const ny = n.getY(i);
       normals.push(nx * cz - ny * szr, nx * szr + ny * cz, n.getZ(i));
+      masks.push(0.0);
     }
     for (let i = 0; i < idx.count; i++) indices.push(base + idx.getX(i));
     box.dispose();
   };
 
   for (const side of [-1, 1]) {
-    // Sleek angled side fin/rib clamping the outer guardrail bevel (Ref 1 curve brackets).
+    // Sleek angled side fin/rib clamping the outer guardrail bevel.
     pushBox(0.55, 0.24, 0.42, side * 4.30, 0.16, 0, side * 0.32);
     pushBox(0.28, 0.92, 0.34, side * 4.58, 0.56, 0, side * -0.28);
     pushBox(0.42, 0.18, 0.30, side * 4.46, 0.98, 0, side * -0.62);
@@ -213,13 +299,109 @@ function buildBracketGeometry(): THREE.BufferGeometry {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('aChannelMask', new THREE.Float32BufferAttribute(masks, 1));
   geo.setIndex(indices);
   return geo;
 }
 
-/** Builds sleek circular metallic collar hoop (Ref 4) centered on eye at innerR = 6.5 m (>= 6.0 m clearance). */
-function buildCollarHoopGeometry(): THREE.BufferGeometry {
-  return new THREE.TorusGeometry(COLLAR_INNER_RADIUS + 0.18, 0.18, 8, 32);
+/**
+ * Builds volumetric 40-segment chamfered track collar ring centered on eye at innerR = 6.5 m (>= 6.0 m clearance).
+ * Replaces thin 0.18 m torus wire with a 0.78 m radial x 1.24 m axial beveled 3D ring featuring a sunlit inner
+ * metallic barrel (aChannelMask = 0.5) and crisp central HDR neon strip (aChannelMask = 1.0).
+ */
+export function buildCollarHoopGeometry(): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const masks: number[] = [];
+  const indices: number[] = [];
+
+  const pushLathe = (
+    segments: number,
+    profile: readonly (readonly [number, number, number, number])[],
+    channelMask: number,
+  ): void => {
+    const base = positions.length / 3;
+    const pv = profile.length;
+    for (let s = 0; s <= segments; s++) {
+      const a = (s / segments) * Math.PI * 2;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      for (let k = 0; k < pv; k++) {
+        const [r, z, nr, nz] = profile[k]!;
+        const nLen = Math.hypot(nr, nz) || 1;
+        positions.push(ca * r, sa * r, z);
+        normals.push(ca * (nr / nLen), sa * (nr / nLen), nz / nLen);
+        masks.push(channelMask);
+      }
+    }
+    for (let s = 0; s < segments; s++) {
+      const r0 = base + s * pv;
+      const r1 = base + (s + 1) * pv;
+      for (let k = 0; k < pv - 1; k++) {
+        const a = r0 + k;
+        const b = r0 + k + 1;
+        const c = r1 + k;
+        const d = r1 + k + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+  };
+
+  const ir = COLLAR_INNER_RADIUS; // 6.5 m strict >= 6.0 m eye clearance
+  // 1. Beveled dark metallic outer shell (6.68..7.28 m radius, 1.24 m axial depth, -Z -> outer -> +Z).
+  pushLathe(
+    40,
+    [
+      [ir + 0.18, -0.46, -0.707, -0.707],
+      [ir + 0.34, -0.62, -0.25, -0.97],
+      [ir + 0.62, -0.62, 0.25, -0.97],
+      [ir + 0.78, -0.42, 0.94, -0.34],
+      [ir + 0.78, 0.42, 0.94, 0.34],
+      [ir + 0.62, 0.62, 0.25, 0.97],
+      [ir + 0.34, 0.62, -0.25, 0.97],
+      [ir + 0.18, 0.46, -0.707, 0.707],
+    ],
+    0.0,
+  );
+
+  // 2. Front sunlit inner chamfer & metallic barrel (+0.46 -> +0.14, dz < 0 -> front-facing inward!).
+  pushLathe(
+    40,
+    [
+      [ir + 0.18, 0.46, -0.707, 0.707],
+      [ir, 0.34, -1.0, 0.0],
+      [ir, 0.14, -1.0, 0.0],
+    ],
+    0.5,
+  );
+
+  // 3. Central glowing HDR inner neon band (+0.14 -> -0.14, dz < 0 -> front-facing inward!).
+  pushLathe(
+    40,
+    [
+      [ir, 0.14, -1.0, 0.0],
+      [ir, -0.14, -1.0, 0.0],
+    ],
+    1.0,
+  );
+
+  // 4. Rear sunlit inner metallic barrel & chamfer (-0.14 -> -0.46, dz < 0 -> front-facing inward!).
+  pushLathe(
+    40,
+    [
+      [ir, -0.14, -1.0, 0.0],
+      [ir, -0.34, -1.0, 0.0],
+      [ir + 0.18, -0.46, -0.707, -0.707],
+    ],
+    0.5,
+  );
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('aChannelMask', new THREE.Float32BufferAttribute(masks, 1));
+  geo.setIndex(indices);
+  return geo;
 }
 
 /** Builds smooth glossy thick obsidian torus geometry (Ref 2). */
@@ -372,27 +554,40 @@ interface PoolSegmentData {
   count: number;
 }
 
+export interface SolarPostFrame {
+  celestialScene: THREE.Scene;
+  celestialCamera: THREE.PerspectiveCamera;
+  nebulaScene: THREE.Scene | null;
+  nebulaMaterial: THREE.ShaderMaterial;
+  starDir: THREE.Vector3;
+  starColor: THREE.Color;
+  starHeat: number;
+  coronaPulse: number;
+  buildup: number;
+  flareStrength: number;
+  bhScreen: THREE.Vector4;
+  time: number;
+}
+
 export interface SolarPostAdapter {
   render(
     renderer: THREE.WebGLRenderer,
-    scene: THREE.Scene,
+    worldScene: THREE.Scene,
     camera: THREE.PerspectiveCamera,
-    frame: {
-      starDir: THREE.Vector3;
-      starColor: THREE.Color;
-      starHeat: number;
-      coronaPulse: number;
-      buildup: number;
-      flareStrength: number;
-      bhScreen: THREE.Vector4;
-      time: number;
-    },
+    frame: SolarPostFrame,
   ): void;
   dispose(): void;
 }
 
 export class SolarLoomScene implements ScenarioScene {
+  /** Main 3D world scene (G2..G7). */
   readonly scene = new THREE.Scene();
+  /** Dedicated celestial backdrop scene (G8 sky + G1 unified ray-sphere Sun + G5 Black Hole). */
+  private readonly celestialScene = new THREE.Scene();
+  /** Dedicated 1/2-res volumetric close-nebula scene (G8b raymarched 3D volumes). */
+  private readonly nebulaScene = new THREE.Scene();
+  /** Pre-allocated roll-attenuated celestial camera (zero per-frame allocations). */
+  private readonly celestialCamera = new THREE.PerspectiveCamera();
   readonly background = new THREE.Color(0x010206);
 
   // Track-wide read-only context attached once before the first frame.
@@ -410,7 +605,12 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly uTime = { value: 0 };
   private readonly uSalt = { value: 0.37 };
   private readonly uCamPos = { value: new THREE.Vector3() };
-  private readonly uStarDir = { value: new THREE.Vector3(0.14, 0.12, -0.982).normalize() };
+  /** Fixed deep-space celestial star direction (used in celestialScene & uSunUv projection). */
+  private readonly uStarDirCelestial = { value: new THREE.Vector3(0.14, 0.12, -0.982).normalize() };
+  /** Roll-synchronized star direction in worldScene so speculars & shadows track the rendered Sun pixel-perfectly. */
+  private readonly uStarDirWorld = { value: new THREE.Vector3(0.14, 0.12, -0.982).normalize() };
+  private readonly uStarRight = { value: new THREE.Vector3(1, 0, 0) };
+  private readonly uStarUp = { value: new THREE.Vector3(0, 1, 0) };
   private readonly uStarColor = { value: new THREE.Color(0.55, 0.86, 1.0) };
   private readonly uAccentColor = { value: new THREE.Color(0.12, 0.90, 1.0) };
   private readonly uStarHeat = { value: 0 };
@@ -420,24 +620,21 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly uFluxGlow = { value: 0.1 };
   private readonly uFadeRange = { value: new THREE.Vector2(FADE_NEAR, FADE_FAR) };
 
-  // G8 Deep Velvet Cosmic Dome
+  // G8 Deep Velvet Cosmic Dome (celestialScene)
   private readonly skyGeo: THREE.SphereGeometry;
   private readonly skyMat: THREE.ShaderMaterial;
   private readonly skyMesh: THREE.Mesh;
 
-  // G1 Living Star Core + Camera-Aligned Single-Quad 360° Limb Prominences
-  private readonly starGeo: THREE.IcosahedronGeometry;
+  // G1 Unified Analytic Ray-Sphere Living Star + 360° Celestial Prominences (celestialScene, 1 draw, 2 tris!)
+  private readonly starGeo: THREE.PlaneGeometry;
   private readonly starMat: THREE.ShaderMaterial;
   private readonly starMesh: THREE.Mesh;
-  private readonly promGeo: THREE.PlaneGeometry;
-  private readonly promMat: THREE.ShaderMaterial;
-  private readonly promMesh: THREE.Mesh;
 
   // G2 Always-Continuous Reflective Glass Track segments
   private readonly ribbonMat: THREE.ShaderMaterial;
   private readonly ribbons = new Map<number, RibbonEntry>();
 
-  // G2b Spaced Structural Edge Brackets & Eye-Cleared Fiery Collar Hoops
+  // G2b Spaced Structural Edge Brackets & Volumetric Chamfered Track Collar Rings
   private readonly bracketGeo: THREE.BufferGeometry;
   private readonly collarGeo: THREE.BufferGeometry;
   private readonly hwMat: THREE.ShaderMaterial;
@@ -473,8 +670,8 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly spireMetaAttr: THREE.InstancedBufferAttribute;
   private readonly spireSegments = new Map<number, PoolSegmentData>();
 
-  // G8b 3D-Parallax Volumetric Nebula Canyon Pillars
-  private readonly pillarGeo: THREE.PlaneGeometry;
+  // G8b 1/2-Res 3D Volumetric Raymarched Close Nebula Clouds (nebulaScene, BackSide BoxGeometry)
+  private readonly pillarGeo: THREE.BoxGeometry;
   private readonly pillarMat: THREE.ShaderMaterial;
   private readonly pillarMesh: THREE.InstancedMesh;
   private readonly pillarMetaArr = new Float32Array(PILLAR_CAPACITY * 4);
@@ -496,13 +693,15 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly crysSpinAttr: THREE.InstancedBufferAttribute;
   private readonly crysSegments = new Map<number, PoolSegmentData>();
 
-  // G5 Single-Quad Analytical Double-Arch Relativistic Black Hole (Celestial Pass, 2 tris!)
+  // G5 Celestial Ray-Space Analytical Double-Arch Relativistic Black Hole (celestialScene, 2 tris!)
   private readonly bhGeo: THREE.PlaneGeometry;
   private readonly bhMat: THREE.ShaderMaterial;
   private readonly bhMesh: THREE.Mesh;
   private readonly bhDir = new THREE.Vector3(-0.32, 0.14, -0.93).normalize();
+  private readonly bhRight = new THREE.Vector3(1, 0, 0);
+  private readonly bhUp = new THREE.Vector3(0, 1, 0);
   private bhVisibility = 0;
-  private bhShadowWorldRadius = 100;
+  private bhShadowRad = 4.0 * DEG;
 
   // G6 Monumental Filamentous Ionic Comet (Core + Coma Billboard + 3-Ribbon Fan Tail)
   private readonly cometGroup = new THREE.Group();
@@ -530,20 +729,15 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly tmpVecA = new THREE.Vector3();
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpVecC = new THREE.Vector3();
+  private readonly tmpFwdAxis = new THREE.Vector3();
   private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpRollQuat = new THREE.Quaternion();
+  private readonly tmpInvRollQuat = new THREE.Quaternion();
   private readonly tmpSize = new THREE.Vector2();
   private readonly bhScreen = new THREE.Vector4(0.5, 0.5, 0, 0);
-  private readonly postFrame = {
-    starDir: this.uStarDir.value,
-    starColor: this.uStarColor.value,
-    starHeat: 0,
-    coronaPulse: 0,
-    buildup: 0,
-    flareStrength: 0.4,
-    bhScreen: new THREE.Vector4(0.5, 0.5, 0, 0),
-    time: 0,
-  };
+  private readonly postFrame: SolarPostFrame;
   private lastCoronaPulse = 0;
+  private lastTrackTime = 0;
 
   constructor(post?: SolarPostAdapter | null) {
     this.post = post === undefined ? new SolarPost() : post;
@@ -571,7 +765,7 @@ export class SolarLoomScene implements ScenarioScene {
         tNoise: uNoise,
         uTime: this.uTime,
         uSalt: this.uSalt,
-        uStarDir: this.uStarDir,
+        uStarDir: this.uStarDirCelestial,
         uStarHeat: this.uStarHeat,
         uValleyClarity: this.uValleyClarity,
         uSlopeBias: this.uSlopeBias,
@@ -588,49 +782,45 @@ export class SolarLoomScene implements ScenarioScene {
     this.skyMesh = new THREE.Mesh(this.skyGeo, this.skyMat);
     this.skyMesh.renderOrder = -100;
     this.skyMesh.frustumCulled = false;
-    this.scene.add(this.skyMesh);
+    this.celestialScene.add(this.skyMesh);
 
-    // G1 — Convective Living Star Core + Single-Quad 360° Prominences (Celestial Pass).
-    this.starGeo = new THREE.IcosahedronGeometry(1, 4);
+    // G1 — Unified Analytic Ray-Sphere Living Star + 360° Celestial Prominences (Celestial Pass, 2 tris!).
+    this.starGeo = new THREE.PlaneGeometry(1, 1);
     this.starMat = new THREE.ShaderMaterial({
-      vertexShader: STAR_CORE_VERT,
-      fragmentShader: STAR_CORE_FRAG,
+      vertexShader: STAR_UNIFIED_VERT,
+      fragmentShader: STAR_UNIFIED_FRAG,
       uniforms: {
         tNoise: uNoise,
         uTime: this.uTime,
+        uStarDir: this.uStarDirCelestial,
+        uStarRight: this.uStarRight,
+        uStarUp: this.uStarUp,
+        uStarRadiusRad: { value: 4.2 * DEG },
         uStarHeat: this.uStarHeat,
         uCoronaPulse: { value: 0 },
+        uProminenceWave: { value: 0.12 },
+        uBuildup: this.uBuildup,
         uSlopeBias: this.uSlopeBias,
       },
+      ...PREMULTIPLIED_PRESERVE_ALPHA,
+      side: THREE.DoubleSide,
       depthTest: false,
       depthWrite: false,
     });
     this.starMesh = new THREE.Mesh(this.starGeo, this.starMat);
     this.starMesh.renderOrder = -90;
     this.starMesh.frustumCulled = false;
-    this.scene.add(this.starMesh);
+    buildCelestialBasis(
+      this.uStarDirCelestial.value,
+      this.uStarRight.value,
+      this.uStarUp.value,
+      this.starMesh.quaternion,
+      this.tmpMat4,
+      this.tmpVecA,
+    );
+    this.celestialScene.add(this.starMesh);
 
-    this.promGeo = new THREE.PlaneGeometry(1, 1);
-    this.promMat = new THREE.ShaderMaterial({
-      vertexShader: STAR_PROMINENCE_VERT,
-      fragmentShader: STAR_PROMINENCE_FRAG,
-      uniforms: {
-        tNoise: uNoise,
-        uTime: this.uTime,
-        uStarHeat: this.uStarHeat,
-        uProminenceWave: { value: 0.12 },
-        uBuildup: this.uBuildup,
-      },
-      ...ADDITIVE_PRESERVE_ALPHA,
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.promMesh = new THREE.Mesh(this.promGeo, this.promMat);
-    this.promMesh.renderOrder = -89;
-    this.promMesh.frustumCulled = false;
-    this.scene.add(this.promMesh);
-
-    // G5 — Single-Quad Analytical Double-Arch Relativistic Black Hole (Celestial Pass, 2 tris!).
+    // G5 — Celestial Ray-Space Analytical Double-Arch Relativistic Black Hole (Celestial Pass, 2 tris!).
     this.bhGeo = new THREE.PlaneGeometry(1, 1);
     this.bhMat = new THREE.ShaderMaterial({
       vertexShader: BH_QUAD_VERT,
@@ -638,12 +828,17 @@ export class SolarLoomScene implements ScenarioScene {
       uniforms: {
         tNoise: uNoise,
         uTime: this.uTime,
+        uBhDir: { value: this.bhDir },
+        uBhRight: { value: this.bhRight },
+        uBhUp: { value: this.bhUp },
+        uBhShadowRad: { value: 4.0 * DEG },
         uStarColor: this.uStarColor,
         uAccentColor: this.uAccentColor,
         uDiskEnergy: { value: 0 },
         uVisibility: { value: 0 },
       },
-      transparent: true,
+      ...NORMAL_PRESERVE_ALPHA,
+      side: THREE.DoubleSide,
       depthTest: false,
       depthWrite: false,
     });
@@ -651,7 +846,15 @@ export class SolarLoomScene implements ScenarioScene {
     this.bhMesh.renderOrder = -85;
     this.bhMesh.frustumCulled = false;
     this.bhMesh.visible = false;
-    this.scene.add(this.bhMesh);
+    buildCelestialBasis(
+      this.bhDir,
+      this.bhRight,
+      this.bhUp,
+      this.bhMesh.quaternion,
+      this.tmpMat4,
+      this.tmpVecA,
+    );
+    this.celestialScene.add(this.bhMesh);
 
     // G2 — Shared Always-Continuous Reflective Glass Track Material.
     this.ribbonMat = new THREE.ShaderMaterial({
@@ -662,7 +865,7 @@ export class SolarLoomScene implements ScenarioScene {
         uTime: this.uTime,
         uSalt: this.uSalt,
         uCamPos: this.uCamPos,
-        uStarDir: this.uStarDir,
+        uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uAccentColor: this.uAccentColor,
         uStarHeat: this.uStarHeat,
@@ -678,15 +881,19 @@ export class SolarLoomScene implements ScenarioScene {
       side: THREE.DoubleSide,
     });
 
-    // G2b — Spaced Edge Brackets & Eye-Cleared Fiery Track Collar Hoops.
+    // G2b — Spaced Edge Brackets & Volumetric Chamfered Track Collar Rings.
     this.hwMat = new THREE.ShaderMaterial({
       vertexShader: HARDWARE_VERT,
       fragmentShader: HARDWARE_FRAG,
       uniforms: {
+        tNoise: uNoise,
+        uSalt: this.uSalt,
         uCamPos: this.uCamPos,
-        uStarDir: this.uStarDir,
+        uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uAccentColor: this.uAccentColor,
+        uStarHeat: this.uStarHeat,
+        uSlopeBias: this.uSlopeBias,
         uFluxGlow: this.uFluxGlow,
         uFadeRange: this.uFadeRange,
       },
@@ -714,7 +921,7 @@ export class SolarLoomScene implements ScenarioScene {
     this.collarMesh.renderOrder = 3;
     this.scene.add(this.collarMesh);
 
-    // G3 — Spaced Heavy 48-Segment Mega-Ring Portals.
+    // G3 — Spaced Heavy 48-Segment Volumetric Mega-Ring Portals.
     this.ringGeo = buildMegaRingGeometry();
     this.ringMetaAttr = new THREE.InstancedBufferAttribute(this.ringMetaArr, 2);
     this.ringGeo.setAttribute('aRingMeta', this.ringMetaAttr);
@@ -722,12 +929,15 @@ export class SolarLoomScene implements ScenarioScene {
       vertexShader: RING_VERT,
       fragmentShader: RING_FRAG,
       uniforms: {
+        tNoise: uNoise,
         uTime: this.uTime,
+        uSalt: this.uSalt,
         uCamPos: this.uCamPos,
-        uStarDir: this.uStarDir,
+        uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uAccentColor: this.uAccentColor,
         uStarHeat: this.uStarHeat,
+        uSlopeBias: this.uSlopeBias,
         uFluxGlow: this.uFluxGlow,
         uRingAccent: { value: 0.1 },
         uFadeRange: this.uFadeRange,
@@ -752,7 +962,7 @@ export class SolarLoomScene implements ScenarioScene {
       uniforms: {
         uTime: this.uTime,
         uCamPos: this.uCamPos,
-        uStarDir: this.uStarDir,
+        uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uFadeRange: this.uFadeRange,
       },
@@ -775,7 +985,7 @@ export class SolarLoomScene implements ScenarioScene {
       fragmentShader: SPIRE_FRAG,
       uniforms: {
         uCamPos: this.uCamPos,
-        uStarDir: this.uStarDir,
+        uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uFadeRange: this.uFadeRange,
       },
@@ -789,8 +999,8 @@ export class SolarLoomScene implements ScenarioScene {
     this.spireMesh.renderOrder = 1;
     this.scene.add(this.spireMesh);
 
-    // G8b — 3D-Parallax Volumetric Nebula Canyon Pillars (dark dusty clouds softly occluding crepuscular rays).
-    this.pillarGeo = new THREE.PlaneGeometry(1, 1);
+    // G8b — 1/2-Res 3D Volumetric Raymarched Close Nebula Clouds (BackSide bounding box [-1,1]^3 in nebulaScene).
+    this.pillarGeo = new THREE.BoxGeometry(2, 2, 2);
     this.pillarMetaAttr = new THREE.InstancedBufferAttribute(this.pillarMetaArr, 4);
     this.pillarGeo.setAttribute('aPillarMeta', this.pillarMetaAttr);
     this.pillarMat = new THREE.ShaderMaterial({
@@ -798,27 +1008,31 @@ export class SolarLoomScene implements ScenarioScene {
       fragmentShader: CANYON_PILLAR_FRAG,
       uniforms: {
         tNoise: uNoise,
+        tDepth: { value: null },
         uTime: this.uTime,
         uCamPos: this.uCamPos,
-        uStarDir: this.uStarDir,
+        uCamFwd: { value: new THREE.Vector3(0, 0, -1) },
+        uCamNear: { value: 0.5 },
+        uCamFar: { value: 2400 },
+        uInvRes: { value: new THREE.Vector2(1 / 640, 1 / 360) },
+        uSceneTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
+        uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uStarHeat: this.uStarHeat,
         uFadeRange: this.uFadeRange,
       },
-      transparent: true,
-      blending: THREE.NormalBlending,
-      side: THREE.DoubleSide,
-      depthTest: true,
+      ...VOLUMETRIC_NEBULA_BLEND,
+      side: THREE.BackSide,
+      depthTest: false,
       depthWrite: false,
     });
     this.pillarMesh = new THREE.InstancedMesh(this.pillarGeo, this.pillarMat, PILLAR_CAPACITY);
     this.pillarMesh.count = 0;
     this.pillarMesh.visible = false;
     this.pillarMesh.frustumCulled = false;
-    this.pillarMesh.renderOrder = 0;
-    this.scene.add(this.pillarMesh);
+    this.nebulaScene.add(this.pillarMesh);
 
-    // G4a — Backlit Craggy Rocky Asteroid Silhouettes (zero cyan veins!).
+    // G4a — Backlit Craggy Rocky Asteroid Silhouettes.
     this.astGeo = buildCraggyAsteroidGeometry();
     this.astSpinAttr = new THREE.InstancedBufferAttribute(this.astSpinArr, 4);
     this.astGeo.setAttribute('aSpin', this.astSpinAttr);
@@ -829,7 +1043,7 @@ export class SolarLoomScene implements ScenarioScene {
         tNoise: uNoise,
         uTime: this.uTime,
         uCamPos: this.uCamPos,
-        uStarDir: this.uStarDir,
+        uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uRimBoost: { value: 0 },
         uFadeRange: this.uFadeRange,
@@ -854,7 +1068,7 @@ export class SolarLoomScene implements ScenarioScene {
       uniforms: {
         uTime: this.uTime,
         uCamPos: this.uCamPos,
-        uStarDir: this.uStarDir,
+        uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uAccentColor: this.uAccentColor,
         uRimBoost: { value: 0 },
@@ -878,7 +1092,7 @@ export class SolarLoomScene implements ScenarioScene {
       uniforms: {
         tNoise: uNoise,
         uCamPos: this.uCamPos,
-        uStarDir: this.uStarDir,
+        uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uAccentColor: this.uAccentColor,
         uVisibility: { value: 0 },
@@ -984,6 +1198,22 @@ export class SolarLoomScene implements ScenarioScene {
     this.streakLines.visible = false;
     this.streakLines.renderOrder = 11;
     this.scene.add(this.streakLines);
+
+    // Initialize reusable post-processing frame descriptor (zero per-frame allocations).
+    this.postFrame = {
+      celestialScene: this.celestialScene,
+      celestialCamera: this.celestialCamera,
+      nebulaScene: null,
+      nebulaMaterial: this.pillarMat,
+      starDir: this.uStarDirCelestial.value,
+      starColor: this.uStarColor.value,
+      starHeat: 0,
+      coronaPulse: 0,
+      buildup: 0,
+      flareStrength: 0.4,
+      bhScreen: new THREE.Vector4(0.5, 0.5, 0, 0),
+      time: 0,
+    };
   }
 
   private populateDust(worldSeed: Seed): void {
@@ -1023,7 +1253,16 @@ export class SolarLoomScene implements ScenarioScene {
 
     // Fixed deep-space living star bearing (never tracks or chases camera).
     const [sx, sy, sz] = starDirectionAt(ctx.worldSeed);
-    this.uStarDir.value.set(sx, sy, sz).normalize();
+    this.uStarDirCelestial.value.set(sx, sy, sz).normalize();
+    this.uStarDirWorld.value.copy(this.uStarDirCelestial.value);
+    buildCelestialBasis(
+      this.uStarDirCelestial.value,
+      this.uStarRight.value,
+      this.uStarUp.value,
+      this.starMesh.quaternion,
+      this.tmpMat4,
+      this.tmpVecA,
+    );
 
     // Seed G8 sky dome, distant spiral galaxies, G7 dust, and G7b climax streaks deterministically.
     const skySeed = deriveSeed(ctx.worldSeed, 'sky-dome');
@@ -1051,11 +1290,19 @@ export class SolarLoomScene implements ScenarioScene {
       const az = this.bhEvent.azimuthOffsetRad;
       const el = this.bhEvent.elevationOffsetRad;
       this.bhDir.set(Math.cos(el) * Math.sin(az), Math.sin(el), -Math.cos(el) * Math.cos(az)).normalize();
-      if (this.bhDir.dot(this.uStarDir.value) > Math.cos(24 * DEG)) {
+      if (this.bhDir.dot(this.uStarDirCelestial.value) > Math.cos(24 * DEG)) {
         this.bhDir.x = -this.bhDir.x;
         this.bhDir.y = -this.bhDir.y * 0.5 + 0.14;
         this.bhDir.normalize();
       }
+      buildCelestialBasis(
+        this.bhDir,
+        this.bhRight,
+        this.bhUp,
+        this.bhMesh.quaternion,
+        this.tmpMat4,
+        this.tmpVecA,
+      );
     }
   }
 
@@ -1237,6 +1484,7 @@ export class SolarLoomScene implements ScenarioScene {
 
   update(rawParams: unknown, cameraPosition: THREE.Vector3, trackTime: number): void {
     const p = rawParams as SolarLoomParams;
+    this.lastTrackTime = trackTime;
     this.uTime.value = trackTime;
     this.uCamPos.value.copy(cameraPosition);
     this.lastCoronaPulse = p.starCoronaPulse;
@@ -1272,25 +1520,20 @@ export class SolarLoomScene implements ScenarioScene {
     this.uFluxGlow.value = 0.10 + 0.90 * sigmoidResponse(fluxEnv, 5.5);
     evalStarColors(Math.max(0, Math.min(1, starHeat + slopeBias * 0.06)), this.uStarColor.value, this.uAccentColor.value);
 
-    // G1 — Living Star coherent apparent scale across regimes:
-    //   Calm/Blue (Refs 1, 3): 3.8..4.8 deg radius (7.6..9.6 deg diameter)
-    //   Golden Cruise (Refs 2, 6): 8.0..10.0 deg radius (16..20 deg diameter)
-    //   Crimson Climax (Refs 4, 7): 12.5..15.5 deg radius (25..31 deg diameter)
+    // G1 — Unified Analytic Ray-Sphere Living Star + 360° Prominences:
+    //   Calm/Blue: 3.8..4.8 deg radius | Golden Cruise: 8.0..10.0 deg | Crimson Climax: 12.5..15.5 deg
     const heatScaleDeg = 4.2 + 5.6 * smoothstep(0.16, 0.52, starHeat) + 4.8 * smoothstep(0.60, 0.92, starHeat);
     const baseRadiusDeg = a?.isSilent
       ? 4.0
       : Math.max(3.6, Math.min(16.0, heatScaleDeg * (1 - 0.16 * valley + 0.14 * climaxW * section)));
-    const coronaElasticity = 1 + 0.03 * (p.starCoronaPulse - 0.5) * 2;
-    const starWorldRadius = STAR_DISTANCE * Math.tan(baseRadiusDeg * DEG);
+    const starRadiusRad = baseRadiusDeg * DEG;
+    const starQuadHalf = STAR_DISTANCE * Math.tan(Math.min(68 * DEG, starRadiusRad * 2.34));
 
-    this.starMesh.position.copy(cameraPosition).addScaledVector(this.uStarDir.value, STAR_DISTANCE);
-    this.starMesh.scale.setScalar(starWorldRadius);
+    this.starMesh.position.copy(cameraPosition).addScaledVector(this.uStarDirCelestial.value, STAR_DISTANCE);
+    this.starMesh.scale.setScalar(starQuadHalf * 2.0);
+    this.starMat.uniforms.uStarRadiusRad!.value = starRadiusRad;
     this.starMat.uniforms.uCoronaPulse!.value = p.starCoronaPulse;
-
-    // Single-quad 360° prominence halo centered on the star sphere (sphere limb sits at r = 1 / 2.2 = 0.4545 UV).
-    this.promMesh.position.copy(this.starMesh.position);
-    this.promMesh.scale.setScalar(starWorldRadius * 4.4 * coronaElasticity);
-    this.promMat.uniforms.uProminenceWave!.value = p.starProminenceWave * (0.55 + 0.45 * section);
+    this.starMat.uniforms.uProminenceWave!.value = p.starProminenceWave * (0.55 + 0.45 * section);
 
     // Subtle horizontal anamorphic solar flare strongest in calm blue & canyon stretches (Refs 3, 6).
     this.postFrame.flareStrength = a?.isSilent
@@ -1308,7 +1551,7 @@ export class SolarLoomScene implements ScenarioScene {
     this.astMat.uniforms.uRimBoost!.value = p.asteroidRimBoost;
     this.crysMat.uniforms.uRimBoost!.value = p.asteroidRimBoost;
 
-    // G5 — Single-Quad Analytical Double-Arch Relativistic Black Hole (Ref 5).
+    // G5 — Celestial Ray-Space Analytical Double-Arch Relativistic Black Hole (celestialScene).
     if (this.bhEvent && a && !a.isSilent) {
       const vis =
         smoothstep(this.bhEvent.startS, this.bhEvent.startS + 8.0, trackTime) *
@@ -1317,10 +1560,11 @@ export class SolarLoomScene implements ScenarioScene {
       this.bhMesh.visible = vis > 0.01;
       if (this.bhMesh.visible) {
         const approach = 0.72 + 0.28 * Math.exp(-Math.pow((trackTime - this.bhEvent.anchorTimeS) / 14.0, 2));
-        this.bhShadowWorldRadius = BH_DISTANCE * Math.tan((3.2 + 2.2 * approach) * DEG);
+        this.bhShadowRad = (3.2 + 2.2 * approach) * DEG;
+        const bhQuadHalf = BH_DISTANCE * Math.tan(Math.min(62 * DEG, this.bhShadowRad * 3.85));
         this.bhMesh.position.copy(cameraPosition).addScaledVector(this.bhDir, BH_DISTANCE);
-        // BH_QUAD_FRAG maps [-1, 1] UV to [-3.8, +3.8], so quad side = 7.6 * shadowRadius.
-        this.bhMesh.scale.setScalar(this.bhShadowWorldRadius * 7.6);
+        this.bhMesh.scale.setScalar(bhQuadHalf * 2.0);
+        this.bhMat.uniforms.uBhShadowRad!.value = this.bhShadowRad;
         this.bhMat.uniforms.uVisibility!.value = vis;
         this.bhMat.uniforms.uDiskEnergy!.value = p.blackHoleDiskEnergy;
       }
@@ -1357,8 +1601,8 @@ export class SolarLoomScene implements ScenarioScene {
           this.cometGroup.position.copy(cameraPosition).add(this.tmpVecA);
         }
 
-        // Orient 3-ribbon turbulent tail (+Z local) strictly away from uStarDir.
-        this.tmpVecB.copy(this.uStarDir.value).negate().normalize();
+        // Orient 3-ribbon turbulent tail (+Z local) strictly away from uStarDirWorld (updated again on roll sync).
+        this.tmpVecB.copy(this.uStarDirWorld.value).negate().normalize();
         this.tmpVecC.set(0, 0, 1);
         this.tmpQuat.setFromUnitVectors(this.tmpVecC, this.tmpVecB);
         this.cometTailMesh.quaternion.copy(this.tmpQuat);
@@ -1391,7 +1635,7 @@ export class SolarLoomScene implements ScenarioScene {
     this.skyMat.uniforms.uDomeLift!.value = p.domeAmbientLift;
   }
 
-  /** Computes screen-space projection of G5 Black Hole for conditional lensing (zero allocations). */
+  /** Computes screen-space projection of G5 Black Hole using celestialCamera (zero allocations). */
   private updateBlackHoleScreen(camera: THREE.PerspectiveCamera): void {
     if (!this.bhMesh.visible || this.bhVisibility <= 0.01) {
       this.bhScreen.set(0.5, 0.5, 0, 0);
@@ -1412,22 +1656,65 @@ export class SolarLoomScene implements ScenarioScene {
     const uvX = this.tmpVecC.x * 0.5 + 0.5;
     const uvY = this.tmpVecC.y * 0.5 + 0.5;
     const halfFovRad = camera.fov * 0.5 * DEG;
-    const apparentR = (this.bhShadowWorldRadius / Math.max(1, dist * Math.tan(halfFovRad))) * 0.5;
+    const apparentR = (Math.tan(this.bhShadowRad) / Math.max(0.1, Math.tan(halfFovRad))) * 0.5;
     const edgeFade =
       (1 - smoothstep(0.85, 1.35, Math.abs(this.tmpVecC.x))) *
       (1 - smoothstep(0.85, 1.35, Math.abs(this.tmpVecC.y)));
     this.bhScreen.set(uvX, uvY, Math.max(0.015, Math.min(0.18, apparentR)), this.bhVisibility * edgeFade);
   }
 
-  /** Aligns camera-facing billboards/streaks and renders via SolarPost HDR pipeline. */
+  /**
+   * Synchronizes the roll-attenuated celestialCamera (periodic ±15° sway during 360° corkscrews)
+   * and rotates uStarDirWorld by the exact inverse roll delta so world specular reflections, shadows,
+   * and god-rays align sub-pixel with the rendered Sun and Black Hole (zero per-frame allocations).
+   */
+  private syncCelestialCamera(camera: THREE.PerspectiveCamera): void {
+    this.celestialCamera.position.copy(camera.position);
+    this.celestialCamera.fov = camera.fov;
+    this.celestialCamera.aspect = camera.aspect;
+    this.celestialCamera.near = camera.near;
+    this.celestialCamera.far = camera.far;
+    this.celestialCamera.projectionMatrix.copy(camera.projectionMatrix);
+    this.celestialCamera.projectionMatrixInverse.copy(camera.projectionMatrixInverse);
+
+    const pose = this.path?.poseAt?.(this.lastTrackTime);
+    if (pose) {
+      const trackRoll = pose.roll;
+      const celestialRoll = MAX_CELESTIAL_ROLL_RAD * Math.sin(trackRoll);
+      const deltaRoll = celestialRoll - trackRoll;
+      this.tmpFwdAxis.set(pose.fx, pose.fy, pose.fz).normalize();
+      this.tmpRollQuat.setFromAxisAngle(this.tmpFwdAxis, deltaRoll);
+      this.celestialCamera.quaternion.copy(this.tmpRollQuat).multiply(camera.quaternion);
+      this.tmpInvRollQuat.copy(this.tmpRollQuat).invert();
+      this.uStarDirWorld.value.copy(this.uStarDirCelestial.value).applyQuaternion(this.tmpInvRollQuat).normalize();
+    } else {
+      this.celestialCamera.quaternion.copy(camera.quaternion);
+      this.uStarDirWorld.value.copy(this.uStarDirCelestial.value);
+    }
+    this.celestialCamera.updateMatrixWorld();
+
+    // Keep celestial quad positions anchored on cameraPosition even on frame-0 prepare() before update().
+    this.starMesh.position.copy(camera.position).addScaledVector(this.uStarDirCelestial.value, STAR_DISTANCE);
+    if (this.bhMesh.visible) {
+      this.bhMesh.position.copy(camera.position).addScaledVector(this.bhDir, BH_DISTANCE);
+    }
+    if (this.cometGroup.visible) {
+      this.tmpVecB.copy(this.uStarDirWorld.value).negate().normalize();
+      this.tmpVecC.set(0, 0, 1);
+      this.tmpQuat.setFromUnitVectors(this.tmpVecC, this.tmpVecB);
+      this.cometTailMesh.quaternion.copy(this.tmpQuat);
+    }
+  }
+
+  /** Aligns celestial camera, billboards/streaks and renders via SolarPost HDR pipeline. */
   render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): void {
     renderer.getDrawingBufferSize(this.tmpSize);
     const halfFovRad = camera.fov * 0.5 * DEG;
     this.dustMat.uniforms.uProjScale!.value = (0.5 * this.tmpSize.y) / Math.max(0.1, Math.tan(halfFovRad));
 
-    // Align single-quad celestial & coma billboards cleanly to camera orientation (zero allocations).
-    this.promMesh.quaternion.copy(camera.quaternion);
-    if (this.bhMesh.visible) this.bhMesh.quaternion.copy(camera.quaternion);
+    this.syncCelestialCamera(camera);
+
+    // Only comet coma remains a camera-aligned billboard; G1 Sun & G5 Black Hole stay locked in 3D celestial space!
     if (this.cometGroup.visible) this.cometComaMesh.quaternion.copy(camera.quaternion);
 
     // Extract camera basis axes for peripheral climax warp streaks (zero allocations).
@@ -1440,10 +1727,16 @@ export class SolarLoomScene implements ScenarioScene {
     }
 
     if (!this.post) {
+      renderer.render(this.celestialScene, this.celestialCamera);
+      const prevAutoClear = renderer.autoClear;
+      renderer.autoClear = false;
+      renderer.clearDepth();
       renderer.render(this.scene, camera);
+      renderer.autoClear = prevAutoClear;
       return;
     }
-    this.updateBlackHoleScreen(camera);
+    this.updateBlackHoleScreen(this.celestialCamera);
+    this.postFrame.nebulaScene = this.pillarMesh.visible ? this.nebulaScene : null;
     this.postFrame.starHeat = this.uStarHeat.value;
     this.postFrame.coronaPulse = this.lastCoronaPulse;
     this.postFrame.buildup = this.uBuildup.value;
@@ -1471,8 +1764,6 @@ export class SolarLoomScene implements ScenarioScene {
     this.skyMat.dispose();
     this.starGeo.dispose();
     this.starMat.dispose();
-    this.promGeo.dispose();
-    this.promMat.dispose();
     this.bhGeo.dispose();
     this.bhMat.dispose();
     this.ribbonMat.dispose();
