@@ -1186,6 +1186,7 @@ ${SAFE_MATH_GLSL}
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
+uniform float uStarRadiusRad;
 uniform vec2 uHandoverRange;
 uniform float uIntroReveal;
 
@@ -1206,6 +1207,10 @@ void main() {
   vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
   vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
   vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float starAng = acos(clamp(dot(-v, l), -1.0, 1.0));
+  float starClear = smoothstep(uStarRadiusRad * 1.05, uStarRadiusRad * 1.65, starAng);
+  float alpha = endFade * starClear;
+  if (alpha < 0.02) discard;
   float ndotl = clamp(dot(n, l), 0.0, 1.0);
   float ndotv = clamp(dot(n, v), 0.0, 1.0);
   float rim = pow(max(1.0 - ndotv, 0.0), 4.2);
@@ -1217,7 +1222,7 @@ void main() {
   float flute = 0.88 + 0.12 * sin(atan(vLocalPos.z, vLocalPos.x) * 8.0);
   vec3 base = vec3(0.008, 0.011, 0.016) * collar * flute * (0.25 + 0.80 * ndotl);
   vec3 rimLight = uStarColor * (rim * 0.56 * (0.25 + 0.75 * ndotl) + spec * 0.40 * flute);
-  gl_FragColor = vec4(base + rimLight, endFade);
+  gl_FragColor = vec4(base + rimLight, alpha);
 }
 `;
 
@@ -1960,6 +1965,7 @@ ${SAFE_MATH_GLSL}
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
+uniform float uStarRadiusRad;
 uniform vec2 uHandoverRange;
 uniform vec2 uFarFadeRange;
 uniform float uIntroReveal;
@@ -1982,11 +1988,15 @@ void main() {
   vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
   vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
   vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float starAng = acos(clamp(dot(-v, l), -1.0, 1.0));
+  float starClear = smoothstep(uStarRadiusRad * 1.05, uStarRadiusRad * 1.65, starAng);
+  float alpha = endFade * starClear;
+  if (alpha < 0.02) discard;
   float ndotl = clamp(dot(n, l), 0.0, 1.0);
   float rim = pow(max(1.0 - clamp(dot(n, v), 0.0, 1.0), 0.0), 4.0);
   float flute = 0.88 + 0.12 * sin(atan(vLocalPos.z, vLocalPos.x) * 8.0);
   vec3 col = vec3(0.010, 0.013, 0.018) * flute * (0.25 + 0.75 * ndotl) + uStarColor * rim * 0.46;
-  gl_FragColor = vec4(col, endFade);
+  gl_FragColor = vec4(col, alpha);
 }
 `;
 
