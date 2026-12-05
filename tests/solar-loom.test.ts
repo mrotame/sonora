@@ -138,6 +138,7 @@ import {
   buildObsidianTorusGeometry,
   buildSpireGeometry,
   CELESTIAL_ROLL_COUPLING,
+  evalStarColors,
   SolarLoomScene,
 } from '../src/scenarios/solar-loom/scene.ts';
 
@@ -1798,6 +1799,7 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
       index: 3,
       startDistance: 3 * FAR_SEGMENT_LENGTH,
       length: FAR_SEGMENT_LENGTH,
+      speed: solarLoomLogic.config.speed,
       seed: deriveSeed(seed, 'seg-far', 3),
       worldSeed: seed,
       timeline: cometTl,
@@ -1873,7 +1875,7 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
       const ux = dx / dLen;
       const uy = dy / dLen;
       const uz = dz / dLen;
-      const sepDeg = angularSeparationRad([ux, uy, uz], starDir) / DEG;
+      const sepDeg = angularSeparationRad(ux, uy, uz, starDir[0], starDir[1], starDir[2]) / DEG;
       assert.ok(
         sepDeg >= COMET_MIN_STAR_SEPARATION_DEG - 1e-3,
         `comet overlapped star (${sepDeg.toFixed(2)}° < 18.0°) at t=${t.toFixed(2)}s`,
@@ -1902,7 +1904,7 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
     }
     const dirA = localDirAt(tA);
     const dirB = localDirAt(tB);
-    const sweepDeg = angularSeparationRad(dirA, dirB) / DEG;
+    const sweepDeg = angularSeparationRad(dirA[0], dirA[1], dirA[2], dirB[0], dirB[1], dirB[2]) / DEG;
     assert.ok(sweepDeg >= 35.0, `comet cross-sky bearing sweep ${sweepDeg.toFixed(1)}° < 35.0°`);
 
     // buildCometTailGeometry(): slim straighter inner ion core separated cleanly from curved outer dust tail.
@@ -1940,6 +1942,37 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
         COMET_DEBRIS_FRAG.includes('midGold') &&
         COMET_DEBRIS_FRAG.includes('* 1.45'),
       'Comet shaders must use warm white-gold 3-stop Ice->Fire bridge, moderated inner core, and brighter spark wake',
+    );
+  });
+
+  test('US5 (v10): vibrant Blue->Aqua->Champagne->Gold->Red thermal bridge with zero gray-olive dead zone across heat in [0.25..0.42]', () => {
+    const core = new THREE.Color();
+    const accent = new THREE.Color();
+    const hsvSat = (c: THREE.Color): number => {
+      const mx = Math.max(c.r, c.g, c.b);
+      const mn = Math.min(c.r, c.g, c.b);
+      return mx > 1e-6 ? (mx - mn) / mx : 0;
+    };
+    for (let h = 0.25; h <= 0.421; h += 0.01) {
+      evalStarColors(h, core, accent);
+      const sAccent = hsvSat(accent);
+      const sCore = hsvSat(core);
+      assert.ok(sAccent >= 0.45, `outAccent saturation collapsed to ${sAccent.toFixed(3)} < 0.45 at heat=${h.toFixed(2)}`);
+      assert.ok(sCore >= 0.28, `outCore saturation collapsed to ${sCore.toFixed(3)} < 0.28 at heat=${h.toFixed(2)}`);
+    }
+    evalStarColors(1.0, core, accent);
+    assert.ok(core.r > core.g && core.g > core.b, `outCore at heat=1.0 must satisfy R > G > B (${core.r}, ${core.g}, ${core.b})`);
+    assert.ok(accent.r > accent.g && accent.g > accent.b, `outAccent at heat=1.0 must satisfy R > G > B (${accent.r}, ${accent.g}, ${accent.b})`);
+    assert.ok(
+      STAR_UNIFIED_FRAG.includes('aquaCore') &&
+        STAR_UNIFIED_FRAG.includes('champCore') &&
+        STAR_UNIFIED_FRAG.includes('aquaHot') &&
+        STAR_UNIFIED_FRAG.includes('champHot') &&
+        STAR_UNIFIED_FRAG.includes('aquaPore') &&
+        STAR_UNIFIED_FRAG.includes('champPore') &&
+        STAR_UNIFIED_FRAG.includes('aquaRim') &&
+        STAR_UNIFIED_FRAG.includes('champRim'),
+      'SOLAR_PALETTE_GLSL must include luminous aqua-turquoise and champagne-amber intermediate stops across all four palettes',
     );
   });
 });
