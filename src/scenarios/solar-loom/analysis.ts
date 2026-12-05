@@ -181,6 +181,7 @@ export interface SolarLoomAnalysis {
 
 export const BH_PHYSICAL_SHADOW_R = 32.0;
 export const COMET_MIN_CLEARANCE_M = 240.0;
+export const COMET_MIN_STAR_SEPARATION_DEG = 18.0;
 
 export interface BlackHoleFlybySpec {
   readonly wx: number;
@@ -1933,14 +1934,12 @@ export function evaluateCometFlyby(
   vy /= vLen;
   vz /= vLen;
 
-  const dt = clampedT - cometEvent.anchorTimeS;
-  const dtSweep = clamp(dt, -16, 16);
+  const uSweep = clamp((clampedT - cometEvent.startS) / span, 0, 1);
   const sideSign = cometEvent.azimuthOffsetRad >= 0 ? 1 : -1;
-  // Cross-sky oblique arc anchored in local (H, V, F): sweeps from upper-flank across upper-center
-  // throughout [anchorTimeS - 8 s, anchorTimeS + 8 s] even during steep downward dives (pitch <= -30°).
-  const latOff = sideSign * (110 - dtSweep * 15);
-  const vertOff = 155 + dtSweep * 4.5;
-  const fwdOff = clamp(400 - dtSweep * 5.0, 340, 460);
+  // FR-007 (v10): Wide 640 m cross-sky diagonal traversal in roll-free pitch-aligned (H, V, F).
+  const latOff = sideSign * (-340.0 + 640.0 * uSweep);
+  const vertOff = 205.0 - 95.0 * uSweep + 28.0 * Math.sin(Math.PI * uSweep);
+  const fwdOff = clamp(425.0 - 45.0 * Math.sin(Math.PI * uSweep), 350.0, 460.0);
 
   let wx = refPose.x + hx * latOff + vx * vertOff + refPose.fx * fwdOff;
   let wy = refPose.y + hy * latOff + vy * vertOff + refPose.fy * fwdOff;
@@ -1962,23 +1961,92 @@ export function evaluateCometFlyby(
   }
 
   const invCamDist = 1 / Math.max(1e-4, camDistanceM);
-  const camToCometX = dx * invCamDist;
-  const camToCometY = dy * invCamDist;
-  const camToCometZ = dz * invCamDist;
+  let camToCometX = dx * invCamDist;
+  let camToCometY = dy * invCamDist;
+  let camToCometZ = dz * invCamDist;
 
-  // Tail blends reverse apparent cross-sky velocity with anti-solar radiation pressure (-starDir).
-  const revLen = Math.hypot(15, 4.5, 5.0);
-  const rvx = (hx * (sideSign * 15) - vx * 4.5 + refPose.fx * 5.0) / revLen;
-  const rvy = (hy * (sideSign * 15) - vy * 4.5 + refPose.fy * 5.0) / revLen;
-  const rvz = (hz * (sideSign * 15) - vz * 4.5 + refPose.fz * 5.0) / revLen;
+  // FR-007 (v10): Smooth orthogonal angular repulsion keeping >= 18.0° clearance from the Living Star center.
   const sLen = Math.hypot(starDir[0], starDir[1], starDir[2]) || 1;
-  const asx = -starDir[0] / sLen;
-  const asy = -starDir[1] / sLen;
-  const asz = -starDir[2] / sLen;
+  const sdx = starDir[0] / sLen;
+  const sdy = starDir[1] / sLen;
+  const sdz = starDir[2] / sLen;
+  const minSepRad = (COMET_MIN_STAR_SEPARATION_DEG + 0.5) * DEG;
+  const dotStar = clamp(camToCometX * sdx + camToCometY * sdy + camToCometZ * sdz, -1, 1);
+  if (Math.acos(dotStar) < minSepRad) {
+    let ox = camToCometX - sdx * dotStar;
+    let oy = camToCometY - sdy * dotStar;
+    let oz = camToCometZ - sdz * dotStar;
+    let oLen = Math.hypot(ox, oy, oz);
+    // Construct upward-biased orthogonal escape vector so repulsion glides smoothly over/around the star, never below deck.
+    const vDotS = vx * sdx + vy * sdy + vz * sdz;
+    let uxS = vx - sdx * vDotS;
+    let uyS = vy - sdy * vDotS;
+    let uzS = vz - sdz * vDotS;
+    const uSLen = Math.hypot(uxS, uyS, uzS);
+    if (uSLen > 1e-4) {
+      uxS /= uSLen;
+      uyS /= uSLen;
+      uzS /= uSLen;
+    } else {
+      uxS = hx;
+      uyS = hy;
+      uzS = hz;
+    }
+    if (oLen < 1e-3) {
+      ox = uxS;
+      oy = uyS;
+      oz = uzS;
+      oLen = Math.hypot(ox, oy, oz) || 1;
+    } else {
+      ox /= oLen;
+      oy /= oLen;
+      oz /= oLen;
+      if (ox * vx + oy * vy + oz * vz < -0.20) {
+        ox += uxS * 1.15;
+        oy += uyS * 1.15;
+        oz += uzS * 1.15;
+        const reDot = ox * sdx + oy * sdy + oz * sdz;
+        ox -= sdx * reDot;
+        oy -= sdy * reDot;
+        oz -= sdz * reDot;
+        oLen = Math.hypot(ox, oy, oz) || 1;
+        ox /= oLen;
+        oy /= oLen;
+        oz /= oLen;
+      }
+    }
+    const cosMin = Math.cos(minSepRad);
+    const sinMin = Math.sin(minSepRad);
+    camToCometX = sdx * cosMin + ox * sinMin;
+    camToCometY = sdy * cosMin + oy * sinMin;
+    camToCometZ = sdz * cosMin + oz * sinMin;
+    const cNorm = Math.hypot(camToCometX, camToCometY, camToCometZ) || 1;
+    camToCometX /= cNorm;
+    camToCometY /= cNorm;
+    camToCometZ /= cNorm;
+    wx = cameraPos[0] + camToCometX * camDistanceM;
+    wy = cameraPos[1] + camToCometY * camDistanceM;
+    wz = cameraPos[2] + camToCometZ * camDistanceM;
+  }
 
-  let tx = rvx * 0.62 + asx * 0.38;
-  let ty = rvy * 0.62 + asy * 0.38;
-  let tz = rvz * 0.62 + asz * 0.38;
+  // Tail blends reverse apparent wide cross-sky sweep velocity with anti-solar radiation pressure (-starDir).
+  const dLat = sideSign * 640.0;
+  const dVert = -95.0 + 28.0 * Math.PI * Math.cos(Math.PI * uSweep);
+  const dFwd = -45.0 * Math.PI * Math.cos(Math.PI * uSweep);
+  const rvxRaw = -(hx * dLat + vx * dVert + refPose.fx * dFwd);
+  const rvyRaw = -(hy * dLat + vy * dVert + refPose.fy * dFwd);
+  const rvzRaw = -(hz * dLat + vz * dVert + refPose.fz * dFwd);
+  const revLen = Math.hypot(rvxRaw, rvyRaw, rvzRaw) || 1;
+  const rvx = rvxRaw / revLen;
+  const rvy = rvyRaw / revLen;
+  const rvz = rvzRaw / revLen;
+  const asx = -sdx;
+  const asy = -sdy;
+  const asz = -sdz;
+
+  let tx = rvx * 0.65 + asx * 0.35;
+  let ty = rvy * 0.65 + asy * 0.35;
+  let tz = rvz * 0.65 + asz * 0.35;
   const tLen = Math.hypot(tx, ty, tz) || 1;
   tx /= tLen;
   ty /= tLen;
