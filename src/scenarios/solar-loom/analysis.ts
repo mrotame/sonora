@@ -2142,6 +2142,8 @@ function buildCorridorZones(input: CorridorZoneInput): {
   const isCompactMedium = !isShort && usableSpan < 64.0;
   const minDur = isShort ? Math.min(6.0, musicEndS * 0.30) : isCompactMedium ? Math.min(18.0, Math.max(11.0, (usableSpan - 10.6) * 0.45)) : 20.0;
   const maxDur = isShort ? 10.0 : isCompactMedium ? Math.min(24.0, minDur + 5.0) : 30.0;
+  const extendedMaxDur = isShort ? 10.0 : isCompactMedium ? Math.min(26.0, minDur + 6.0) : 36.0;
+  const maxOpenGapS = isShort ? 10.0 : 22.0;
   const targetDur = isShort ? 8.0 : isCompactMedium ? Math.min(20.0, (usableSpan - 10.8) * 0.49) : 25.0;
   const bufferS = isShort ? 3.5 : isCompactMedium ? 10.6 : 12.5;
   const minValidFragment = isShort ? 4.0 : 11.0;
@@ -2149,9 +2151,9 @@ function buildCorridorZones(input: CorridorZoneInput): {
   const zoneSeed = deriveSeed(worldSeed, 'corridor-zones');
   const cometEvent = macroEvents.find((e) => e.kind === 'ionic-comet');
   const astEvent = macroEvents.find((e) => e.kind === 'asteroid-belt');
-  const cometHalf = isShort ? 2.0 : 7.5;
-  const cometLo = cometEvent ? Math.max(cometEvent.startS, cometEvent.anchorTimeS - cometHalf) : 1;
-  const cometHi = cometEvent ? Math.min(cometEvent.endS, cometEvent.anchorTimeS + cometHalf) : -1;
+  // FR-012 (v10): Narrow normal-track Comet open-sky reserve strictly to [anchor - 6.0 s, anchor + 8.0 s].
+  const cometLo = cometEvent ? Math.max(cometEvent.startS, cometEvent.anchorTimeS - (isShort ? 2.0 : 6.0)) : 1;
+  const cometHi = cometEvent ? Math.min(cometEvent.endS, cometEvent.anchorTimeS + (isShort ? 2.0 : 8.0)) : -1;
   const hasCometReserve = cometEvent !== undefined && cometHi > cometLo + 0.5;
 
   const minBuf = isShort ? 2.5 : 10.5;
@@ -2253,9 +2255,9 @@ function buildCorridorZones(input: CorridorZoneInput): {
         continue;
       }
 
-      // If previous anchor is closer than minBuf, try extending prev to cover this climax if <= maxDur.
+      // If previous anchor is closer than minBuf, try extending prev to cover this climax if <= extendedMaxDur.
       if (prev && cand.c0 < prev.t1 + minBuf) {
-        const canExtendTo = Math.min(seg.hi, prev.t0 + maxDur);
+        const canExtendTo = Math.min(seg.hi, prev.t0 + extendedMaxDur);
         if (canExtendTo >= cand.c0 + 2.0) {
           prev.t1 = Math.min(canExtendTo, Math.max(prev.t1, cand.c1));
           continue;
@@ -2271,11 +2273,13 @@ function buildCorridorZones(input: CorridorZoneInput): {
       const effHi = hardHi - hardLo >= minValidFragment ? hardHi : seg.hi;
 
       const cDur = cand.c1 - cand.c0;
-      const desiredDur = clamp(Math.max(targetDur, cDur + 4.0), minDur, maxDur);
+      // FR-012 (v10): Extended climaxes (> 24 s) may stretch up to extendedMaxDur (36 s) to cover full climax resolution.
+      const spanMaxDur = cDur > 24.0 ? extendedMaxDur : maxDur;
+      const desiredDur = clamp(Math.max(targetDur, cDur + 4.0), minDur, spanMaxDur);
       const clampedDur = Math.min(desiredDur, effHi - hardLo);
       if (clampedDur < minValidFragment) continue;
 
-      const focusT = cDur > maxDur ? peakHeatTimeIn(cand.c0, cand.c1) : 0.5 * (cand.c0 + cand.c1);
+      const focusT = cDur > spanMaxDur ? peakHeatTimeIn(cand.c0, cand.c1) : 0.5 * (cand.c0 + cand.c1);
       let w0 = focusT - 0.5 * clampedDur;
       let w1 = w0 + clampedDur;
       if (w0 < hardLo) {
@@ -2358,7 +2362,71 @@ function buildCorridorZones(input: CorridorZoneInput): {
     }
   }
 
-  // Stage 3 (FR-012): Parity scoring for energetic thermal variety across Ring & Asteroid stretches.
+  // FR-012 (v10): Helper checking if a time gap spans the intentional Comet open-sky reserve [cometLo, cometHi].
+  const gapSpansComet = (tA: number, tB: number): boolean =>
+    hasCometReserve && tA < cometHi + 0.5 && tB > cometLo - 0.5;
+
+  // Stage 2b (v10 FR-012): Close any unintended non-comet post-intro gaps > maxOpenGapS (22 s) while preserving >= minBuf.
+  const closeExcessNonCometGaps = (): void => {
+    if (isShort || cleanWindows.length < 2) return;
+    for (let pass = 0; pass < 12; pass++) {
+      let changed = false;
+      for (let i = 0; i < cleanWindows.length - 1; i++) {
+        const prev = cleanWindows[i]!;
+        const next = cleanWindows[i + 1]!;
+        if (gapSpansComet(prev.t1, next.t0)) continue;
+        const gap = next.t0 - prev.t1;
+        if (gap <= maxOpenGapS + 1e-4) continue;
+        // If wide enough for two >= minBuf buffers + a compact 14–20 s bridge stretch, insert one cleanly.
+        if (gap >= 2 * minBuf + minValidFragment) {
+          const bridgeDur = clamp(gap - 2 * bufferS, Math.max(minValidFragment, 14.0), 20.0);
+          const center = 0.5 * (prev.t1 + next.t0);
+          const b0 = clamp(center - 0.5 * bridgeDur, prev.t1 + minBuf, next.t0 - minBuf - minValidFragment);
+          const b1 = Math.min(next.t0 - minBuf, b0 + bridgeDur);
+          if (b1 - b0 >= minValidFragment) {
+            cleanWindows.splice(i + 1, 0, { t0: b0, t1: b1, anchored: false });
+            changed = true;
+            break;
+          }
+        }
+        // Otherwise gently expand adjacent non-comet bounds toward each other (up to maxDur, then extendedMaxDur) keeping >= minBuf.
+        const need = gap - (maxOpenGapS - 0.25);
+        const capPrev = prev.anchored ? extendedMaxDur : maxDur;
+        const capNext = next.anchored ? extendedMaxDur : maxDur;
+        const availPrev = Math.max(0, capPrev - (prev.t1 - prev.t0));
+        const availNext = Math.max(0, capNext - (next.t1 - next.t0));
+        const addPrev = Math.min(availPrev, need * 0.5);
+        const addNext = Math.min(availNext, need - addPrev);
+        const remAfter = need - addPrev - addNext;
+        const extraPrev = remAfter > 0 ? Math.min(availPrev - addPrev, remAfter) : 0;
+        const totalAddPrev = addPrev + extraPrev;
+        const totalAddNext = addNext;
+        if (totalAddPrev + totalAddNext > 1e-3 && gap - (totalAddPrev + totalAddNext) >= minBuf) {
+          prev.t1 += totalAddPrev;
+          next.t0 -= totalAddNext;
+          changed = true;
+        }
+        // If gap still > maxOpenGapS because both unanchored spans hit maxDur (30 s), permit up to extendedMaxDur (36 s).
+        const remGap = next.t0 - prev.t1;
+        if (remGap > maxOpenGapS + 1e-4) {
+          const need2 = remGap - (maxOpenGapS - 0.25);
+          const availPrev2 = Math.max(0, extendedMaxDur - (prev.t1 - prev.t0));
+          const availNext2 = Math.max(0, extendedMaxDur - (next.t1 - next.t0));
+          const addP2 = Math.min(availPrev2, need2 * 0.5);
+          const addN2 = Math.min(availNext2, need2 - addP2);
+          if (addP2 + addN2 > 1e-3 && remGap - (addP2 + addN2) >= minBuf) {
+            prev.t1 += addP2;
+            next.t0 -= addN2;
+            changed = true;
+          }
+        }
+      }
+      if (!changed) break;
+    }
+  };
+  closeExcessNonCometGaps();
+
+  // Stage 3 (FR-012): Gap-bounded parity scoring for energetic thermal variety across Ring & Asteroid stretches.
   const isEnergeticWindow = (w: { t0: number; t1: number }): boolean => {
     const overlapsClimax = climaxSpans.some(
       (cs) => Math.min(w.t1, cs.t1) - Math.max(w.t0, cs.t0) >= 1.5,
@@ -2383,9 +2451,8 @@ function buildCorridorZones(input: CorridorZoneInput): {
   if (totalEnergetic >= 2) {
     const pR = evaluateParity(cleanWindows, 'rings');
     const pA = evaluateParity(cleanWindows, 'asteroids');
-    // If all energetic windows fell on identical index parity because of an odd count of calm filler windows
-    // between two energetic anchors, drop the single quietest unanchored calm filler between them to restore variety.
-    if (!pR.hasBoth && !pA.hasBoth && cleanWindows.length > 2) {
+    // If all energetic windows share identical index parity, restore variety WITHOUT ever opening a > 22 s non-comet gap!
+    if (!pR.hasBoth && !pA.hasBoth && cleanWindows.length >= 2) {
       let firstE = -1;
       let lastE = -1;
       for (let i = 0; i < cleanWindows.length; i++) {
@@ -2394,11 +2461,16 @@ function buildCorridorZones(input: CorridorZoneInput): {
           lastE = i;
         }
       }
+      // Option A: Drop quietest unanchored calm filler ONLY if resulting gap stays <= maxOpenGapS (22 s).
       let dropIdx = -1;
       let lowestHeat = Infinity;
       for (let i = firstE + 1; i < lastE; i++) {
         const w = cleanWindows[i]!;
         if (w.anchored || isEnergeticWindow(w)) continue;
+        const resultingGap = cleanWindows[i + 1]!.t0 - cleanWindows[i - 1]!.t1;
+        if (!isShort && !gapSpansComet(cleanWindows[i - 1]!.t1, cleanWindows[i + 1]!.t0) && resultingGap > maxOpenGapS) {
+          continue;
+        }
         const h = meanHeatFor(w.t0, w.t1);
         if (h < lowestHeat) {
           lowestHeat = h;
@@ -2407,7 +2479,58 @@ function buildCorridorZones(input: CorridorZoneInput): {
       }
       if (dropIdx >= 0) {
         cleanWindows.splice(dropIdx, 1);
+      } else {
+        // Option B: Insert a compact 16–20 s (or >= minValidFragment) intermediate stretch in the widest free gap between firstE and lastE.
+        let bestInsertIdx = -1;
+        let bestLo = 0;
+        let bestHi = 0;
+        let bestSpan = 0;
+        for (let i = firstE; i < lastE; i++) {
+          const gLo = cleanWindows[i]!.t1 + minBuf;
+          const gHi = cleanWindows[i + 1]!.t0 - minBuf;
+          const subRanges: { lo: number; hi: number }[] = [];
+          if (!gapSpansComet(gLo, gHi)) {
+            subRanges.push({ lo: gLo, hi: gHi });
+          } else {
+            if (cometLo - minBuf - gLo >= minValidFragment) subRanges.push({ lo: gLo, hi: Math.min(gHi, cometLo) });
+            if (gHi - Math.max(gLo, cometHi) >= minValidFragment) subRanges.push({ lo: Math.max(gLo, cometHi), hi: gHi });
+          }
+          for (const sr of subRanges) {
+            const avail = sr.hi - sr.lo;
+            if (avail >= minValidFragment && avail > bestSpan) {
+              bestSpan = avail;
+              bestInsertIdx = i + 1;
+              bestLo = sr.lo;
+              bestHi = sr.hi;
+            }
+          }
+        }
+        if (bestInsertIdx >= 0) {
+          const bridgeDur = clamp(bestSpan, minValidFragment, isShort ? 8.0 : 20.0);
+          const center = 0.5 * (bestLo + bestHi);
+          const b0 = clamp(center - 0.5 * bridgeDur, bestLo, bestHi - minValidFragment);
+          const b1 = Math.min(bestHi, b0 + bridgeDur);
+          cleanWindows.splice(bestInsertIdx, 0, { t0: b0, t1: b1, anchored: false });
+        } else if (!isShort) {
+          // Option C: Trim two adjacent unanchored/oversized spans slightly inside (firstE..lastE) if needed to seat a compact bridge,
+          // or if impossible without violating minBuf, split the longest non-anchored filler window > 2 * minValidFragment + minBuf.
+          for (let i = firstE; i <= lastE; i++) {
+            const w = cleanWindows[i]!;
+            const dur = w.t1 - w.t0;
+            if (!w.anchored && dur >= 2 * minValidFragment + minBuf) {
+              const half = 0.5 * (dur - minBuf);
+              cleanWindows.splice(
+                i,
+                1,
+                { t0: w.t0, t1: w.t0 + half, anchored: false },
+                { t0: w.t1 - half, t1: w.t1, anchored: false },
+              );
+              break;
+            }
+          }
+        }
       }
+      closeExcessNonCometGaps();
     }
   }
 
