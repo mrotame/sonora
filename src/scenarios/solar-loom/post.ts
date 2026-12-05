@@ -96,9 +96,12 @@ void main() {
   float selfOpen = 1.0 - clamp(textureLod(tScene, vUv, 0.0).a, 0.0, 1.0);
   float foregroundMask = mix(0.10, 1.0, selfOpen);
 
-  // High-contrast angular crepuscular shaft modulation + tight radial falloff keeping outer velvet-black space crisp.
+  // Low-frequency 3-prime-harmonic organic corona modulation (zero pinwheel spokes; real geometry occlusion defines beams).
   float ang = atan(off.y, off.x);
-  float shaftOrganic = 0.65 + 0.35 * sin(ang * 11.0 + uTime * 0.12) * cos(ang * 6.0 - uTime * 0.08);
+  float shaftOrganic = 0.84
+    + 0.07 * sin(ang * 3.0 + uTime * 0.11)
+    + 0.05 * cos(ang * 5.0 - uTime * 0.07)
+    + 0.04 * sin(ang * 7.0 + uTime * 0.05);
   float rayPunch = pow(rayVis, 1.25);
   float wideFalloff = exp(-rDist * rDist * mix(11.5, 8.2, uStarHeat));
   float tightHalo = exp(-rDist * mix(12.5, 8.2, uStarHeat)) * (0.32 + 0.24 * uStarHeat);
