@@ -182,27 +182,48 @@ function buildCelestialBasis(
   outQuat.setFromRotationMatrix(scratchMat);
 }
 
-/** Evaluates continuous Cool Blue -> Golden Sun -> Vivid Crimson Red Giant linear RGB on CPU. */
-function evalStarColors(heat: number, outCore: THREE.Color, outAccent: THREE.Color): void {
-  const t1 = smoothstep(0.18, 0.48, heat);
+/** Evaluates continuous Cool Blue -> Aqua-Turquoise -> Champagne-Amber -> Golden Sun -> Thermonuclear Red Giant linear RGB on CPU. */
+export function evalStarColors(heat: number, outCore: THREE.Color, outAccent: THREE.Color): void {
+  const tA = smoothstep(0.16, 0.30, heat);
+  const tB = smoothstep(0.28, 0.42, heat);
+  const tC = smoothstep(0.40, 0.54, heat);
   const t2 = smoothstep(0.62, 0.88, heat);
-  // Starlight: Sky-Blue (0.55, 0.86, 1.0) -> Golden Sun (1.0, 0.76, 0.24) -> Crimson Orange (1.0, 0.22, 0.08)
-  const cr1 = 0.55 + (1.0 - 0.55) * t1;
-  const cg1 = 0.86 + (0.76 - 0.86) * t1;
-  const cb1 = 1.0 + (0.24 - 1.0) * t1;
-  outCore.setRGB(
-    cr1 + (1.0 - cr1) * t2,
-    cg1 + (0.22 - cg1) * t2,
-    cb1 + (0.08 - cb1) * t2,
+  const mix3 = (
+    a0: number, a1: number, a2: number,
+    b0: number, b1: number, b2: number,
+    c0: number, c1: number, c2: number,
+    d0: number, d1: number, d2: number,
+    e0: number, e1: number, e2: number,
+    out: THREE.Color,
+  ): void => {
+    let r = a0 + (b0 - a0) * tA;
+    let g = a1 + (b1 - a1) * tA;
+    let b = a2 + (b2 - a2) * tA;
+    r += (c0 - r) * tB;
+    g += (c1 - g) * tB;
+    b += (c2 - b) * tB;
+    r += (d0 - r) * tC;
+    g += (d1 - g) * tC;
+    b += (d2 - b) * tC;
+    out.setRGB(r + (e0 - r) * t2, g + (e1 - g) * t2, b + (e2 - b) * t2);
+  };
+  // Starlight: Cool Blue -> Luminous Aqua -> Bright Champagne-Amber -> Golden Sun -> Thermonuclear Red Giant (R > G > B)
+  mix3(
+    0.52, 0.86, 1.00,
+    0.20, 0.98, 0.82,
+    1.00, 0.84, 0.24,
+    1.00, 0.72, 0.18,
+    0.98, 0.22, 0.02,
+    outCore,
   );
-  // Track/Ring Accent: Electric Cyan (0.12, 0.90, 1.0) -> Molten Gold (1.0, 0.66, 0.10) -> Fiery Scarlet (1.0, 0.24, 0.06)
-  const ar1 = 0.12 + (1.0 - 0.12) * t1;
-  const ag1 = 0.90 + (0.66 - 0.90) * t1;
-  const ab1 = 1.0 + (0.10 - 1.0) * t1;
-  outAccent.setRGB(
-    ar1 + (1.0 - ar1) * t2,
-    ag1 + (0.24 - ag1) * t2,
-    ab1 + (0.06 - ab1) * t2,
+  // Track/Ring Accent: Electric Cyan -> Vivid Turquoise -> Champagne-Gold -> Molten Gold -> Fiery Scarlet (R > G > B)
+  mix3(
+    0.12, 0.90, 1.00,
+    0.04, 1.00, 0.74,
+    1.00, 0.84, 0.14,
+    1.00, 0.66, 0.10,
+    1.00, 0.22, 0.03,
+    outAccent,
   );
 }
 
