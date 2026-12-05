@@ -52,6 +52,8 @@ import {
   projectStarToReferenceNdc,
   SOLAR_LOOM_FOV,
   SOLAR_LOOM_SPEED,
+  SOLAR_LOOM_STAR_BANK_MIN_NDC_Y,
+  SOLAR_LOOM_STAR_BANK_ROLL_THRESH_DEG,
   SOLAR_LOOM_STAR_MIN_NDC_Y,
   SOLAR_LOOM_STAR_REF_ASPECT,
   STAR_FOV_COMPENSATION,
@@ -95,6 +97,7 @@ import { solarLoomLogic, type SolarLoomParams } from '../src/scenarios/solar-loo
 import {
   ASTEROID_FRAG,
   ASTEROID_VERT,
+  BH_QUAD_FRAG,
   CANYON_PILLAR_FRAG,
   COMET_CORE_FRAG,
   COMET_DEBRIS_FRAG,
@@ -433,14 +436,18 @@ describe('Solar Loom v7 — Determinism, Noise Volume, 3D Orbital Spline, Wave F
           proj.dotForward > 0 && Math.abs(proj.ndcX) <= 0.98 && Math.abs(proj.ndcY) <= 0.98,
           `${name}: star outside 1.58 ref frame at t=${t.toFixed(2)}s (dot=${proj.dotForward.toFixed(3)}, ndc=${proj.ndcX.toFixed(3)},${proj.ndcY.toFixed(3)})`,
         );
-        // US3 (FR-007 / SC-003): outside corkscrew-360 windows, Living Star stays above the glass highway horizon (ndcY >= -0.05).
+        // US8 (FR-016): tiered non-corkscrew star framing (>= -0.05 for |roll| <= 25°, >= -0.12 for steep pure banks |roll| > 25°).
         const inCorkWindow = analysis.rollEvents.some(
-          (ev) => ev.kind === 'corkscrew-360' && t >= ev.t0 - 1.55 && t <= ev.t1 + 1.55,
+          (ev) => ev.kind === 'corkscrew-360' && t >= ev.t0 - 0.40 && t <= ev.t1 + 0.40,
         );
         if (!inCorkWindow) {
+          const wrappedRollDeg = Math.abs(pose.roll - Math.round(pose.roll / (Math.PI * 2)) * Math.PI * 2) / DEG;
+          const floorY = wrappedRollDeg <= SOLAR_LOOM_STAR_BANK_ROLL_THRESH_DEG
+            ? SOLAR_LOOM_STAR_MIN_NDC_Y
+            : SOLAR_LOOM_STAR_BANK_MIN_NDC_Y;
           assert.ok(
-            proj.ndcY >= SOLAR_LOOM_STAR_MIN_NDC_Y - 1e-3,
-            `${name}: star sank below highway horizon outside corkscrew at t=${t.toFixed(2)}s (ndcY=${proj.ndcY.toFixed(3)} < ${SOLAR_LOOM_STAR_MIN_NDC_Y})`,
+            proj.ndcY >= floorY - 1e-3,
+            `${name}: star sank below tiered horizon outside corkscrew at t=${t.toFixed(2)}s (roll=${wrappedRollDeg.toFixed(1)}°, ndcY=${proj.ndcY.toFixed(3)} < ${floorY})`,
           );
         }
 
@@ -1129,9 +1136,13 @@ describe('Solar Loom v4 — US1: 1:1 Celestial Roll, Portal Breathing Zones & Cl
       const p = extPath.poseAt!(t);
       const proj = projectStarToReferenceNdc(p, extPath.fovAt!(t), extStar, SOLAR_LOOM_STAR_REF_ASPECT);
       assert.equal(proj.halfVisible, true, `extended climax track star < 50% visible at t=${t}`);
-      const inCork = extA.rollEvents.some((ev) => ev.kind === 'corkscrew-360' && t >= ev.t0 - 1.55 && t <= ev.t1 + 1.55);
+      const inCork = extA.rollEvents.some((ev) => ev.kind === 'corkscrew-360' && t >= ev.t0 - 0.40 && t <= ev.t1 + 0.40);
       if (!inCork) {
-        assert.ok(proj.ndcY >= SOLAR_LOOM_STAR_MIN_NDC_Y - 1e-3, `extended climax track star sank below deck at t=${t} (ndcY=${proj.ndcY.toFixed(3)})`);
+        const wrappedRollDeg = Math.abs(p.roll - Math.round(p.roll / (Math.PI * 2)) * Math.PI * 2) / DEG;
+        const floorY = wrappedRollDeg <= SOLAR_LOOM_STAR_BANK_ROLL_THRESH_DEG
+          ? SOLAR_LOOM_STAR_MIN_NDC_Y
+          : SOLAR_LOOM_STAR_BANK_MIN_NDC_Y;
+        assert.ok(proj.ndcY >= floorY - 1e-3, `extended climax track star sank below tiered floor at t=${t} (roll=${wrappedRollDeg.toFixed(1)}°, ndcY=${proj.ndcY.toFixed(3)} < ${floorY})`);
       }
     }
   });
@@ -2065,6 +2076,70 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
     assert.ok(finalSpan, 'expected anchored corridor stretch covering the 35 s final climax');
     const finalDur = finalSpan.t1 - finalSpan.t0;
     assert.ok(finalDur > 30.0 && finalDur <= 36.05, `expected extended final climax span in (30, 36] s, got ${finalDur.toFixed(2)}s`);
+  });
+
+  test('US8 (v10): unclipped 2.85x extreme-FOV Black Hole & tiered non-corkscrew star framing (>= -0.05 level/pre-climax, >= -0.12 steep bank)', () => {
+    assert.equal(SOLAR_LOOM_STAR_MIN_NDC_Y, -0.05);
+    assert.equal(SOLAR_LOOM_STAR_BANK_MIN_NDC_Y, -0.12);
+    assert.equal(SOLAR_LOOM_STAR_BANK_ROLL_THRESH_DEG, 25.0);
+
+    // Multi-climax track with phrased corkscrews + ±35-50° pure bank breathers & pre-climax transitions.
+    const tl = makeTimeline({
+      durationS: 160,
+      peakEnergyRms: 0.38,
+      fn: (t) => {
+        const hot = (t >= 48 && t <= 76) || (t >= 106 && t <= 140);
+        return {
+          energy: hot ? 0.96 : 0.20,
+          bass: hot ? 0.90 : 0.18,
+          mid: hot ? 0.72 : 0.25,
+          high: hot ? 0.68 : 0.20,
+          flux: hot ? 0.72 : 0.08,
+        };
+      },
+    });
+    const seed = seedFor('v10-us8-tiered-framing');
+    const a = analyzeSolarLoom(tl, seed);
+    const path = createSolarLoomPath(tl, seed);
+    const starDir = starDirectionAt(seed);
+    let levelChecked = 0;
+    let bankChecked = 0;
+    for (let t = 0; t <= tl.musicEndS; t += 0.1) {
+      const p = path.poseAt!(t);
+      const proj = projectStarToReferenceNdc(p, path.fovAt!(t), starDir, SOLAR_LOOM_STAR_REF_ASPECT);
+      assert.equal(proj.halfVisible, true, `star < 50% visible at t=${t.toFixed(2)}s`);
+      const inCork = a.rollEvents.some((ev) => ev.kind === 'corkscrew-360' && t >= ev.t0 - 0.40 && t <= ev.t1 + 0.40);
+      if (inCork) continue;
+      const wrappedRollDeg = Math.abs(p.roll - Math.round(p.roll / (Math.PI * 2)) * Math.PI * 2) / DEG;
+      if (wrappedRollDeg <= SOLAR_LOOM_STAR_BANK_ROLL_THRESH_DEG) {
+        levelChecked++;
+        assert.ok(
+          proj.ndcY >= SOLAR_LOOM_STAR_MIN_NDC_Y - 1e-3,
+          `level/pre-climax star sank below -0.05 at t=${t.toFixed(2)}s (roll=${wrappedRollDeg.toFixed(1)}°, ndcY=${proj.ndcY.toFixed(3)})`,
+        );
+      } else {
+        bankChecked++;
+        assert.ok(
+          proj.ndcY >= SOLAR_LOOM_STAR_BANK_MIN_NDC_Y - 1e-3,
+          `steep pure bank star sank below -0.12 at t=${t.toFixed(2)}s (roll=${wrappedRollDeg.toFixed(1)}°, ndcY=${proj.ndcY.toFixed(3)})`,
+        );
+      }
+    }
+    assert.ok(levelChecked >= 200, `expected >= 200 level/moderate samples, got ${levelChecked}`);
+    assert.ok(bankChecked >= 20, `expected >= 20 steep pure bank samples, got ${bankChecked}`);
+
+    // Black Hole 2.85x quad clearance & smooth r=3.55 outer fade / crisp single front crossing shader contract.
+    assert.ok(
+      BH_QUAD_FRAG.includes('smoothstep(3.55, 2.85, r)') &&
+        BH_QUAD_FRAG.includes('smoothstep(3.52, 1.38, eqR)') &&
+        BH_QUAD_FRAG.includes('smoothstep(0.08, -0.16, pr.y)'),
+      'BH_QUAD_FRAG must fade outer accretion disk cleanly by r = 3.55 and use crisp single front equatorial mask',
+    );
+    const sceneSrc = readFileSync(resolve(process.cwd(), 'src/scenarios/solar-loom/scene.ts'), 'utf8');
+    assert.ok(
+      sceneSrc.includes('this.bhFlyby.outerDiskRadiusM * 2.85'),
+      'scene.ts must scale bhMesh to outerDiskRadiusM * 2.85 for unclipped extreme-FOV clearance',
+    );
   });
 });
 
