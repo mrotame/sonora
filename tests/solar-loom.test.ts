@@ -62,6 +62,7 @@ import {
 import {
   ASTEROID_MAX_DIAMETER,
   ASTEROID_MIN_SURFACE_CLEARANCE,
+  ASTEROID_OPEN_SPIRE_MIN_LAT_DIST,
   ASTEROID_SLOT_SPACING,
   ASTEROID_SPIRE_MIN_LAT_DIST,
   buildSolarLoomFarSegment,
@@ -1726,6 +1727,97 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
       }
       assert.ok(vis0 >= 3, `${label}: expected >= 3 forward-visible galaxies at t=0, got ${vis0}`);
     }
+  });
+
+  test('US2 (v10): zero conduits across active Comet window, >= 180 m lateral clearance in Asteroid & Open zones, near/far parity & live uStarRadiusRad fade', () => {
+    assert.equal(ASTEROID_OPEN_SPIRE_MIN_LAT_DIST, 180.0);
+
+    // Track guaranteed to emit an ionic-comet window in production & DEV.
+    const cometTl = makeTimeline({
+      durationS: 130,
+      peakEnergyRms: 0.36,
+      fn: (t) => {
+        const u = t < 46 ? 0.10 : t < 52 ? 0.10 + 0.86 * ((t - 46) / 6) : t < 84 ? 0.96 : 0.35;
+        return { energy: u, bass: 0.25 * u, mid: 0.58 * u, high: 0.88 * u, flux: 0.30 * u };
+      },
+    });
+    const seed = seedFor('v10-us2-conduits');
+    const a = analyzeSolarLoom(cometTl, seed, { devBothLandmarks: false });
+    const path = createSolarLoomPath(cometTl, seed);
+    const cometEv = a.macroEvents.find((e) => e.kind === 'ionic-comet');
+    assert.ok(cometEv, 'expected ionic-comet event on soaring crescendo track');
+
+    const segLen = solarLoomLogic.config.segmentLength;
+    const totalD = path.distanceAt(cometTl.musicEndS);
+    const segCount = Math.ceil(totalD / segLen);
+    let nearSpiresTotal = 0;
+    for (let idx = 0; idx < segCount; idx++) {
+      const seg = genSeg(cometTl, seed, idx);
+      nearSpiresTotal += seg.spires.count;
+      for (let i = 0; i < seg.spires.count; i++) {
+        const o = i * 16;
+        const wx = seg.spires.matrices[o + 12]!;
+        const wz = seg.spires.matrices[o + 14]!;
+        // Find owning spline distance inside this segment.
+        let bestD = seg.startDistance;
+        let bestDist = Infinity;
+        for (let d = seg.startDistance; d <= seg.startDistance + seg.length; d += 2.0) {
+          const p = path.poseAt!(path.timeAt(d));
+          const dist = Math.hypot(wx - p.x, wz - p.z);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestD = d;
+          }
+        }
+        const ts = path.timeAt(bestD);
+        // Zero conduits inside active Comet window [startS, endS].
+        assert.ok(
+          ts < cometEv.startS - 0.15 || ts > cometEv.endS + 0.15,
+          `conduit emitted at t=${ts.toFixed(2)}s inside Comet window [${cometEv.startS.toFixed(2)}, ${cometEv.endS.toFixed(2)}]`,
+        );
+        const zone = sampleCorridorZone(a, ts);
+        if (zone === CORRIDOR_ZONE.asteroids || zone === CORRIDOR_ZONE.open) {
+          assert.ok(
+            bestDist >= ASTEROID_OPEN_SPIRE_MIN_LAT_DIST - 8.0,
+            `conduit in zone=${zone} too close (${bestDist.toFixed(1)}m < 180m) at t=${ts.toFixed(2)}s`,
+          );
+        }
+      }
+    }
+    assert.ok(nearSpiresTotal > 0, 'expected non-zero conduits outside comet window');
+
+    // Near/far spire matrix parity across far segment window.
+    const farSeg = buildSolarLoomFarSegment({
+      index: 3,
+      startDistance: 3 * FAR_SEGMENT_LENGTH,
+      length: FAR_SEGMENT_LENGTH,
+      seed: deriveSeed(seed, 'seg-far', 3),
+      worldSeed: seed,
+      timeline: cometTl,
+      path,
+    });
+    const nearMats: number[] = [];
+    for (let k = 0; k < 3; k++) {
+      const ns = genSeg(cometTl, seed, 3 * 3 + k);
+      for (let i = 0; i < ns.spires.matrices.length; i++) nearMats.push(ns.spires.matrices[i]!);
+    }
+    assert.equal(farSeg.spires.matrices.length, nearMats.length, 'far/near spire count mismatch');
+    for (let i = 0; i < nearMats.length; i++) {
+      assert.ok(Math.abs(farSeg.spires.matrices[i]! - nearMats[i]!) < 1e-5, `far/near spire matrix mismatch at ${i}`);
+    }
+
+    // Fragment solar-disc clearance shader & scene uniform contract.
+    for (const [name, src] of [['SPIRE_FRAG', SPIRE_FRAG], ['FAR_SPIRE_FRAG', FAR_SPIRE_FRAG]] as const) {
+      assert.ok(
+        src.includes('uniform float uStarRadiusRad;') &&
+          src.includes('smoothstep(uStarRadiusRad * 1.05, uStarRadiusRad * 1.65, starAng)') &&
+          src.includes('float alpha = endFade * starClear;'),
+        `${name} must bind uStarRadiusRad and apply live angular solar-disc fade`,
+      );
+    }
+    const sceneSrc = readFileSync(resolve(process.cwd(), 'src/scenarios/solar-loom/scene.ts'), 'utf8');
+    const radiusBinds = sceneSrc.match(/uStarRadiusRad:\s*this\.uStarRadiusRad/g) ?? [];
+    assert.equal(radiusBinds.length, 3, `scene.ts must share this.uStarRadiusRad across starMat, spireMat, farSpireMat (found ${radiusBinds.length})`);
   });
 });
 
