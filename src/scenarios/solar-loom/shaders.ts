@@ -948,20 +948,6 @@ varying vec3 vLocalPos;
 varying float vChannelMask;
 varying vec2 vRingMeta;
 
-float hash11(float p) {
-  p = fract(p * 0.1031);
-  p *= p + 33.33;
-  p *= p + p;
-  return fract(p);
-}
-
-float noise1D(float x) {
-  float i = floor(x);
-  float f = fract(x);
-  float u = f * f * (3.0 - 2.0 * f);
-  return mix(hash11(i), hash11(i + 1.0), u);
-}
-
 void main() {
   if (uIntroReveal <= 0.001) discard;
   if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
@@ -1012,19 +998,20 @@ void main() {
              + uStarColor * (0.48 * spec * ribBand + 0.28 * sunReflBevel * ribBand + 0.14 * fresnel)
              + uAccentColor * (innerBounce + outerRimAccent);
 
-  // Procedural jagged high-voltage lightning arc dancing along inner circumference in climaxes.
+  // Seamless 360°-periodic organic plasma arcs via unit-circle (cos(ang), sin(ang)) sampling in tNoise (zero 9-o'clock seam).
   float climaxPlasma = clamp(vRingMeta.x, 0.0, 1.0);
   float zNorm = clamp(vLocalPos.z / 0.62, -1.0, 1.0);
-  float arcCoord = ang * 8.5 + vRingMeta.y * 19.0;
-  float jag1 = noise1D(arcCoord + uTime * 11.0) - 0.5;
-  float jag2 = (noise1D(arcCoord * 2.9 - uTime * 18.0) - 0.5) * 0.52;
-  float arcCenter = (jag1 + jag2) * 1.10;
-  float boltA = exp(-abs(zNorm - arcCenter) * 16.0);
-  float boltB = exp(-abs(zNorm + arcCenter * 0.78) * 20.0);
-  float hotspots = pow(noise1D(ang * 5.0 + uTime * 7.5 + vRingMeta.y * 31.0), 3.4);
-  float lightning = (boltA * 1.15 + boltB * 0.75 + hotspots * 1.7) * climaxPlasma * distPulse;
+  vec2 ringUnit = vec2(cos(ang), sin(ang));
+  vec4 pN1 = texture(tNoise, vec3(ringUnit * 1.35 + vec2(vRingMeta.y * 3.1, -vRingMeta.y * 2.3), uTime * 0.42));
+  vec4 pN2 = texture(tNoise, vec3(ringUnit * 3.20 + vec2(-vRingMeta.y * 1.7, vRingMeta.y * 4.1), -uTime * 0.68 + vRingMeta.y * 5.7));
+  float arcCenter = (pN1.r - 0.5) * 0.95 + (pN2.g - 0.5) * 0.45;
+  float burstMask = smoothstep(0.32, 0.78, pN1.g * 0.65 + pN2.b * 0.35);
+  float boltA = exp(-abs(zNorm - arcCenter) * 24.0) * (0.45 + 0.55 * burstMask);
+  float boltB = exp(-abs(zNorm + arcCenter * 0.72) * 28.0) * smoothstep(0.40, 0.85, pN2.r);
+  float hotspots = pow(clamp(pN1.b * 0.55 + pN2.a * 0.45, 0.0, 1.0), 3.4);
+  float lightning = (boltA * 1.10 + boltB * 0.70 + hotspots * 0.55) * climaxPlasma * distPulse;
 
-  // 2) Polished curved inner metallic barrel catching sweeping solar reflection with tightened edgeSpill.
+  // 2) Polished curved inner metallic barrel with restrained cool nebula reflection and shoulder-compressed climax radiance.
   float sunReflBroad = pow(clamp(dot(reflDir, l), 0.0, 1.0), 6.5);
   float sunReflMed   = pow(clamp(dot(reflDir, l), 0.0, 1.0), 26.0);
   float sunReflSharp = pow(clamp(dot(reflDir, l), 0.0, 1.0), 96.0);
@@ -1032,17 +1019,19 @@ void main() {
   float barrelBrush = 0.88 + 0.12 * sin(vLocalPos.z * 26.0 + ang * 16.0);
   float edgeSpill = smoothstep(0.72, 0.98, abs(vLocalPos.z) / 0.48);
   vec3 hotSolar = mix(uStarColor, starHotPalette(uStarHeat), 0.55);
-  vec3 innerBarrel = vec3(0.020, 0.024, 0.034) * recessAo * (0.48 + 0.85 * wrapSun)
-                   + envNeb * (0.46 + 0.85 * fresnel) * barrelBrush
-                   + uStarColor * (sunReflBroad * 0.95 + wrapSun * 0.28) * barrelBrush
-                   + hotSolar * (sunReflMed * 1.50 + sunReflSharp * 2.25) * barrelBrush
-                   + mix(uAccentColor, hotSolar, 0.30) * edgeSpill * (0.32 * distGlow + steadyFill)
-                   + vec3(1.0, 0.94, 0.72) * lightning * 2.5;
+  vec3 barrelBase = vec3(0.020, 0.024, 0.034) * recessAo * (0.48 + 0.85 * wrapSun)
+                  + envNeb * (0.16 + 0.35 * fresnel) * barrelBrush;
+  vec3 barrelHi = uStarColor * (sunReflBroad * 0.95 + wrapSun * 0.28) * barrelBrush
+                + hotSolar * (sunReflMed * 1.50 + sunReflSharp * 2.25) * barrelBrush
+                + mix(uAccentColor, hotSolar, 0.30) * edgeSpill * (0.32 * distGlow + steadyFill)
+                + vec3(1.0, 0.94, 0.72) * lightning * 2.1;
+  vec3 innerBarrel = barrelBase + barrelHi / (1.0 + 0.55 * barrelHi);
 
-  // 3) Dual steady always-lit HDR neon accent strips framing both sides of the inner barrel (zero beat strobing).
+  // 3) Dual steady always-lit HDR neon accent strips with smooth highlight shoulder compression.
   float neonPower = 0.86 * distGlow + steadyFill;
-  vec3 neonStrip = mix(uAccentColor, starHotPalette(uStarHeat), 0.42) * neonPower
-                 + vec3(1.0, 0.95, 0.78) * lightning * 1.95;
+  vec3 neonRaw = mix(uAccentColor, starHotPalette(uStarHeat), 0.42) * neonPower
+               + vec3(1.0, 0.95, 0.78) * lightning * 1.65;
+  vec3 neonStrip = neonRaw / (1.0 + 0.55 * neonRaw);
 
   vec3 col = shell * isShell + innerBarrel * isInnerBarrel + neonStrip * isNeon;
   // Subtle plasma & neon spill onto adjacent front bevel during high-energy climaxes.

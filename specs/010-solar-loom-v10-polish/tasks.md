@@ -76,7 +76,7 @@ description: "Actionable, dependency-ordered task list for The Solar Loom v10 Ci
 
 **Independent Test**: Verify via shader contract assertions in `tests/solar-loom.test.ts` (periodic `cos(ang), sin(ang)` sampling in `tNoise`, absence of `noise1D(ang * 8.5)`, shoulder roll-off compression, restrained `envNeb` barrel weight) and close-up GPU inspection of cool and hot Ring Stretches.
 
-- [ ] T011 [US3] Refactor `RING_FRAG` in `src/scenarios/solar-loom/shaders.ts` to replace non-periodic `noise1D(ang * 8.5)` lightning with `360°`-periodic `(cos(ang), sin(ang))` sampling in `tNoise`, reduce `hotspots` gain (`1.7 -> 0.55`), apply smooth shoulder compression `x / (1.0 + 0.55 * x)` on combined inner-barrel/neon peak radiance, and lower cool `envNeb` barrel weighting (`0.16 + 0.35 * fresnel`)
+- [X] T011 [US3] Refactor `RING_FRAG` in `src/scenarios/solar-loom/shaders.ts` to replace non-periodic `noise1D(ang * 8.5)` lightning with `360°`-periodic `(cos(ang), sin(ang))` sampling in `tNoise`, reduce `hotspots` gain (`1.7 -> 0.55`), apply smooth shoulder compression `x / (1.0 + 0.55 * x)` on combined inner-barrel/neon peak radiance, and lower cool `envNeb` barrel weighting (`0.16 + 0.35 * fresnel`)
 - [ ] T012 [US3] Add shader contract assertions verifying periodic `cos/sin` plasma evaluation (zero `noise1D(ang * 8.5)` seam), shoulder roll-off compression, and restrained `envNeb` reflection weighting in `RING_FRAG` in `tests/solar-loom.test.ts`
 
 **Checkpoint**: User Story 3 is independently complete — climax mega-ring plasma is mathematically seam-free and highlight-controlled.
