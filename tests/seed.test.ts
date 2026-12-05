@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createRng, createWorldSeed, deriveSeed, rand, rand2 } from '../src/world/identity/seed.ts';
+import {
+  createRng,
+  createScenarioSeed,
+  createSongSignatureSeed,
+  createWorldSeed,
+  deriveSeed,
+  rand,
+  rand2,
+} from '../src/world/identity/seed.ts';
 
 const id = { audioIdentity: 'a'.repeat(64), scenarioId: 'synthwave', scenarioVersion: 1 };
 
@@ -50,4 +58,29 @@ test('rand is stateless, uniform enough and deterministic', () => {
   assert.ok(Math.abs(sum / n - 0.5) < 0.01);
   assert.equal(rand2(s, -5, 9), rand2(s, -5, 9));
   assert.notEqual(rand2(s, 1, 2), rand2(s, 2, 1));
+});
+
+test('createSongSignatureSeed is deterministic, audio/scenario-specific, and invariant across versions', () => {
+  const s1 = createSongSignatureSeed('a'.repeat(64), 'solar-loom');
+  const s2 = createSongSignatureSeed('a'.repeat(64), 'solar-loom');
+  assert.deepEqual(s1, s2);
+  assert.notDeepEqual(s1, createSongSignatureSeed('b'.repeat(64), 'solar-loom'));
+  assert.notDeepEqual(s1, createSongSignatureSeed('a'.repeat(64), 'synthwave'));
+});
+
+test('createScenarioSeed preserves createWorldSeed by default and honors opt-in stableSongSeed', () => {
+  const v8 = { audioIdentity: 'c'.repeat(64), scenarioId: 'solar-loom', scenarioVersion: 8 };
+  const v9 = { ...v8, scenarioVersion: 9 };
+
+  // Default / stableSongSeed: false delegates identically to createWorldSeed.
+  assert.deepEqual(createScenarioSeed(v8), createWorldSeed(v8));
+  assert.deepEqual(createScenarioSeed(v8, { stableSongSeed: false }), createWorldSeed(v8));
+  assert.deepEqual(createScenarioSeed(v8, { generationVersion: 3 }), createWorldSeed(v8, 3));
+  assert.notDeepEqual(createScenarioSeed(v8), createScenarioSeed(v9));
+
+  // Opt-in stableSongSeed: true stays frozen across scenarioVersion and generationVersion increments.
+  const stableV8 = createScenarioSeed(v8, { stableSongSeed: true });
+  const stableV9 = createScenarioSeed(v9, { stableSongSeed: true, generationVersion: 99 });
+  assert.deepEqual(stableV8, createSongSignatureSeed(v8.audioIdentity, v8.scenarioId));
+  assert.deepEqual(stableV8, stableV9);
 });

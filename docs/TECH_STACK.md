@@ -22,6 +22,7 @@
 | 0010 | Local audio cache in IndexedDB | DECIDED |
 | 0011 | Hosting: GitHub Pages (frontend) and Cloud Run (backend), deployed by GitHub Actions | DECIDED |
 | 0012 | Audio acquisition through third-party RapidAPI APIs with fallback (amends 0008) | DECIDED |
+| 0013 | Opt-in version-independent song signature seeding for scenarios | DECIDED |
 
 ---
 
@@ -413,6 +414,39 @@ On Cloud Run, YouTube rejects yt-dlp with its bot check ("Sign in to confirm you
 - The video URL is sent to third parties. Provider error codes and long-term availability are not guaranteed; job-error classification is a best guess.
 - Provider #2's relay is run by unknown third parties (a Cloudflare Worker in front of another proxy service). Free plans: 100 req/mo (#1), 4 req/mo (#2), and 25 conversions / 300 req/mo (#3). The local audio cache (ADR 0010) avoids spending quota on repeated videos.
 - Processing third-party content through these services is outside YouTube's Terms of Service, as with yt-dlp.
+
+---
+
+# ADR 0013 - Opt-In Version-Independent Song Signature Seeding
+
+- **Status:** DECIDED
+- **Decision date:** 2026-12-03
+- **Amends:** `docs/TECHNICAL_ARCHITECTURE.md` Section 7.1 (opt-in extension; default `createWorldSeed` unchanged)
+
+## Context
+
+Sonora's default world seed (`createWorldSeed`) hashes `audioIdentity + scenarioId + scenarioVersion + generationVersion`. While that guarantees clean isolation whenever a scenario's procedural grammar changes, incrementing `scenarioVersion` to ship shader, visual-polish, or bug-fix updates re-rolls every downstream procedural seed for a song — flipping a song's star placement, orbital trajectory, galaxy arrangement, and macro-landmark identity even when the audio file is unchanged.
+
+For **The Solar Loom**, the project owner explicitly requested that each song's cosmic signature (orbital route, sky/star layout, galaxy schedule, and exclusive signature landmark) remain permanently tied to the song itself across future scenario updates, while keeping `Voxel Dreamscape` and `Synthwave Dimension` completely untouched.
+
+## Decision
+
+- Add `createSongSignatureSeed(audioIdentity, scenarioId)` (`cyrb128("song-signature|${audioIdentity}|${scenarioId}")`) and `createScenarioSeed(id, options?)` in `src/world/identity/seed.ts`.
+- Preserve `createWorldSeed(id, generationVersion)` bit-for-bit unchanged as the default path for all scenarios that do not opt in.
+- Add an optional `readonly stableSongSeed?: boolean` flag on `ScenarioLogic` (`src/scenarios/types.ts`), resolved once at startup in `src/App.tsx` via `createScenarioSeed`.
+- Enable `stableSongSeed: true` on `solarLoomLogic` (`version: 8`); omit it on `voxelLogic` and `synthwaveLogic`.
+- Pair this seed stability with purely musical, quantized landmark selection (`selectMacroEvents`, zero `worldSeed` tie-breaking) so minor floating-point or visual updates never flip a song's signature landmark.
+
+## Rationale
+
+- Preserves Constitution Principle III (Determinism & Reproducibility): same audio bytes + same scenario remain 100% deterministic, stateless, and arbitrary-time reconstructible, with zero URL caching or persistent identity storage.
+- Zero blast radius on sibling scenarios (`Voxel Dreamscape`, `Synthwave Dimension`) or the Web Worker protocol (`world.worker.ts` already receives the resolved `worldSeed` from `App.tsx`).
+- Cleanly separates scenario code versioning (`logic.version`, still bumped for cache/contract hygiene) from per-song procedural identity when a scenario intentionally wants permanent song signatures.
+
+## Consequences
+
+- Future `solarLoomLogic.version` increments (`8 → 9 → 10 ...`) will preserve every song's `Seed`, star bearing, orbital trajectory, stationary galaxy layout, and exclusive cosmic landmark automatically.
+- Scenarios that want generation-breaking changes to intentionally re-roll worlds continue omitting `stableSongSeed` and retain the exact `createWorldSeed` behavior.
 
 ---
 

@@ -1,11 +1,18 @@
-// The Solar Loom v4: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
-// Defines scenario metadata (id: 'solar-loom', version: 4), streaming configuration,
-// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v4 segment builder.
+// The Solar Loom v9: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
+// Defines scenario metadata (id: 'solar-loom', version: 9, stableSongSeed: true), streaming configuration,
+// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v9 segment builders.
 import type { Features } from '../../audio/intelligence/timeline.ts';
 import type { Seed } from '../../world/identity/seed.ts';
 import { sigmoidResponse } from '../dynamics.ts';
 import type { ScenarioLogic, SegmentInput } from '../types.ts';
-import { buildSolarLoomSegment, SOLAR_LOOM_EYE_HEIGHT, type SolarLoomSegment } from './geometry.ts';
+import {
+  buildSolarLoomFarSegment,
+  buildSolarLoomSegment,
+  FAR_SEGMENT_LENGTH,
+  SOLAR_LOOM_EYE_HEIGHT,
+  type SolarLoomFarSegment,
+  type SolarLoomSegment,
+} from './geometry.ts';
 import { createSolarLoomPath, SOLAR_LOOM_SPEED } from './path.ts';
 
 /** Isolated live micro-parameters ordered strictly G1..G8 with zero cross-group leakage. */
@@ -30,7 +37,7 @@ export interface SolarLoomParams {
   // G6 — Monumental Filamentous Ionic Comet (plasma tail ionization brightness)
   readonly cometTailGlow: number;
 
-  // G7 — Foreground Crystal Dust & Climax Speed Streaks (crystalline Fresnel sparkle)
+  // G7 — Unified World-Space Stardust, Cool Faceted Crystals & Physical Motion-Blur Streaks (crystalline Fresnel sparkle)
   readonly dustSparkle: number;
 
   // G8 — Deep Velvet Cosmic Dome & 3D Nebula Canyon Pillars (bounded ambient breath, never strobes)
@@ -41,14 +48,15 @@ const DEFAULT_SEED: Seed = [0, 0, 0, 0];
 
 export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = {
   id: 'solar-loom',
-  version: 4,
+  version: 9,
+  stableSongSeed: true,
   config: {
     segmentLength: 120,
     speed: SOLAR_LOOM_SPEED.cruiseMs,
-    segmentsAhead: 7,
+    segmentsAhead: 8,
     segmentsBehind: 2,
     eyeHeight: SOLAR_LOOM_EYE_HEIGHT,
-    viewDistance: 2400,
+    viewDistance: 2800,
     pathTilt: 1,
     speedGraph: true,
   },
@@ -98,5 +106,16 @@ export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = 
 
   generateSegment(input: SegmentInput): SolarLoomSegment {
     return buildSolarLoomSegment(input);
+  },
+
+  farField: {
+    config: {
+      segmentLength: FAR_SEGMENT_LENGTH,
+      segmentsAhead: 7,
+      segmentsBehind: 1,
+    },
+    generateSegment(input: SegmentInput): SolarLoomFarSegment {
+      return buildSolarLoomFarSegment(input);
+    },
   },
 };

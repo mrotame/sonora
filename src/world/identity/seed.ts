@@ -33,9 +33,28 @@ export interface WorldIdentity {
   scenarioVersion: number;
 }
 
+export interface ScenarioSeedOptions {
+  /** When true, freezes a song's full seed across future scenarioVersion increments. */
+  readonly stableSongSeed?: boolean;
+  /** Optional generation version override for default versioned seeds. */
+  readonly generationVersion?: number;
+}
+
 /** world_seed = HASH(audio_identity + scenario_id + scenario_version + generation_version). */
 export function createWorldSeed(id: WorldIdentity, generationVersion = GENERATION_VERSION): Seed {
   return hashString(`world|${id.audioIdentity}|${id.scenarioId}|${id.scenarioVersion}|${generationVersion}`);
+}
+
+/** Version-independent deterministic seed anchored strictly to delivered audio bytes and scenario id. */
+export function createSongSignatureSeed(audioIdentity: string, scenarioId: string): Seed {
+  return hashString(`song-signature|${audioIdentity}|${scenarioId}`);
+}
+
+/** Resolves the scenario's active deterministic seed honoring opt-in `stableSongSeed`. */
+export function createScenarioSeed(id: WorldIdentity, opts?: ScenarioSeedOptions): Seed {
+  return opts?.stableSongSeed
+    ? createSongSignatureSeed(id.audioIdentity, id.scenarioId)
+    : createWorldSeed(id, opts?.generationVersion);
 }
 
 /** Derives an independent sub-seed from a named, indexed path, e.g. ('segment', 12, 'terrain'). */

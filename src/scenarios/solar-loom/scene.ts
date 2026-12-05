@@ -9,16 +9,32 @@ import { sigmoidResponse, smoothstep } from '../dynamics.ts';
 import { createRng, deriveSeed, rand, type Seed } from '../../world/identity/seed.ts';
 import {
   analyzeSolarLoom,
+  buildGalaxyScheduleForPath,
   computeBlackHoleFlyby,
   evaluateCometFlyby,
+  introRevealAt,
+  resolveGalaxyState,
   sampleCurve,
+  type BackgroundGalaxySpec,
   type BlackHoleFlybySpec,
   type MacroEventPlacement,
   type SolarLoomAnalysis,
 } from './analysis.ts';
-import { starDirectionAt } from './path.ts';
+import { evaluateFloatingRingBeat } from './beats.ts';
+import {
+  computeFovCompensatedStarRadiusRad,
+  STAR_FOV_REF_DEG,
+  STAR_QUAD_MAX_HALF_ANGLE_DEG,
+  starDirectionAt,
+} from './path.ts';
 import { buildCosmicNoiseVolume, NOISE_VOLUME_SIZE } from './noiseVolume.ts';
-import { COLLAR_INNER_RADIUS, MEGA_RING_INNER_RADIUS, type SolarLoomSegment } from './geometry.ts';
+import {
+  COLLAR_INNER_RADIUS,
+  FAR_ASTEROID_MIN_DIAMETER,
+  MEGA_RING_INNER_RADIUS,
+  type SolarLoomFarSegment,
+  type SolarLoomSegment,
+} from './geometry.ts';
 import type { SolarLoomParams } from './logic.ts';
 import {
   ASTEROID_FRAG,
@@ -31,11 +47,21 @@ import {
   COMET_CORE_VERT,
   COMET_DEBRIS_FRAG,
   COMET_DEBRIS_VERT,
-  COMET_VOL_FRAG,
-  COMET_VOL_VERT,
+  COMET_HALO_FRAG,
+  COMET_HALO_VERT,
+  COMET_TAIL_FRAG,
+  COMET_TAIL_VERT,
   CRYSTAL_FRAG,
   DUST_FRAG,
   DUST_VERT,
+  FAR_ASTEROID_FRAG,
+  FAR_ASTEROID_VERT,
+  FAR_RIBBON_FRAG,
+  FAR_RIBBON_VERT,
+  FAR_RING_FRAG,
+  FAR_RING_VERT,
+  FAR_SPIRE_FRAG,
+  FAR_SPIRE_VERT,
   HARDWARE_FRAG,
   HARDWARE_VERT,
   GALAXY_FRAG,
@@ -52,29 +78,39 @@ import {
   SPIRE_VERT,
   STAR_UNIFIED_FRAG,
   STAR_UNIFIED_VERT,
-  STREAK_FRAG,
-  STREAK_VERT,
   TORUS_FRAG,
   TORUS_VERT,
 } from './shaders.ts';
 import { SolarPost } from './post.ts';
 
-const BRACKET_CAPACITY = 160;
-const COLLAR_CAPACITY = 128;
-const RING_CAPACITY = 64;
-const TORUS_CAPACITY = 48;
-const SPIRE_CAPACITY = 48;
+const BRACKET_CAPACITY = 192;
+const COLLAR_CAPACITY = 160;
+const RING_CAPACITY = 192;
+const TORUS_CAPACITY = 128;
+const SPIRE_CAPACITY = 64;
 const PILLAR_CAPACITY = 64;
-const ASTEROID_CAPACITY = 256;
-const CRYSTAL_CAPACITY = 224;
+const ASTEROID_CAPACITY = 768;
+const CRYSTAL_CAPACITY = 256;
+const FAR_RING_CAPACITY = 320;
+const FAR_SPIRE_CAPACITY = 128;
+const FAR_ASTEROID_CAPACITY = 768;
 const DUST_COUNT = 2048;
-const COMET_DEBRIS_COUNT = 128;
-const GALAXY_POOL_SIZE = 3;
-const STREAK_COUNT = 200;
+const COMET_DEBRIS_COUNT = 256;
+const GALAXY_POOL_SIZE = 16;
 
 const STAR_DISTANCE = 1000;
-const FADE_NEAR = 560;
-const FADE_FAR = 820;
+const FADE_NEAR = 580;
+const FADE_FAR = 760;
+const HANDOVER_NEAR = 660;
+const HANDOVER_FAR = 780;
+const FAR_DISSOLVE_NEAR = 1760;
+const FAR_DISSOLVE_FAR = 2100;
+export const AST_NEAR_FADE_IN = 380;
+export const AST_NEAR_FADE_OUT = 540;
+export const AST_HANDOVER_NEAR = 560;
+export const AST_HANDOVER_FAR = 660;
+export const AST_FAR_FADE_IN = 720;
+export const AST_FAR_FADE_OUT = 1040;
 const DEG = Math.PI / 180;
 /** Exact 1:1 physical celestial rotation coupling with the camera frame across banked turns and 360° corkscrews. */
 export const CELESTIAL_ROLL_COUPLING = 1.0;
@@ -171,7 +207,7 @@ function evalStarColors(heat: number, outCore: THREE.Color, outAccent: THREE.Col
 }
 
 /**
- * Builds heavy 48-segment chamfered monumental Mega-Ring geometry (innerR = 10.5 m, outerR = 14.0 m, depth = 4.0 m).
+ * Builds sleek 48-segment chamfered monumental Mega-Ring geometry (innerR = 10.5 m, outerR = 11.85 m, depth = 1.60 m).
  * Winding convention: pushLathe triangle (a, c, b) yields geometric normal (+dz)*rHat + (-dr)*zHat,
  * so outer shell steps -Z -> outer -> +Z (front-facing outward) and inner strips step +Z -> -Z (front-facing inward!).
  * Multi-zone aChannelMask: 0.0 = beveled titanium shell, 0.5 = sunlit reflective inner barrel, 1.0 = dual HDR neon strips.
@@ -215,18 +251,18 @@ export function buildMegaRingGeometry(): THREE.BufferGeometry {
   };
 
   const ir = MEGA_RING_INNER_RADIUS; // 10.5 m clear inner radius (>> 6.0 m safety cylinder)
-  // 1. Heavy stepped beveled titanium shell (10.95..14.00 m radius, 4.0 m axial depth, -Z -> outer -> +Z).
+  // 1. Sleek stepped beveled titanium shell (10.72..11.85 m radius, 1.60 m axial depth, -Z -> outer -> +Z).
   pushLathe(
     48,
     [
-      [ir + 0.45, -1.65, -0.707, -0.707],
-      [ir + 0.95, -2.00, -0.28, -0.96],
-      [ir + 2.95, -2.00, 0.25, -0.97],
-      [ir + 3.50, -1.40, 0.94, -0.34],
-      [ir + 3.50, 1.40, 0.94, 0.34],
-      [ir + 2.95, 2.00, 0.25, 0.97],
-      [ir + 0.95, 2.00, -0.28, 0.96],
-      [ir + 0.45, 1.65, -0.707, 0.707],
+      [ir + 0.22, -0.66, -0.707, -0.707],
+      [ir + 0.44, -0.80, -0.28, -0.96],
+      [ir + 1.12, -0.80, 0.25, -0.97],
+      [ir + 1.35, -0.54, 0.94, -0.34],
+      [ir + 1.35, 0.54, 0.94, 0.34],
+      [ir + 1.12, 0.80, 0.25, 0.97],
+      [ir + 0.44, 0.80, -0.28, 0.96],
+      [ir + 0.22, 0.66, -0.707, 0.707],
     ],
     0.0,
   );
@@ -235,79 +271,35 @@ export function buildMegaRingGeometry(): THREE.BufferGeometry {
   pushLathe(
     48,
     [
-      [ir + 0.45, 1.65, -0.64, 0.77],
-      [ir + 0.12, 1.34, -0.74, 0.67],
-      [ir, 1.20, -1.0, 0.0],
+      [ir + 0.22, 0.66, -0.64, 0.77],
+      [ir + 0.06, 0.52, -0.74, 0.67],
+      [ir, 0.46, -1.0, 0.0],
     ],
     1.0,
   );
 
-  // 3. Wide polished curved metallic inner barrel (+1.20 -> -1.20, dz < 0 -> normal strictly -rHat inward!).
+  // 3. Polished curved metallic inner barrel (+0.46 -> -0.46, dz < 0 -> normal strictly -rHat inward!).
   pushLathe(
     48,
     [
-      [ir, 1.20, -1.0, 0.0],
-      [ir, 0.45, -1.0, 0.0],
-      [ir, -0.45, -1.0, 0.0],
-      [ir, -1.20, -1.0, 0.0],
+      [ir, 0.46, -1.0, 0.0],
+      [ir, 0.16, -1.0, 0.0],
+      [ir, -0.16, -1.0, 0.0],
+      [ir, -0.46, -1.0, 0.0],
     ],
     0.5,
   );
 
-  // 4. Rear inner HDR neon chamfer strip (-1.20 -> -1.65, dz < 0 -> front-facing inward + backward!).
+  // 4. Rear inner HDR neon chamfer strip (-0.46 -> -0.66, dz < 0 -> front-facing inward + backward!).
   pushLathe(
     48,
     [
-      [ir, -1.20, -1.0, 0.0],
-      [ir + 0.12, -1.34, -0.74, -0.67],
-      [ir + 0.45, -1.65, -0.64, -0.77],
+      [ir, -0.46, -1.0, 0.0],
+      [ir + 0.06, -0.52, -0.74, -0.67],
+      [ir + 0.22, -0.66, -0.64, -0.77],
     ],
     1.0,
   );
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geo.setAttribute('aChannelMask', new THREE.Float32BufferAttribute(masks, 1));
-  geo.setIndex(indices);
-  return geo;
-}
-
-/** Builds paired curved outer track edge brackets sitting strictly outside |x| >= 4.05 m. */
-function buildBracketGeometry(): THREE.BufferGeometry {
-  const positions: number[] = [];
-  const normals: number[] = [];
-  const masks: number[] = [];
-  const indices: number[] = [];
-
-  const pushBox = (sx: number, sy: number, sz: number, tx: number, ty: number, tz: number, rotZ: number): void => {
-    const box = new THREE.BoxGeometry(sx, sy, sz);
-    const p = box.getAttribute('position') as THREE.BufferAttribute;
-    const n = box.getAttribute('normal') as THREE.BufferAttribute;
-    const idx = box.getIndex()!;
-    const base = positions.length / 3;
-    const cz = Math.cos(rotZ);
-    const szr = Math.sin(rotZ);
-    for (let i = 0; i < p.count; i++) {
-      const lx = p.getX(i);
-      const ly = p.getY(i);
-      const lz = p.getZ(i);
-      positions.push(lx * cz - ly * szr + tx, lx * szr + ly * cz + ty, lz + tz);
-      const nx = n.getX(i);
-      const ny = n.getY(i);
-      normals.push(nx * cz - ny * szr, nx * szr + ny * cz, n.getZ(i));
-      masks.push(0.0);
-    }
-    for (let i = 0; i < idx.count; i++) indices.push(base + idx.getX(i));
-    box.dispose();
-  };
-
-  for (const side of [-1, 1]) {
-    // Sleek angled side fin/rib clamping the outer guardrail bevel.
-    pushBox(0.55, 0.24, 0.42, side * 4.30, 0.16, 0, side * 0.32);
-    pushBox(0.28, 0.92, 0.34, side * 4.58, 0.56, 0, side * -0.28);
-    pushBox(0.42, 0.18, 0.30, side * 4.46, 0.98, 0, side * -0.62);
-  }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -318,9 +310,116 @@ function buildBracketGeometry(): THREE.BufferGeometry {
 }
 
 /**
- * Builds volumetric 40-segment chamfered track collar ring centered on eye at innerR = 6.5 m (>= 6.0 m clearance).
- * Replaces thin 0.18 m torus wire with a 0.78 m radial x 1.24 m axial beveled 3D ring featuring a sunlit inner
- * metallic barrel (aChannelMask = 0.5) and crisp central HDR neon strip (aChannelMask = 1.0).
+ * Builds sleek 14-station swept curved chamfered aerodynamic edge brackets per side (v9 FR-020).
+ * Strictly outside |x| >= 4.02 m with 6-vertex beveled hexagonal cross-section, smooth normals,
+ * outward-facing front winding, and aChannelMask = 0.0 (zero BoxGeometry calls).
+ */
+export function buildBracketGeometry(): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const masks: number[] = [];
+  const indices: number[] = [];
+
+  const stations = 14;
+  // 6-vertex beveled hexagonal cross-section [uOut, uZ] around the swept fin spine.
+  const hexProfile: readonly (readonly [number, number])[] = [
+    [1.0, 0.0],
+    [0.46, 1.0],
+    [-0.46, 1.0],
+    [-1.0, 0.0],
+    [-0.46, -1.0],
+    [0.46, -1.0],
+  ];
+  const ringVerts = hexProfile.length;
+
+  const evalSpine = (side: number, s: number): [number, number] => {
+    const cx = side * (4.24 + 0.40 * Math.sin(s * Math.PI * 0.85) - 0.12 * s * s);
+    const cy = 0.12 + 0.96 * Math.pow(s, 0.92);
+    return [cx, cy];
+  };
+
+  for (const side of [-1, 1]) {
+    const baseVert = positions.length / 3;
+    const zSign = side; // ensures (out, tangent, zSign * +Z) is always right-handed for outward winding
+
+    for (let k = 0; k < stations; k++) {
+      const s = k / (stations - 1);
+      const sPrev = Math.max(0, s - 0.01);
+      const sNext = Math.min(1, s + 0.01);
+      const [cx, cy] = evalSpine(side, s);
+      const [px, py] = evalSpine(side, sPrev);
+      const [nx, ny] = evalSpine(side, sNext);
+      let tx = nx - px;
+      let ty = ny - py;
+      const tLen = Math.hypot(tx, ty) || 1;
+      tx /= tLen;
+      ty /= tLen;
+
+      // Outward lateral normal perpendicular to fin spine in XY plane.
+      const outX = side > 0 ? ty : -ty;
+      const outY = side > 0 ? -tx : tx;
+      const taper = 1.0 - 0.56 * s * s;
+      const halfW = 0.135 * taper;
+      const halfZ = 0.19 * taper;
+
+      for (let p = 0; p < ringVerts; p++) {
+        const [uOut, uZ] = hexProfile[p]!;
+        positions.push(
+          cx + outX * (uOut * halfW),
+          cy + outY * (uOut * halfW),
+          uZ * halfZ * zSign,
+        );
+        masks.push(0.0);
+      }
+    }
+
+    // Swept tube quads with outward-facing winding.
+    for (let k = 0; k < stations - 1; k++) {
+      const r0 = baseVert + k * ringVerts;
+      const r1 = baseVert + (k + 1) * ringVerts;
+      for (let p = 0; p < ringVerts; p++) {
+        const pNext = (p + 1) % ringVerts;
+        const a = r0 + p;
+        const b = r0 + pNext;
+        const c = r1 + p;
+        const d = r1 + pNext;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+
+    // Root cap (s = 0, outward along -tangent).
+    const [rootX, rootY] = evalSpine(side, 0);
+    const rootCenter = positions.length / 3;
+    positions.push(rootX, rootY, 0);
+    masks.push(0.0);
+    for (let p = 0; p < ringVerts; p++) {
+      const pNext = (p + 1) % ringVerts;
+      indices.push(rootCenter, baseVert + p, baseVert + pNext);
+    }
+
+    // Tip cap (s = 1, outward along +tangent).
+    const [tipX, tipY] = evalSpine(side, 1);
+    const tipCenter = positions.length / 3;
+    positions.push(tipX, tipY, 0);
+    masks.push(0.0);
+    const tipRing = baseVert + (stations - 1) * ringVerts;
+    for (let p = 0; p < ringVerts; p++) {
+      const pNext = (p + 1) % ringVerts;
+      indices.push(tipCenter, tipRing + pNext, tipRing + p);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('aChannelMask', new THREE.Float32BufferAttribute(masks, 1));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Builds sleek volumetric 40-segment chamfered track collar ring centered on eye at innerR = 6.5 m (>= 6.0 m clearance).
+ * Slim 0.48 m radial x 0.76 m axial beveled 3D ring featuring a sunlit inner metallic barrel (aChannelMask = 0.5)
+ * and crisp central HDR neon strip (aChannelMask = 1.0).
  */
 export function buildCollarHoopGeometry(): THREE.BufferGeometry {
   const positions: number[] = [];
@@ -361,50 +460,50 @@ export function buildCollarHoopGeometry(): THREE.BufferGeometry {
   };
 
   const ir = COLLAR_INNER_RADIUS; // 6.5 m strict >= 6.0 m eye clearance
-  // 1. Beveled dark metallic outer shell (6.68..7.28 m radius, 1.24 m axial depth, -Z -> outer -> +Z).
+  // 1. Sleek beveled dark metallic outer shell (6.62..6.98 m radius, 0.76 m axial depth, -Z -> outer -> +Z).
   pushLathe(
     40,
     [
-      [ir + 0.18, -0.46, -0.707, -0.707],
-      [ir + 0.34, -0.62, -0.25, -0.97],
-      [ir + 0.62, -0.62, 0.25, -0.97],
-      [ir + 0.78, -0.42, 0.94, -0.34],
-      [ir + 0.78, 0.42, 0.94, 0.34],
-      [ir + 0.62, 0.62, 0.25, 0.97],
-      [ir + 0.34, 0.62, -0.25, 0.97],
-      [ir + 0.18, 0.46, -0.707, 0.707],
+      [ir + 0.12, -0.30, -0.707, -0.707],
+      [ir + 0.22, -0.38, -0.25, -0.97],
+      [ir + 0.38, -0.38, 0.25, -0.97],
+      [ir + 0.48, -0.26, 0.94, -0.34],
+      [ir + 0.48, 0.26, 0.94, 0.34],
+      [ir + 0.38, 0.38, 0.25, 0.97],
+      [ir + 0.22, 0.38, -0.25, 0.97],
+      [ir + 0.12, 0.30, -0.707, 0.707],
     ],
     0.0,
   );
 
-  // 2. Front sunlit inner chamfer & metallic barrel (+0.46 -> +0.14, dz < 0 -> front-facing inward!).
+  // 2. Front sunlit inner chamfer & metallic barrel (+0.30 -> +0.09, dz < 0 -> front-facing inward!).
   pushLathe(
     40,
     [
-      [ir + 0.18, 0.46, -0.707, 0.707],
-      [ir, 0.34, -1.0, 0.0],
-      [ir, 0.14, -1.0, 0.0],
+      [ir + 0.12, 0.30, -0.707, 0.707],
+      [ir, 0.22, -1.0, 0.0],
+      [ir, 0.09, -1.0, 0.0],
     ],
     0.5,
   );
 
-  // 3. Central glowing HDR inner neon band (+0.14 -> -0.14, dz < 0 -> front-facing inward!).
+  // 3. Central glowing HDR inner neon band (+0.09 -> -0.09, dz < 0 -> front-facing inward!).
   pushLathe(
     40,
     [
-      [ir, 0.14, -1.0, 0.0],
-      [ir, -0.14, -1.0, 0.0],
+      [ir, 0.09, -1.0, 0.0],
+      [ir, -0.09, -1.0, 0.0],
     ],
     1.0,
   );
 
-  // 4. Rear sunlit inner metallic barrel & chamfer (-0.14 -> -0.46, dz < 0 -> front-facing inward!).
+  // 4. Rear sunlit inner metallic barrel & chamfer (-0.09 -> -0.30, dz < 0 -> front-facing inward!).
   pushLathe(
     40,
     [
-      [ir, -0.14, -1.0, 0.0],
-      [ir, -0.34, -1.0, 0.0],
-      [ir + 0.18, -0.46, -0.707, -0.707],
+      [ir, -0.09, -1.0, 0.0],
+      [ir, -0.22, -1.0, 0.0],
+      [ir + 0.12, -0.30, -0.707, -0.707],
     ],
     0.5,
   );
@@ -417,19 +516,19 @@ export function buildCollarHoopGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-/** Builds smooth glossy thick obsidian torus geometry (Ref 2). */
-function buildObsidianTorusGeometry(): THREE.BufferGeometry {
-  return new THREE.TorusGeometry(1.0, 0.28, 12, 28);
+/** Builds sleek glossy floating obsidian torus geometry (tube ratio 0.11 for slender ring silhouette). */
+export function buildObsidianTorusGeometry(): THREE.BufferGeometry {
+  return new THREE.TorusGeometry(1.0, 0.11, 12, 32);
 }
 
-/** Builds monumental vertical dark megastructure conduit column with beveled collar rings (Refs 6, 7). */
-function buildSpireGeometry(): THREE.BufferGeometry {
+/** Builds monumental open-ended vertical dark megastructure conduit column with beveled collar rings (zero flat end caps). */
+export function buildSpireGeometry(): THREE.BufferGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const indices: number[] = [];
 
   const pushCyl = (rTop: number, rBot: number, h: number, yCenter: number, segs: number): void => {
-    const cyl = new THREE.CylinderGeometry(rTop, rBot, h, segs, 1, false);
+    const cyl = new THREE.CylinderGeometry(rTop, rBot, h, segs, 1, true);
     const p = cyl.getAttribute('position') as THREE.BufferAttribute;
     const n = cyl.getAttribute('normal') as THREE.BufferAttribute;
     const idx = cyl.getIndex()!;
@@ -442,12 +541,12 @@ function buildSpireGeometry(): THREE.BufferGeometry {
     cyl.dispose();
   };
 
-  // Main shaft height 1.0 (scaled 180..380 m by instance matrix) + 4 raised industrial structural collars.
-  pushCyl(0.72, 1.0, 1.0, 0.0, 12);
-  pushCyl(1.18, 1.18, 0.055, -0.28, 12);
-  pushCyl(1.12, 1.12, 0.055, -0.04, 12);
-  pushCyl(1.04, 1.04, 0.050, 0.20, 12);
-  pushCyl(0.92, 0.92, 0.045, 0.40, 12);
+  // Open-ended main shaft height 1.0 (scaled 650..1,200 m by instance matrix) + 4 raised industrial structural collars.
+  pushCyl(0.76, 1.0, 1.0, 0.0, 12);
+  pushCyl(1.16, 1.16, 0.045, -0.24, 12);
+  pushCyl(1.10, 1.10, 0.045, -0.06, 12);
+  pushCyl(1.04, 1.04, 0.042, 0.12, 12);
+  pushCyl(0.94, 0.94, 0.040, 0.28, 12);
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -456,20 +555,63 @@ function buildSpireGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-/** Builds irregular craggy volcanic/rocky asteroid geometry strictly bounded inside unit sphere (radius <= 1.0).
- *  Uses smooth indexed IcosahedronGeometry(1.0, 1) (80 tris — 4x lighter!) paired with fragment 3D noise bump. */
-function buildCraggyAsteroidGeometry(): THREE.BufferGeometry {
-  const geo = new THREE.IcosahedronGeometry(1.0, 1);
-  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+/** Welds duplicate vertices of a non-indexed PolyhedronGeometry into a compact indexed mesh for smooth normals. */
+function weldToIndexed(src: THREE.BufferGeometry): THREE.BufferGeometry {
+  const pos = src.getAttribute('position') as THREE.BufferAttribute;
+  const vertMap = new Map<string, number>();
+  const positions: number[] = [];
+  const indices: number[] = [];
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
-    // Multi-frequency deterministic craggy ridges + crater indentations strictly inside [0.56, 0.99].
+    const key = `${Math.round(x * 1e4)},${Math.round(y * 1e4)},${Math.round(z * 1e4)}`;
+    let idx = vertMap.get(key);
+    if (idx === undefined) {
+      idx = positions.length / 3;
+      vertMap.set(key, idx);
+      positions.push(x, y, z);
+    }
+    indices.push(idx);
+  }
+  src.dispose();
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  return geo;
+}
+
+/** Builds sculpted multi-crater craggy asteroid geometry strictly bounded inside unit sphere (radius <= 1.0).
+ *  Uses welded smooth-normal IcosahedronGeometry(1.0, 3) (320 tris, 162 indexed verts) paired with fragment craters. */
+export function buildCraggyAsteroidGeometry(): THREE.BufferGeometry {
+  const geo = weldToIndexed(new THREE.IcosahedronGeometry(1.0, 3));
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  const craters: readonly (readonly [number, number, number, number, number])[] = [
+    [0.58, 0.48, 0.66, 0.50, 0.16],
+    [-0.64, 0.36, -0.68, 0.44, 0.14],
+    [0.22, -0.78, -0.58, 0.46, 0.15],
+    [-0.44, -0.40, 0.80, 0.38, 0.12],
+  ];
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    // Multi-frequency deterministic craggy ridges + 4 sculpted geometric impact basins strictly inside [0.54, 0.99].
     const n1 = Math.sin(x * 3.7 + y * 2.9 - z * 3.1) * Math.cos(z * 4.1 - x * 2.3);
     const n2 = Math.abs(Math.sin(x * 7.3 - y * 6.1 + z * 5.7));
-    const crater = Math.max(0, 0.55 - Math.hypot(x - 0.52, y - 0.44, z - 0.42)) * 0.42;
-    const r = Math.max(0.54, Math.min(0.99, 0.78 + 0.16 * n1 + 0.10 * (n2 - 0.5) - crater));
+    const n3 = Math.sin(x * 11.1 + z * 9.7 - y * 8.3) * 0.035;
+    let craterDisp = 0;
+    for (let c = 0; c < craters.length; c++) {
+      const [cx, cy, cz, cRad, cDepth] = craters[c]!;
+      const d = Math.hypot(x - cx, y - cy, z - cz);
+      const u = d / cRad;
+      if (u < 1.25) {
+        const bowl = Math.max(0, 1 - (u / 0.82) * (u / 0.82));
+        const rim = Math.exp(-Math.pow((u - 0.88) / 0.18, 2)) * (u < 1.2 ? 1 : 0);
+        craterDisp += rim * (cDepth * 0.26) - bowl * cDepth;
+      }
+    }
+    const r = Math.max(0.54, Math.min(0.99, 0.80 + 0.13 * n1 + 0.08 * (n2 - 0.5) + n3 + craterDisp));
     pos.setXYZ(i, x * r, y * r, z * r);
   }
   geo.computeVertexNormals();
@@ -493,9 +635,9 @@ function buildCrystalShardGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-/** Builds sculpted craggy rocky-icy comet nucleus geometry (radius ~26 m). */
+/** Builds sculpted craggy rocky-icy comet nucleus geometry (radius ~20 m). */
 function buildCometCoreGeometry(): THREE.BufferGeometry {
-  const base = new THREE.IcosahedronGeometry(26, 3);
+  const base = new THREE.IcosahedronGeometry(20, 3);
   const pos = base.getAttribute('position') as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
@@ -512,6 +654,86 @@ function buildCometCoreGeometry(): THREE.BufferGeometry {
   return base;
 }
 
+/** Builds merged 3-shell coaxial parabolic 3D meteor tail geometry along +Z (curving gently toward +Y). */
+function buildCometTailGeometry(): THREE.BufferGeometry {
+  const shells = [
+    { layer: 0.0, baseR: 9.0, spread: 28.0, len: 520.0, curveY: 52.0 },
+    { layer: 0.5, baseR: 16.0, spread: 56.0, len: 560.0, curveY: 70.0 },
+    { layer: 1.0, baseR: 24.0, spread: 92.0, len: 580.0, curveY: 88.0 },
+  ];
+  const radialSegs = 14;
+  const axialSegs = 18;
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const shellLayers: number[] = [];
+  const indices: number[] = [];
+
+  for (const sh of shells) {
+    const baseVert = positions.length / 3;
+    for (let j = 0; j <= axialSegs; j++) {
+      const v = j / axialSegs;
+      const z = v * sh.len;
+      const cy = v * v * sh.curveY;
+      const r = sh.baseR + sh.spread * Math.pow(v, 0.68);
+      for (let i = 0; i <= radialSegs; i++) {
+        const u = i / radialSegs;
+        const th = u * Math.PI * 2;
+        const nx = Math.cos(th);
+        const ny = Math.sin(th);
+        positions.push(nx * r, cy + ny * r, z);
+        normals.push(nx, ny, 0);
+        uvs.push(u, v);
+        shellLayers.push(sh.layer);
+      }
+    }
+    const stride = radialSegs + 1;
+    for (let j = 0; j < axialSegs; j++) {
+      for (let i = 0; i < radialSegs; i++) {
+        const a = baseVert + j * stride + i;
+        const b = a + 1;
+        const c = a + stride;
+        const d = c + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aShellLayer', new THREE.Float32BufferAttribute(shellLayers, 1));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildFarMegaRingGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.TorusGeometry(MEGA_RING_INNER_RADIUS + 0.68, 0.66, 6, 20);
+  return geo;
+}
+
+export function buildFarSpireGeometry(): THREE.BufferGeometry {
+  return new THREE.CylinderGeometry(0.76, 1.0, 1.0, 6, 1, true);
+}
+
+export function buildFarAsteroidGeometry(): THREE.BufferGeometry {
+  const geo = weldToIndexed(new THREE.IcosahedronGeometry(1.0, 1));
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const n1 = Math.sin(x * 3.7 + y * 2.9 - z * 3.1) * Math.cos(z * 4.1 - x * 2.3);
+    const n2 = Math.abs(Math.sin(x * 7.3 - y * 6.1 + z * 5.7));
+    const r = Math.max(0.56, Math.min(0.96, 0.80 + 0.13 * n1 + 0.08 * (n2 - 0.5)));
+    pos.setXYZ(i, x * r, y * r, z * r);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
 interface RibbonEntry {
   mesh: THREE.Mesh;
   geometry: THREE.BufferGeometry;
@@ -520,6 +742,7 @@ interface RibbonEntry {
 interface PoolSegmentData {
   matrices: Float32Array;
   extra: Float32Array;
+  extra2?: Float32Array;
   count: number;
 }
 
@@ -563,10 +786,13 @@ export class SolarLoomScene implements ScenarioScene {
   // Track-wide read-only context attached once before the first frame.
   private analysis: SolarLoomAnalysis | null = null;
   private path: TrackPath | undefined;
+  private galaxySchedule: readonly BackgroundGalaxySpec[] = [];
   private bhEvent: MacroEventPlacement | undefined;
   private cometEvent: MacroEventPlacement | undefined;
   private riftEvent: MacroEventPlacement | undefined;
   private post: SolarPostAdapter | null = null;
+  private currentNearIndex = 0;
+  private currentFarIndex = 0;
 
   // Shared 64^3 RGBA periodic 3D noise texture (1.0 MiB, built once deterministically).
   private readonly noiseTex: THREE.Data3DTexture;
@@ -589,6 +815,13 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly uBuildup = { value: 0 };
   private readonly uFluxGlow = { value: 0.1 };
   private readonly uFadeRange = { value: new THREE.Vector2(FADE_NEAR, FADE_FAR) };
+  private readonly uHandoverRange = { value: new THREE.Vector2(HANDOVER_NEAR, HANDOVER_FAR) };
+  private readonly uNearOnlyFade = { value: new THREE.Vector2(FADE_NEAR, FADE_FAR) };
+  private readonly uFarFadeRange = { value: new THREE.Vector2(FAR_DISSOLVE_NEAR, FAR_DISSOLVE_FAR) };
+  private readonly uAstNearFade = { value: new THREE.Vector2(AST_NEAR_FADE_IN, AST_NEAR_FADE_OUT) };
+  private readonly uAstHandoverRange = { value: new THREE.Vector2(AST_HANDOVER_NEAR, AST_HANDOVER_FAR) };
+  private readonly uAstFarRange = { value: new THREE.Vector2(AST_FAR_FADE_IN, AST_FAR_FADE_OUT) };
+  private readonly uIntroReveal = { value: 0 };
 
   // G8 Deep Velvet Cosmic Dome + One-Time Baked Physical-Channel Nebula Cubemap + G8c Dynamic Galaxies
   private readonly skyGeo: THREE.SphereGeometry;
@@ -659,7 +892,35 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly astMesh: THREE.InstancedMesh;
   private readonly astSpinArr = new Float32Array(ASTEROID_CAPACITY * 4);
   private readonly astSpinAttr: THREE.InstancedBufferAttribute;
+  private readonly astMetaArr = new Float32Array(ASTEROID_CAPACITY * 4);
+  private readonly astMetaAttr: THREE.InstancedBufferAttribute;
   private readonly astSegments = new Map<number, PoolSegmentData>();
+
+  // Far-Field LOD Layer (360 m segments covering 660..2100 m)
+  private readonly farRibbonMat: THREE.ShaderMaterial;
+  private readonly farRibbons = new Map<number, RibbonEntry>();
+  private readonly farRingGeo: THREE.BufferGeometry;
+  private readonly farRingMat: THREE.ShaderMaterial;
+  private readonly farRingMesh: THREE.InstancedMesh;
+  private readonly farRingMetaArr = new Float32Array(FAR_RING_CAPACITY * 2);
+  private readonly farRingMetaAttr: THREE.InstancedBufferAttribute;
+  private readonly farRingSegments = new Map<number, PoolSegmentData>();
+
+  private readonly farSpireGeo: THREE.BufferGeometry;
+  private readonly farSpireMat: THREE.ShaderMaterial;
+  private readonly farSpireMesh: THREE.InstancedMesh;
+  private readonly farSpireMetaArr = new Float32Array(FAR_SPIRE_CAPACITY * 2);
+  private readonly farSpireMetaAttr: THREE.InstancedBufferAttribute;
+  private readonly farSpireSegments = new Map<number, PoolSegmentData>();
+
+  private readonly farAstGeo: THREE.BufferGeometry;
+  private readonly farAstMat: THREE.ShaderMaterial;
+  private readonly farAstMesh: THREE.InstancedMesh;
+  private readonly farAstSpinArr = new Float32Array(FAR_ASTEROID_CAPACITY * 4);
+  private readonly farAstSpinAttr: THREE.InstancedBufferAttribute;
+  private readonly farAstMetaArr = new Float32Array(FAR_ASTEROID_CAPACITY * 4);
+  private readonly farAstMetaAttr: THREE.InstancedBufferAttribute;
+  private readonly farAstSegments = new Map<number, PoolSegmentData>();
 
   private readonly crysGeo: THREE.BufferGeometry;
   private readonly crysMat: THREE.ShaderMaterial;
@@ -679,37 +940,46 @@ export class SolarLoomScene implements ScenarioScene {
   private bhVisibility = 0;
   private bhShadowRad = 3.0 * DEG;
 
-  // G6 Natural 4-Part 3D Volumetric Ionic Comet (Sculpted Core + Debris Points in worldScene; Coma/Tails in nebulaScene)
+  // G6 Pre-Bloom Dual-Mode 3D Meteor (4 layers directly inside worldScene)
   private readonly cometGroup = new THREE.Group();
   private readonly cometCoreGeo: THREE.BufferGeometry;
   private readonly cometCoreMat: THREE.ShaderMaterial;
+  private readonly cometHaloGeo: THREE.PlaneGeometry;
+  private readonly cometHaloMat: THREE.ShaderMaterial;
+  private readonly cometHaloMesh: THREE.Mesh;
+  private readonly cometTailGeo: THREE.BufferGeometry;
+  private readonly cometTailMat: THREE.ShaderMaterial;
+  private readonly cometTailMesh: THREE.Mesh;
   private readonly cometDebrisGeo: THREE.BufferGeometry;
   private readonly cometDebrisMat: THREE.ShaderMaterial;
   private readonly cometDebrisPoints: THREE.Points;
-  private readonly cometVolGeo: THREE.BoxGeometry;
-  private readonly cometVolMat: THREE.ShaderMaterial;
-  private readonly cometVolMesh: THREE.Mesh;
   private readonly volumetricMaterialsList: THREE.ShaderMaterial[] = [];
 
-  // G7 Foreground Stardust & Faceted Crystal Flecks (Points)
-  private readonly dustGeo: THREE.BufferGeometry;
+  // G7 Unified World-Space Stardust, Cool Faceted Crystals & Physical Motion-Blur Streaks (InstancedBufferGeometry)
+  private readonly dustGeo: THREE.InstancedBufferGeometry;
   private readonly dustMat: THREE.ShaderMaterial;
-  private readonly dustPoints: THREE.Points;
-
-  // G7b Peripheral Kinetic Climax Speed Streaks (LineSegments)
-  private readonly streakGeo: THREE.BufferGeometry;
-  private readonly streakMat: THREE.ShaderMaterial;
-  private readonly streakLines: THREE.LineSegments;
+  private readonly dustMesh: THREE.Mesh;
 
   // Pre-allocated scratch objects (zero per-frame GC).
   private readonly tmpMat4 = new THREE.Matrix4();
   private readonly tmpVecA = new THREE.Vector3();
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpVecC = new THREE.Vector3();
+  private readonly tmpVecD = new THREE.Vector3();
+  private readonly tmpVecE = new THREE.Vector3();
+  private readonly scratchKeys: number[] = [];
+  private readonly galaxyCandIndices: number[] = [];
+  private readonly galaxyCandDots: number[] = [];
   private readonly tmpSize = new THREE.Vector2();
   private readonly bhScreen = new THREE.Vector4(0.5, 0.5, 0, 0);
   private readonly postFrame: SolarPostFrame;
   private lastCoronaPulse = 0;
+  private lastTrackTime = 0;
+  private lastStarHeat = 0;
+  private lastValley = 0;
+  private lastClimaxW = 0;
+  private lastSection = 0;
+  private lastIsSilent = true;
 
   constructor(post?: SolarPostAdapter | null) {
     this.post = post === undefined ? new SolarPost() : post;
@@ -719,7 +989,8 @@ export class SolarLoomScene implements ScenarioScene {
     this.noiseTex = new THREE.Data3DTexture(noiseBytes, NOISE_VOLUME_SIZE, NOISE_VOLUME_SIZE, NOISE_VOLUME_SIZE);
     this.noiseTex.format = THREE.RGBAFormat;
     this.noiseTex.type = THREE.UnsignedByteType;
-    this.noiseTex.minFilter = THREE.LinearFilter;
+    this.noiseTex.generateMipmaps = true;
+    this.noiseTex.minFilter = THREE.LinearMipmapLinearFilter;
     this.noiseTex.magFilter = THREE.LinearFilter;
     this.noiseTex.wrapS = THREE.RepeatWrapping;
     this.noiseTex.wrapT = THREE.RepeatWrapping;
@@ -762,7 +1033,7 @@ export class SolarLoomScene implements ScenarioScene {
     this.skyMesh.frustumCulled = false;
     this.celestialScene.add(this.skyMesh);
 
-    // G8c — Enlarged Rhythm-Synced Progressing Background Spiral Galaxies (3-quad pool in celestialScene).
+    // G8c — Stationary volumetric 3D multi-morphology spiral galaxies (16-quad pool in celestialScene, PREMULTIPLIED_PRESERVE_ALPHA).
     this.galaxyGeo = new THREE.PlaneGeometry(1, 1);
     for (let i = 0; i < GALAXY_POOL_SIZE; i++) {
       const mat = new THREE.ShaderMaterial({
@@ -770,16 +1041,20 @@ export class SolarLoomScene implements ScenarioScene {
         fragmentShader: GALAXY_FRAG,
         uniforms: {
           tNoise: uNoise,
+          uDiskU: { value: new THREE.Vector3(1, 0, 0) },
+          uDiskV: { value: new THREE.Vector3(0, 1, 0) },
+          uDiskN: { value: new THREE.Vector3(0, 0, 1) },
+          uGalCamRel: { value: new THREE.Vector3(0, 0, 10) },
+          uGalRadiusRad: { value: 0.10 },
           uSpinAngle: { value: 0 },
-          uTiltAspect: { value: 1.6 },
-          uOrientation: { value: 0 },
           uArmCount: { value: 2 },
           uPaletteVariant: { value: 0.3 },
           uSeedPhase: { value: 0 },
           uVisibility: { value: 0 },
           uBhAtten: { value: 1 },
+          uMorphology: { value: 0 },
         },
-        ...ADDITIVE_PRESERVE_ALPHA,
+        ...PREMULTIPLIED_PRESERVE_ALPHA,
         side: THREE.DoubleSide,
         depthTest: false,
         depthWrite: false,
@@ -865,14 +1140,13 @@ export class SolarLoomScene implements ScenarioScene {
     );
     this.scene.add(this.bhMesh);
 
-    // G2 — Shared Always-Continuous Reflective Glass Track Material.
+    // G2 — Shared Always-Continuous Reflective Glass Track Material (reuses baked tNebulaCube, zero extra VRAM).
     this.ribbonMat = new THREE.ShaderMaterial({
       vertexShader: RIBBON_VERT,
       fragmentShader: RIBBON_FRAG,
       uniforms: {
-        tNoise: uNoise,
+        tNebulaCube: { value: this.nebulaCubeTarget.texture },
         uTime: this.uTime,
-        uSalt: this.uSalt,
         uCamPos: this.uCamPos,
         uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
@@ -882,7 +1156,7 @@ export class SolarLoomScene implements ScenarioScene {
         uFilamentWave: { value: 0.12 },
         uFluxGlow: this.uFluxGlow,
         uRailSpark: { value: 0.1 },
-        uFadeRange: this.uFadeRange,
+        uHandoverRange: this.uHandoverRange,
       },
       transparent: true,
       depthTest: true,
@@ -904,7 +1178,7 @@ export class SolarLoomScene implements ScenarioScene {
         uStarHeat: this.uStarHeat,
         uSlopeBias: this.uSlopeBias,
         uFluxGlow: this.uFluxGlow,
-        uFadeRange: this.uFadeRange,
+        uNearOnlyFade: this.uNearOnlyFade,
       },
       depthTest: true,
       depthWrite: true,
@@ -949,7 +1223,8 @@ export class SolarLoomScene implements ScenarioScene {
         uSlopeBias: this.uSlopeBias,
         uFluxGlow: this.uFluxGlow,
         uRingAccent: { value: 0.1 },
-        uFadeRange: this.uFadeRange,
+        uHandoverRange: this.uHandoverRange,
+        uIntroReveal: this.uIntroReveal,
       },
       depthTest: true,
       depthWrite: true,
@@ -961,7 +1236,7 @@ export class SolarLoomScene implements ScenarioScene {
     this.ringMesh.renderOrder = 2;
     this.scene.add(this.ringMesh);
 
-    // G3b — Floating Glossy Dark Obsidian Tori.
+    // G3b — Floating Beat-Synchronized Glossy Dark Obsidian Tori.
     this.torusGeo = buildObsidianTorusGeometry();
     this.torusMetaAttr = new THREE.InstancedBufferAttribute(this.torusMetaArr, 2);
     this.torusGeo.setAttribute('aTorusMeta', this.torusMetaAttr);
@@ -973,7 +1248,11 @@ export class SolarLoomScene implements ScenarioScene {
         uCamPos: this.uCamPos,
         uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
-        uFadeRange: this.uFadeRange,
+        uAccentColor: this.uAccentColor,
+        uNearOnlyFade: this.uNearOnlyFade,
+        uRingBeatPulse: { value: 0 },
+        uRingBeatAge: { value: 0 },
+        uIntroReveal: this.uIntroReveal,
       },
       depthTest: true,
       depthWrite: true,
@@ -996,8 +1275,11 @@ export class SolarLoomScene implements ScenarioScene {
         uCamPos: this.uCamPos,
         uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
-        uFadeRange: this.uFadeRange,
+        uHandoverRange: this.uHandoverRange,
+        uIntroReveal: this.uIntroReveal,
       },
+      transparent: true,
+      blending: THREE.NormalBlending,
       depthTest: true,
       depthWrite: true,
     });
@@ -1022,13 +1304,14 @@ export class SolarLoomScene implements ScenarioScene {
         uCamPos: this.uCamPos,
         uCamFwd: { value: new THREE.Vector3(0, 0, -1) },
         uCamNear: { value: 0.5 },
-        uCamFar: { value: 2400 },
+        uCamFar: { value: 2800 },
         uInvRes: { value: new THREE.Vector2(1 / 640, 1 / 360) },
         uSceneTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
         uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
         uStarHeat: this.uStarHeat,
         uFadeRange: this.uFadeRange,
+        uIntroReveal: this.uIntroReveal,
       },
       ...VOLUMETRIC_NEBULA_BLEND,
       side: THREE.BackSide,
@@ -1041,10 +1324,12 @@ export class SolarLoomScene implements ScenarioScene {
     this.pillarMesh.frustumCulled = false;
     this.nebulaScene.add(this.pillarMesh);
 
-    // G4a — Backlit Craggy Rocky Asteroid Silhouettes.
+    // G4a — Backlit Craggy Rocky Asteroid Silhouettes + Lava/Ice Procedural Materials.
     this.astGeo = buildCraggyAsteroidGeometry();
     this.astSpinAttr = new THREE.InstancedBufferAttribute(this.astSpinArr, 4);
+    this.astMetaAttr = new THREE.InstancedBufferAttribute(this.astMetaArr, 4);
     this.astGeo.setAttribute('aSpin', this.astSpinAttr);
+    this.astGeo.setAttribute('aAstMeta', this.astMetaAttr);
     this.astMat = new THREE.ShaderMaterial({
       vertexShader: ASTEROID_VERT,
       fragmentShader: ASTEROID_FRAG,
@@ -1054,8 +1339,12 @@ export class SolarLoomScene implements ScenarioScene {
         uCamPos: this.uCamPos,
         uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
+        uStarHeat: this.uStarHeat,
         uRimBoost: { value: 0 },
-        uFadeRange: this.uFadeRange,
+        uHandoverRange: this.uAstHandoverRange,
+        uNearOnlyFade: this.uAstNearFade,
+        uFarMinDiam: { value: FAR_ASTEROID_MIN_DIAMETER },
+        uIntroReveal: this.uIntroReveal,
       },
       depthTest: true,
       depthWrite: true,
@@ -1082,7 +1371,9 @@ export class SolarLoomScene implements ScenarioScene {
         uAccentColor: this.uAccentColor,
         uStarHeat: this.uStarHeat,
         uRimBoost: { value: 0 },
-        uFadeRange: this.uFadeRange,
+        uNearOnlyFade: this.uNearOnlyFade,
+        uFarMinDiam: { value: 0 },
+        uIntroReveal: this.uIntroReveal,
       },
       depthTest: true,
       depthWrite: true,
@@ -1094,7 +1385,109 @@ export class SolarLoomScene implements ScenarioScene {
     this.crysMesh.renderOrder = 1;
     this.scene.add(this.crysMesh);
 
-    // G6 — Natural 4-Part 3D Volumetric Ionic Comet (Nucleus + Debris in worldScene; Raymarched Coma/Tails in nebulaScene).
+    // Far-Field LOD Materials & Instanced Pools (660..2100 m).
+    this.farRibbonMat = new THREE.ShaderMaterial({
+      vertexShader: FAR_RIBBON_VERT,
+      fragmentShader: FAR_RIBBON_FRAG,
+      uniforms: {
+        tNebulaCube: { value: this.nebulaCubeTarget.texture },
+        uTime: this.uTime,
+        uStarHeat: this.uStarHeat,
+        uSlopeBias: this.uSlopeBias,
+        uCamPos: this.uCamPos,
+        uStarDir: this.uStarDirWorld,
+        uStarColor: this.uStarColor,
+        uAccentColor: this.uAccentColor,
+        uHandoverRange: this.uHandoverRange,
+        uFarFadeRange: this.uFarFadeRange,
+      },
+      transparent: true,
+      depthTest: true,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+    });
+
+    this.farRingGeo = buildFarMegaRingGeometry();
+    this.farRingMetaAttr = new THREE.InstancedBufferAttribute(this.farRingMetaArr, 2);
+    this.farRingGeo.setAttribute('aRingMeta', this.farRingMetaAttr);
+    this.farRingMat = new THREE.ShaderMaterial({
+      vertexShader: FAR_RING_VERT,
+      fragmentShader: FAR_RING_FRAG,
+      uniforms: {
+        uCamPos: this.uCamPos,
+        uStarDir: this.uStarDirWorld,
+        uStarColor: this.uStarColor,
+        uAccentColor: this.uAccentColor,
+        uHandoverRange: this.uHandoverRange,
+        uFarFadeRange: this.uFarFadeRange,
+        uIntroReveal: this.uIntroReveal,
+      },
+      depthTest: true,
+      depthWrite: true,
+    });
+    this.farRingMesh = new THREE.InstancedMesh(this.farRingGeo, this.farRingMat, FAR_RING_CAPACITY);
+    this.farRingMesh.count = 0;
+    this.farRingMesh.visible = false;
+    this.farRingMesh.frustumCulled = false;
+    this.farRingMesh.renderOrder = 2;
+    this.scene.add(this.farRingMesh);
+
+    this.farSpireGeo = buildFarSpireGeometry();
+    this.farSpireMetaAttr = new THREE.InstancedBufferAttribute(this.farSpireMetaArr, 2);
+    this.farSpireGeo.setAttribute('aSpireMeta', this.farSpireMetaAttr);
+    this.farSpireMat = new THREE.ShaderMaterial({
+      vertexShader: FAR_SPIRE_VERT,
+      fragmentShader: FAR_SPIRE_FRAG,
+      uniforms: {
+        uCamPos: this.uCamPos,
+        uStarDir: this.uStarDirWorld,
+        uStarColor: this.uStarColor,
+        uHandoverRange: this.uHandoverRange,
+        uFarFadeRange: this.uFarFadeRange,
+        uIntroReveal: this.uIntroReveal,
+      },
+      transparent: true,
+      blending: THREE.NormalBlending,
+      depthTest: true,
+      depthWrite: true,
+    });
+    this.farSpireMesh = new THREE.InstancedMesh(this.farSpireGeo, this.farSpireMat, FAR_SPIRE_CAPACITY);
+    this.farSpireMesh.count = 0;
+    this.farSpireMesh.visible = false;
+    this.farSpireMesh.frustumCulled = false;
+    this.farSpireMesh.renderOrder = 1;
+    this.scene.add(this.farSpireMesh);
+
+    this.farAstGeo = buildFarAsteroidGeometry();
+    this.farAstSpinAttr = new THREE.InstancedBufferAttribute(this.farAstSpinArr, 4);
+    this.farAstMetaAttr = new THREE.InstancedBufferAttribute(this.farAstMetaArr, 4);
+    this.farAstGeo.setAttribute('aSpin', this.farAstSpinAttr);
+    this.farAstGeo.setAttribute('aAstMeta', this.farAstMetaAttr);
+    this.farAstMat = new THREE.ShaderMaterial({
+      vertexShader: FAR_ASTEROID_VERT,
+      fragmentShader: FAR_ASTEROID_FRAG,
+      uniforms: {
+        uTime: this.uTime,
+        uCamPos: this.uCamPos,
+        uStarDir: this.uStarDirWorld,
+        uStarColor: this.uStarColor,
+        uStarHeat: this.uStarHeat,
+        uHandoverRange: this.uAstHandoverRange,
+        uAstFarRange: this.uAstFarRange,
+        uIntroReveal: this.uIntroReveal,
+      },
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+    });
+    this.farAstMesh = new THREE.InstancedMesh(this.farAstGeo, this.farAstMat, FAR_ASTEROID_CAPACITY);
+    this.farAstMesh.count = 0;
+    this.farAstMesh.visible = false;
+    this.farAstMesh.frustumCulled = false;
+    this.farAstMesh.renderOrder = 4;
+    this.scene.add(this.farAstMesh);
+
+    // G6 — Pre-Bloom Dual-Mode 3D Meteor (4 layers directly inside worldScene).
     this.cometCoreGeo = buildCometCoreGeometry();
     this.cometCoreMat = new THREE.ShaderMaterial({
       vertexShader: COMET_CORE_VERT,
@@ -1103,8 +1496,9 @@ export class SolarLoomScene implements ScenarioScene {
         tNoise: uNoise,
         uCamPos: this.uCamPos,
         uStarDir: this.uStarDirWorld,
-        uStarColor: this.uStarColor,
-        uAccentColor: this.uAccentColor,
+        uTailDir: { value: new THREE.Vector3(1, 0, 0) },
+        uStarHeat: this.uStarHeat,
+        uTime: this.uTime,
         uVisibility: { value: 0 },
       },
       depthTest: true,
@@ -1112,18 +1506,54 @@ export class SolarLoomScene implements ScenarioScene {
     });
     const cometCoreMesh = new THREE.Mesh(this.cometCoreGeo, this.cometCoreMat);
     cometCoreMesh.frustumCulled = false;
+    cometCoreMesh.renderOrder = 6;
+
+    this.cometHaloGeo = new THREE.PlaneGeometry(130, 130);
+    this.cometHaloMat = new THREE.ShaderMaterial({
+      vertexShader: COMET_HALO_VERT,
+      fragmentShader: COMET_HALO_FRAG,
+      uniforms: {
+        uStarHeat: this.uStarHeat,
+        uTailGlow: { value: 0 },
+        uVisibility: { value: 0 },
+      },
+      ...ADDITIVE_PRESERVE_ALPHA,
+      depthTest: true,
+      depthWrite: false,
+    });
+    this.cometHaloMesh = new THREE.Mesh(this.cometHaloGeo, this.cometHaloMat);
+    this.cometHaloMesh.frustumCulled = false;
+    this.cometHaloMesh.renderOrder = 7;
+
+    this.cometTailGeo = buildCometTailGeometry();
+    this.cometTailMat = new THREE.ShaderMaterial({
+      vertexShader: COMET_TAIL_VERT,
+      fragmentShader: COMET_TAIL_FRAG,
+      uniforms: {
+        tNoise: uNoise,
+        uCamPos: this.uCamPos,
+        uStarHeat: this.uStarHeat,
+        uTailGlow: { value: 0 },
+        uTime: this.uTime,
+        uVisibility: { value: 0 },
+      },
+      ...ADDITIVE_PRESERVE_ALPHA,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      depthWrite: false,
+    });
+    this.cometTailMesh = new THREE.Mesh(this.cometTailGeo, this.cometTailMat);
+    this.cometTailMesh.frustumCulled = false;
+    this.cometTailMesh.renderOrder = 7;
 
     this.cometDebrisGeo = new THREE.BufferGeometry();
     const debrisPos = new Float32Array(COMET_DEBRIS_COUNT * 3);
     const debrisSeed = new Float32Array(COMET_DEBRIS_COUNT * 2);
     const debrisRng = createRng([71, 89, 103, 131]);
     for (let i = 0; i < COMET_DEBRIS_COUNT; i++) {
-      const th = debrisRng() * Math.PI * 2;
-      const r = 34 + Math.pow(debrisRng(), 0.7) * 145;
-      const zSpread = (debrisRng() - 0.25) * 260;
-      debrisPos[i * 3] = Math.cos(th) * r;
-      debrisPos[i * 3 + 1] = Math.sin(th) * r;
-      debrisPos[i * 3 + 2] = zSpread;
+      debrisPos[i * 3] = 0;
+      debrisPos[i * 3 + 1] = 0;
+      debrisPos[i * 3 + 2] = 0;
       debrisSeed[i * 2] = debrisRng();
       debrisSeed[i * 2 + 1] = debrisRng();
     }
@@ -1135,6 +1565,7 @@ export class SolarLoomScene implements ScenarioScene {
       uniforms: {
         uTime: this.uTime,
         uProjScale: { value: 500 },
+        uStarHeat: this.uStarHeat,
         uVisibility: { value: 0 },
       },
       ...ADDITIVE_PRESERVE_ALPHA,
@@ -1143,47 +1574,30 @@ export class SolarLoomScene implements ScenarioScene {
     });
     this.cometDebrisPoints = new THREE.Points(this.cometDebrisGeo, this.cometDebrisMat);
     this.cometDebrisPoints.frustumCulled = false;
-    this.cometDebrisPoints.renderOrder = 7;
+    this.cometDebrisPoints.renderOrder = 8;
 
-    this.cometGroup.add(cometCoreMesh, this.cometDebrisPoints);
+    this.cometGroup.add(cometCoreMesh, this.cometHaloMesh, this.cometTailMesh, this.cometDebrisPoints);
     this.cometGroup.visible = false;
     this.scene.add(this.cometGroup);
 
-    this.cometVolGeo = new THREE.BoxGeometry(2, 2, 2);
-    this.cometVolMat = new THREE.ShaderMaterial({
-      vertexShader: COMET_VOL_VERT,
-      fragmentShader: COMET_VOL_FRAG,
-      uniforms: {
-        tNoise: uNoise,
-        tDepth: { value: null },
-        uInvRes: { value: new THREE.Vector2(1, 1) },
-        uSceneTexel: { value: new THREE.Vector2(1, 1) },
-        uCamNear: { value: 0.5 },
-        uCamFar: { value: 2400 },
-        uCamPos: this.uCamPos,
-        uCamFwd: { value: new THREE.Vector3(0, 0, -1) },
-        uCometPos: { value: new THREE.Vector3() },
-        uIonDir: { value: new THREE.Vector3(0, 0, 1) },
-        uDustCurve: { value: new THREE.Vector3(1, 0, 0) },
-        uBoxHalfExtents: { value: new THREE.Vector3(600, 600, 600) },
-        uTime: this.uTime,
-        uTailGlow: { value: 0 },
-        uVisibility: { value: 0 },
-      },
-      ...VOLUMETRIC_NEBULA_BLEND,
-      side: THREE.BackSide,
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.cometVolMesh = new THREE.Mesh(this.cometVolGeo, this.cometVolMat);
-    this.cometVolMesh.frustumCulled = false;
-    this.cometVolMesh.visible = false;
-    this.nebulaScene.add(this.cometVolMesh);
-
-    // G7 — Foreground Stardust & Crisp Faceted Crystal Flecks (Points, alpha-preserving additive).
-    this.dustGeo = new THREE.BufferGeometry();
-    this.dustGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(DUST_COUNT * 3), 3));
-    this.dustGeo.setAttribute('aSeed', new THREE.BufferAttribute(new Float32Array(DUST_COUNT * 2), 2));
+    // G7 — Unified World-Space Stardust, Cool Faceted Crystals & Physical Motion-Blur Quads (1 draw call).
+    this.dustGeo = new THREE.InstancedBufferGeometry();
+    this.dustGeo.setAttribute(
+      'position',
+      new THREE.BufferAttribute(
+        new Float32Array([
+          -1, -1, 0,
+           1, -1, 0,
+           1,  1, 0,
+          -1,  1, 0,
+        ]),
+        3,
+      ),
+    );
+    this.dustGeo.setIndex([0, 1, 2, 0, 2, 3]);
+    this.dustGeo.setAttribute('aBasePos', new THREE.InstancedBufferAttribute(new Float32Array(DUST_COUNT * 3), 3));
+    this.dustGeo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(new Float32Array(DUST_COUNT * 2), 2));
+    this.dustGeo.instanceCount = DUST_COUNT;
     this.populateDust([11, 23, 37, 53]);
 
     this.dustMat = new THREE.ShaderMaterial({
@@ -1192,49 +1606,25 @@ export class SolarLoomScene implements ScenarioScene {
       uniforms: {
         uTime: this.uTime,
         uCamPos: this.uCamPos,
+        uCamVel: { value: new THREE.Vector3(0, 0, -33.33) },
+        uShutterS: { value: 0 },
+        uStarDir: this.uStarDirWorld,
         uProjScale: { value: 760 },
+        uResolution: { value: new THREE.Vector2(1920, 1080) },
         uStarColor: this.uStarColor,
         uAccentColor: this.uAccentColor,
         uDustSparkle: { value: 0.12 },
         uStarHeat: this.uStarHeat,
       },
       ...ADDITIVE_PRESERVE_ALPHA,
+      side: THREE.DoubleSide,
       depthTest: true,
       depthWrite: false,
     });
-    this.dustPoints = new THREE.Points(this.dustGeo, this.dustMat);
-    this.dustPoints.frustumCulled = false;
-    this.dustPoints.renderOrder = 10;
-    this.scene.add(this.dustPoints);
-
-    // G7b — Peripheral Kinetic Climax Speed Streaks (LineSegments, 200 radial streaks = 1 draw!).
-    this.streakGeo = new THREE.BufferGeometry();
-    this.streakGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(STREAK_COUNT * 2 * 3), 3));
-    this.streakGeo.setAttribute('aStreakMeta', new THREE.BufferAttribute(new Float32Array(STREAK_COUNT * 2 * 3), 3));
-    this.streakGeo.setAttribute('aEnd', new THREE.BufferAttribute(new Float32Array(STREAK_COUNT * 2), 1));
-    this.populateStreaks([11, 23, 37, 53]);
-
-    this.streakMat = new THREE.ShaderMaterial({
-      vertexShader: STREAK_VERT,
-      fragmentShader: STREAK_FRAG,
-      uniforms: {
-        uTime: this.uTime,
-        uWarpIntensity: { value: 0 },
-        uCamPos: this.uCamPos,
-        uCamRight: { value: new THREE.Vector3(1, 0, 0) },
-        uCamUp: { value: new THREE.Vector3(0, 1, 0) },
-        uCamFwd: { value: new THREE.Vector3(0, 0, -1) },
-        uStarColor: this.uStarColor,
-      },
-      ...ADDITIVE_PRESERVE_ALPHA,
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.streakLines = new THREE.LineSegments(this.streakGeo, this.streakMat);
-    this.streakLines.frustumCulled = false;
-    this.streakLines.visible = false;
-    this.streakLines.renderOrder = 11;
-    this.scene.add(this.streakLines);
+    this.dustMesh = new THREE.Mesh(this.dustGeo, this.dustMat);
+    this.dustMesh.frustumCulled = false;
+    this.dustMesh.renderOrder = 10;
+    this.scene.add(this.dustMesh);
 
     // Initialize reusable post-processing frame descriptor (zero per-frame allocations).
     this.postFrame = {
@@ -1256,33 +1646,14 @@ export class SolarLoomScene implements ScenarioScene {
 
   private populateDust(worldSeed: Seed): void {
     const rng = createRng(deriveSeed(worldSeed, 'dust-field'));
-    const pos = this.dustGeo.getAttribute('position') as THREE.BufferAttribute;
-    const seeds = this.dustGeo.getAttribute('aSeed') as THREE.BufferAttribute;
+    const pos = this.dustGeo.getAttribute('aBasePos') as THREE.InstancedBufferAttribute;
+    const seeds = this.dustGeo.getAttribute('aSeed') as THREE.InstancedBufferAttribute;
     for (let i = 0; i < DUST_COUNT; i++) {
       pos.setXYZ(i, rng() * 80, rng() * 80, rng() * 80);
       seeds.setXY(i, rng(), rng());
     }
     pos.needsUpdate = true;
     seeds.needsUpdate = true;
-  }
-
-  private populateStreaks(worldSeed: Seed): void {
-    const rng = createRng(deriveSeed(worldSeed, 'warp-streaks'));
-    const meta = this.streakGeo.getAttribute('aStreakMeta') as THREE.BufferAttribute;
-    const end = this.streakGeo.getAttribute('aEnd') as THREE.BufferAttribute;
-    for (let i = 0; i < STREAK_COUNT; i++) {
-      const ang = rng() * Math.PI * 2;
-      const rad = 11.0 + Math.pow(rng(), 0.7) * 24.0; // peripheral shell strictly outside 6 m core!
-      const zPhase = rng();
-      const v0 = i * 2;
-      const v1 = v0 + 1;
-      meta.setXYZ(v0, ang, rad, zPhase);
-      meta.setXYZ(v1, ang, rad, zPhase);
-      end.setX(v0, 0);
-      end.setX(v1, 1);
-    }
-    meta.needsUpdate = true;
-    end.needsUpdate = true;
   }
 
   attach(ctx: ScenarioSceneContext): void {
@@ -1302,7 +1673,7 @@ export class SolarLoomScene implements ScenarioScene {
       this.tmpVecA,
     );
 
-    // Seed G8 sky dome, baked nebula, G7 dust, and G7b climax streaks deterministically.
+    // Seed G8 sky dome, baked nebula, and G7 world-space stardust deterministically.
     const skySeed = deriveSeed(ctx.worldSeed, 'sky-dome');
     this.uSalt.value = rand(skySeed, 0);
     const rx = rand(skySeed, 1) * 2 - 1;
@@ -1312,12 +1683,12 @@ export class SolarLoomScene implements ScenarioScene {
     this.nebulaBaked = false;
 
     this.populateDust(ctx.worldSeed);
-    this.populateStreaks(ctx.worldSeed);
 
-    // Cache selected macro-events (0 when silent, 2 otherwise).
+    // Cache selected macro-events & stationary 3D deep-space galaxy schedule.
+    this.galaxySchedule = buildGalaxyScheduleForPath(this.path, this.analysis, ctx.worldSeed);
     this.bhEvent = this.analysis.macroEvents.find((e) => e.kind === 'kerr-black-hole');
     this.cometEvent = this.analysis.macroEvents.find((e) => e.kind === 'ionic-comet');
-    this.riftEvent = this.analysis.macroEvents.find((e) => e.kind === 'nebula-rift');
+    this.riftEvent = this.analysis.nebulaRift ?? undefined;
 
     if (this.bhEvent && this.path && !this.analysis.isSilent) {
       const sd = this.uStarDirCelestial.value;
@@ -1396,14 +1767,26 @@ export class SolarLoomScene implements ScenarioScene {
       this.rebuildSimplePool(this.pillarSegments, this.pillarMesh, this.pillarMetaArr, this.pillarMetaAttr, 4, PILLAR_CAPACITY);
     }
 
-    // 7. G4a Backlit Craggy Rocky Asteroids.
+    // 7. G4a Backlit Craggy Rocky Asteroids (with aAstMeta).
     if (desc.asteroids.count > 0) {
       this.astSegments.set(index, {
         matrices: desc.asteroids.matrices,
         extra: desc.asteroids.spin,
+        extra2: desc.asteroids.meta,
         count: desc.asteroids.count,
       });
-      this.rebuildSimplePool(this.astSegments, this.astMesh, this.astSpinArr, this.astSpinAttr, 4, ASTEROID_CAPACITY);
+      this.rebuildSimplePool(
+        this.astSegments,
+        this.astMesh,
+        this.astSpinArr,
+        this.astSpinAttr,
+        4,
+        ASTEROID_CAPACITY,
+        this.currentNearIndex,
+        this.astMetaArr,
+        this.astMetaAttr,
+        4,
+      );
     }
 
     // 8. G4b Contrasting Quartz/Ice Shards.
@@ -1438,11 +1821,153 @@ export class SolarLoomScene implements ScenarioScene {
       this.rebuildSimplePool(this.pillarSegments, this.pillarMesh, this.pillarMetaArr, this.pillarMetaAttr, 4, PILLAR_CAPACITY);
     }
     if (this.astSegments.delete(index)) {
-      this.rebuildSimplePool(this.astSegments, this.astMesh, this.astSpinArr, this.astSpinAttr, 4, ASTEROID_CAPACITY);
+      this.rebuildSimplePool(
+        this.astSegments,
+        this.astMesh,
+        this.astSpinArr,
+        this.astSpinAttr,
+        4,
+        ASTEROID_CAPACITY,
+        this.currentNearIndex,
+        this.astMetaArr,
+        this.astMetaAttr,
+        4,
+      );
     }
     if (this.crysSegments.delete(index)) {
       this.rebuildSimplePool(this.crysSegments, this.crysMesh, this.crysSpinArr, this.crysSpinAttr, 4, CRYSTAL_CAPACITY);
     }
+  }
+
+  addFarSegment(index: number, descriptor: unknown, _startDistance: number): void {
+    const desc = descriptor as SolarLoomFarSegment;
+    this.removeFarSegment(index);
+
+    const geo = new THREE.BufferGeometry();
+    const interleaved = new THREE.InterleavedBuffer(desc.ribbon.vertices, 8);
+    geo.setAttribute('position', new THREE.InterleavedBufferAttribute(interleaved, 3, 0));
+    geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(interleaved, 3, 3));
+    geo.setAttribute('uv', new THREE.InterleavedBufferAttribute(interleaved, 2, 6));
+    geo.setAttribute('aSpineFactor', new THREE.BufferAttribute(desc.ribbon.spineFactor, 1));
+    geo.setIndex(new THREE.BufferAttribute(desc.ribbon.indices, 1));
+    const mesh = new THREE.Mesh(geo, this.farRibbonMat);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 5;
+    this.scene.add(mesh);
+    this.farRibbons.set(index, { mesh, geometry: geo });
+
+    if (desc.megaRings.count > 0) {
+      this.farRingSegments.set(index, {
+        matrices: desc.megaRings.matrices,
+        extra: desc.megaRings.meta,
+        count: desc.megaRings.count,
+      });
+      this.rebuildSimplePool(
+        this.farRingSegments,
+        this.farRingMesh,
+        this.farRingMetaArr,
+        this.farRingMetaAttr,
+        2,
+        FAR_RING_CAPACITY,
+        this.currentFarIndex,
+      );
+    }
+
+    if (desc.spires.count > 0) {
+      this.farSpireSegments.set(index, {
+        matrices: desc.spires.matrices,
+        extra: desc.spires.meta,
+        count: desc.spires.count,
+      });
+      this.rebuildSimplePool(
+        this.farSpireSegments,
+        this.farSpireMesh,
+        this.farSpireMetaArr,
+        this.farSpireMetaAttr,
+        2,
+        FAR_SPIRE_CAPACITY,
+        this.currentFarIndex,
+      );
+    }
+
+    if (desc.asteroids.count > 0) {
+      this.farAstSegments.set(index, {
+        matrices: desc.asteroids.matrices,
+        extra: desc.asteroids.spin,
+        extra2: desc.asteroids.meta,
+        count: desc.asteroids.count,
+      });
+      this.rebuildSimplePool(
+        this.farAstSegments,
+        this.farAstMesh,
+        this.farAstSpinArr,
+        this.farAstSpinAttr,
+        4,
+        FAR_ASTEROID_CAPACITY,
+        this.currentFarIndex,
+        this.farAstMetaArr,
+        this.farAstMetaAttr,
+        4,
+      );
+    }
+  }
+
+  removeFarSegment(index: number): void {
+    const ribbon = this.farRibbons.get(index);
+    if (ribbon) {
+      this.scene.remove(ribbon.mesh);
+      ribbon.geometry.dispose();
+      this.farRibbons.delete(index);
+    }
+    if (this.farRingSegments.delete(index)) {
+      this.rebuildSimplePool(
+        this.farRingSegments,
+        this.farRingMesh,
+        this.farRingMetaArr,
+        this.farRingMetaAttr,
+        2,
+        FAR_RING_CAPACITY,
+        this.currentFarIndex,
+      );
+    }
+    if (this.farSpireSegments.delete(index)) {
+      this.rebuildSimplePool(
+        this.farSpireSegments,
+        this.farSpireMesh,
+        this.farSpireMetaArr,
+        this.farSpireMetaAttr,
+        2,
+        FAR_SPIRE_CAPACITY,
+        this.currentFarIndex,
+      );
+    }
+    if (this.farAstSegments.delete(index)) {
+      this.rebuildSimplePool(
+        this.farAstSegments,
+        this.farAstMesh,
+        this.farAstSpinArr,
+        this.farAstSpinAttr,
+        4,
+        FAR_ASTEROID_CAPACITY,
+        this.currentFarIndex,
+        this.farAstMetaArr,
+        this.farAstMetaAttr,
+        4,
+      );
+    }
+  }
+
+  private sortKeysNearestFirst(map: Map<number, PoolSegmentData>, anchorIndex: number): number[] {
+    const keys = this.scratchKeys;
+    keys.length = 0;
+    for (const k of map.keys()) keys.push(k);
+    keys.sort((a, b) => {
+      const aAhead = a >= anchorIndex ? 0 : 1;
+      const bAhead = b >= anchorIndex ? 0 : 1;
+      if (aAhead !== bAhead) return aAhead - bAhead;
+      return Math.abs(a - anchorIndex) - Math.abs(b - anchorIndex);
+    });
+    return keys;
   }
 
   private rebuildSimplePool(
@@ -1452,15 +1977,26 @@ export class SolarLoomScene implements ScenarioScene {
     extraAttr: THREE.InstancedBufferAttribute,
     extraStride: number,
     capacity: number,
+    anchorIndex = this.currentNearIndex,
+    extra2Arr?: Float32Array,
+    extra2Attr?: THREE.InstancedBufferAttribute,
+    extra2Stride = 0,
   ): void {
+    const keys = this.sortKeysNearestFirst(map, anchorIndex);
     let cursor = 0;
-    for (const seg of map.values()) {
+    for (let ki = 0; ki < keys.length && cursor < capacity; ki++) {
+      const seg = map.get(keys[ki]!)!;
       for (let i = 0; i < seg.count && cursor < capacity; i++) {
         this.tmpMat4.fromArray(seg.matrices, i * 16);
         mesh.setMatrixAt(cursor, this.tmpMat4);
         const srcO = i * extraStride;
         const dstO = cursor * extraStride;
         for (let k = 0; k < extraStride; k++) extraArr[dstO + k] = seg.extra[srcO + k]!;
+        if (extra2Arr && seg.extra2 && extra2Stride > 0) {
+          const src2 = i * extra2Stride;
+          const dst2 = cursor * extra2Stride;
+          for (let k = 0; k < extra2Stride; k++) extra2Arr[dst2 + k] = seg.extra2[src2 + k]!;
+        }
         cursor++;
       }
     }
@@ -1468,12 +2004,15 @@ export class SolarLoomScene implements ScenarioScene {
     mesh.visible = cursor > 0;
     mesh.instanceMatrix.needsUpdate = true;
     extraAttr.needsUpdate = true;
+    if (extra2Attr) extra2Attr.needsUpdate = true;
   }
 
   private rebuildHardwarePools(): void {
+    const keys = this.sortKeysNearestFirst(this.hwSegments, this.currentNearIndex);
     let bCursor = 0;
     let cCursor = 0;
-    for (const seg of this.hwSegments.values()) {
+    for (let ki = 0; ki < keys.length; ki++) {
+      const seg = this.hwSegments.get(keys[ki]!)!;
       for (let i = 0; i < seg.count; i++) {
         const kind = seg.extra[i * 2]!;
         const heat = seg.extra[i * 2 + 1]!;
@@ -1504,8 +2043,103 @@ export class SolarLoomScene implements ScenarioScene {
     this.collarMetaAttr.needsUpdate = true;
   }
 
+  /** Selects up to GALAXY_POOL_SIZE (16) galaxies visible in actual view direction (zero allocations). */
+  private updateGalaxyPool(cameraPosition: THREE.Vector3, viewDir: THREE.Vector3, trackTime: number): void {
+    for (let i = 0; i < GALAXY_POOL_SIZE; i++) {
+      this.galaxyMeshes[i]!.visible = false;
+    }
+    const a = this.analysis;
+    const schedule = this.galaxySchedule.length > 0 ? this.galaxySchedule : a?.galaxies ?? [];
+    if (!a || schedule.length === 0) return;
+
+    const vLen = Math.hypot(viewDir.x, viewDir.y, viewDir.z) || 1;
+    const vdx = viewDir.x / vLen;
+    const vdy = viewDir.y / vLen;
+    const vdz = viewDir.z / vLen;
+
+    const candIdx = this.galaxyCandIndices;
+    const candDots = this.galaxyCandDots;
+    candIdx.length = 0;
+    candDots.length = 0;
+
+    for (let i = 0; i < schedule.length; i++) {
+      const st = resolveGalaxyState(schedule[i]!, trackTime, this.path);
+      if (!st.visible) continue;
+      const dot = st.dirX * vdx + st.dirY * vdy + st.dirZ * vdz;
+      if (dot <= -0.35) continue;
+      candIdx.push(i);
+      candDots.push(dot);
+    }
+
+    // Partial selection sort descending by view alignment (at most GALAXY_POOL_SIZE swaps, zero GC).
+    const limit = Math.min(GALAXY_POOL_SIZE, candIdx.length);
+    for (let p = 0; p < limit; p++) {
+      let bestPos = p;
+      let bestDot = candDots[p]!;
+      for (let q = p + 1; q < candIdx.length; q++) {
+        if (candDots[q]! > bestDot) {
+          bestDot = candDots[q]!;
+          bestPos = q;
+        }
+      }
+      if (bestPos !== p) {
+        const tmpI = candIdx[p]!;
+        candIdx[p] = candIdx[bestPos]!;
+        candIdx[bestPos] = tmpI;
+        const tmpD = candDots[p]!;
+        candDots[p] = candDots[bestPos]!;
+        candDots[bestPos] = tmpD;
+      }
+    }
+
+    const spinPhase = sampleCurve(a.galaxySpinPhase, a.rate, trackTime);
+    const bhAtten = 1.0 - 0.35 * this.bhVisibility;
+
+    for (let p = 0; p < limit; p++) {
+      const g = schedule[candIdx[p]!]!;
+      const resolved = resolveGalaxyState(g, trackTime, this.path);
+
+      // Compute exact world sightline and dimensionless relative camera origin from live cameraPosition to fixed P_gal.
+      this.tmpVecA.set(
+        g.worldX - cameraPosition.x,
+        g.worldY - cameraPosition.y,
+        g.worldZ - cameraPosition.z,
+      );
+      const distM = Math.max(1e-3, this.tmpVecA.length());
+      this.tmpVecA.divideScalar(distM);
+      const invPhysR = 1 / Math.max(1e-3, g.physicalRadiusM);
+
+      const mesh = this.galaxyMeshes[p]!;
+      const mat = this.galaxyMats[p]!;
+      mesh.visible = true;
+      mesh.position.copy(cameraPosition).addScaledVector(this.tmpVecA, 1300);
+      // Generous proxy quad margin so the 1.15-radius volumetric bounding sphere never clips even at 139° climax FOV.
+      const quadDiam = 1300 * Math.tan(Math.min(0.28, resolved.apparentRadiusRad * 1.25)) * 2.55;
+      mesh.scale.set(quadDiam, quadDiam, 1);
+      buildCelestialBasis(this.tmpVecA, this.tmpVecB, this.tmpVecC, mesh.quaternion, this.tmpMat4, this.tmpVecD);
+
+      (mat.uniforms.uDiskU!.value as THREE.Vector3).set(g.diskUx, g.diskUy, g.diskUz);
+      (mat.uniforms.uDiskV!.value as THREE.Vector3).set(g.diskVx, g.diskVy, g.diskVz);
+      (mat.uniforms.uDiskN!.value as THREE.Vector3).set(g.diskNx, g.diskNy, g.diskNz);
+      (mat.uniforms.uGalCamRel!.value as THREE.Vector3).set(
+        (cameraPosition.x - g.worldX) * invPhysR,
+        (cameraPosition.y - g.worldY) * invPhysR,
+        (cameraPosition.z - g.worldZ) * invPhysR,
+      );
+      mat.uniforms.uGalRadiusRad!.value = resolved.apparentRadiusRad;
+      mat.uniforms.uSpinAngle!.value = spinPhase * g.spinDirection * g.spinScale;
+      mat.uniforms.uArmCount!.value = g.armCount;
+      mat.uniforms.uPaletteVariant!.value = g.paletteVariant;
+      mat.uniforms.uSeedPhase!.value = g.seedPhase;
+      mat.uniforms.uVisibility!.value = resolved.visibility;
+      mat.uniforms.uBhAtten!.value = bhAtten;
+      mat.uniforms.uMorphology!.value = g.morphology;
+    }
+  }
+
   update(rawParams: unknown, cameraPosition: THREE.Vector3, trackTime: number): void {
     const p = rawParams as SolarLoomParams;
+    this.lastTrackTime = trackTime;
     this.uTime.value = trackTime;
     this.uCamPos.value.copy(cameraPosition);
     this.lastCoronaPulse = p.starCoronaPulse;
@@ -1521,6 +2155,12 @@ export class SolarLoomScene implements ScenarioScene {
     let slopeBias = 0;
 
     const a = this.analysis;
+    this.uIntroReveal.value = a ? introRevealAt(trackTime, a.introClearS) : 1;
+    if (this.path) {
+      const camDist = this.path.distanceAt(trackTime);
+      this.currentNearIndex = Math.max(0, Math.floor(camDist / 120));
+      this.currentFarIndex = Math.max(0, Math.floor(camDist / 360));
+    }
     if (a && !a.isSilent) {
       starHeat = sampleCurve(a.starHeat, a.rate, trackTime);
       section = sampleCurve(a.section, a.rate, trackTime);
@@ -1541,18 +2181,16 @@ export class SolarLoomScene implements ScenarioScene {
     this.uFluxGlow.value = 0.10 + 0.90 * sigmoidResponse(fluxEnv, 5.5);
     evalStarColors(Math.max(0, Math.min(1, starHeat + slopeBias * 0.06)), this.uStarColor.value, this.uAccentColor.value);
 
-    // G1 — Unified Analytic Ray-Sphere Living Star + 360° Prominences:
-    //   Calm/Blue: 3.8..4.8 deg radius | Golden Cruise: 8.0..10.0 deg | Crimson Climax: 12.5..15.5 deg
-    const heatScaleDeg = 4.2 + 5.6 * smoothstep(0.16, 0.52, starHeat) + 4.8 * smoothstep(0.60, 0.92, starHeat);
-    const baseRadiusDeg = a?.isSilent
-      ? 4.0
-      : Math.max(3.6, Math.min(16.0, heatScaleDeg * (1 - 0.16 * valley + 0.14 * climaxW * section)));
-    const starRadiusRad = baseRadiusDeg * DEG;
-    const starQuadHalf = STAR_DISTANCE * Math.tan(Math.min(68 * DEG, starRadiusRad * 2.34));
+    // G1 — Unified Analytic Ray-Sphere Living Star + 360° Prominences with ~75% optical FOV compensation (v9).
+    this.lastStarHeat = starHeat;
+    this.lastValley = valley;
+    this.lastClimaxW = climaxW;
+    this.lastSection = section;
+    this.lastIsSilent = a?.isSilent ?? false;
+    const estFovDeg = this.path?.fovAt ? this.path.fovAt(trackTime) : STAR_FOV_REF_DEG;
+    this.applyStarScale(estFovDeg);
 
     this.starMesh.position.copy(cameraPosition).addScaledVector(this.uStarDirCelestial.value, STAR_DISTANCE);
-    this.starMesh.scale.setScalar(starQuadHalf * 2.0);
-    this.starMat.uniforms.uStarRadiusRad!.value = starRadiusRad;
     this.starMat.uniforms.uCoronaPulse!.value = p.starCoronaPulse;
     this.starMat.uniforms.uProminenceWave!.value = p.starProminenceWave * (0.55 + 0.45 * section);
 
@@ -1565,8 +2203,17 @@ export class SolarLoomScene implements ScenarioScene {
     this.ribbonMat.uniforms.uFilamentWave!.value = p.ribbonFilamentWave * (0.5 + 0.5 * section);
     this.ribbonMat.uniforms.uRailSpark!.value = p.ribbonRailSpark;
 
-    // G3 — Mega-Ring plasma accents.
+    // G3 — Mega-Ring plasma accents & G3b — Beat-synchronized floating off-track ring pulse/vibration.
     this.ringMat.uniforms.uRingAccent!.value = p.ringPlasmaAccent;
+    if (a) {
+      const fbDrive = 0.60 * section + 0.40 * fluxEnv;
+      const ringBeat = evaluateFloatingRingBeat(a.beats, trackTime, fbDrive, a.isSilent);
+      this.torusMat.uniforms.uRingBeatPulse!.value = ringBeat.pulse;
+      this.torusMat.uniforms.uRingBeatAge!.value = ringBeat.ageS;
+    } else {
+      this.torusMat.uniforms.uRingBeatPulse!.value = 0;
+      this.torusMat.uniforms.uRingBeatAge!.value = 0;
+    }
 
     // G4a/G4b — Backlit Asteroid & Crystal Shard rim contrast.
     this.astMat.uniforms.uRimBoost!.value = p.asteroidRimBoost;
@@ -1615,101 +2262,63 @@ export class SolarLoomScene implements ScenarioScene {
         [cameraPosition.x, cameraPosition.y, cameraPosition.z],
       );
       this.cometGroup.visible = state.visible;
-      this.cometVolMesh.visible = state.visible;
       if (state.visible) {
         cometBoost = state.visibility * 0.45;
         this.cometGroup.position.set(state.wx, state.wy, state.wz);
         this.cometCoreMat.uniforms.uVisibility!.value = state.visibility;
+        (this.cometCoreMat.uniforms.uTailDir!.value as THREE.Vector3).set(state.tailDirX, state.tailDirY, state.tailDirZ);
+        this.cometHaloMat.uniforms.uVisibility!.value = state.visibility;
+        this.cometHaloMat.uniforms.uTailGlow!.value = p.cometTailGlow;
+        this.cometTailMat.uniforms.uVisibility!.value = state.visibility;
+        this.cometTailMat.uniforms.uTailGlow!.value = p.cometTailGlow;
         this.cometDebrisMat.uniforms.uVisibility!.value = state.visibility;
 
-        // Compute tight world AABB enclosing nucleus + 950 m ion tail + 240 m curved dust tail.
-        const minX = Math.min(state.wx, state.wx + state.ionDirX * 950, state.wx + state.ionDirX * 950 + state.dustCurveX * 240) - 140;
-        const maxX = Math.max(state.wx, state.wx + state.ionDirX * 950, state.wx + state.ionDirX * 950 + state.dustCurveX * 240) + 140;
-        const minY = Math.min(state.wy, state.wy + state.ionDirY * 950, state.wy + state.ionDirY * 950 + state.dustCurveY * 240) - 140;
-        const maxY = Math.max(state.wy, state.wy + state.ionDirY * 950, state.wy + state.ionDirY * 950 + state.dustCurveY * 240) + 140;
-        const minZ = Math.min(state.wz, state.wz + state.ionDirZ * 950, state.wz + state.ionDirZ * 950 + state.dustCurveZ * 240) - 140;
-        const maxZ = Math.max(state.wz, state.wz + state.ionDirZ * 950, state.wz + state.ionDirZ * 950 + state.dustCurveZ * 240) + 140;
-        const cx = 0.5 * (minX + maxX);
-        const cy = 0.5 * (minY + maxY);
-        const cz = 0.5 * (minZ + maxZ);
-        const hx = Math.max(180, 0.5 * (maxX - minX));
-        const hy = Math.max(180, 0.5 * (maxY - minY));
-        const hz = Math.max(180, 0.5 * (maxZ - minZ));
-        this.cometVolMesh.position.set(cx, cy, cz);
-        this.cometVolMesh.scale.set(hx, hy, hz);
-        (this.cometVolMat.uniforms.uCometPos!.value as THREE.Vector3).set(state.wx, state.wy, state.wz);
-        (this.cometVolMat.uniforms.uIonDir!.value as THREE.Vector3).set(state.ionDirX, state.ionDirY, state.ionDirZ);
-        (this.cometVolMat.uniforms.uDustCurve!.value as THREE.Vector3).set(state.dustCurveX, state.dustCurveY, state.dustCurveZ);
-        (this.cometVolMat.uniforms.uBoxHalfExtents!.value as THREE.Vector3).set(hx, hy, hz);
-        this.cometVolMat.uniforms.uTailGlow!.value = p.cometTailGlow;
-        this.cometVolMat.uniforms.uVisibility!.value = state.visibility;
+        // Orient tail shells & spark wake along (right = curveDir x tailDir, up = curveDir, +Z = tailDir).
+        this.tmpVecC.set(state.tailDirX, state.tailDirY, state.tailDirZ).normalize();
+        this.tmpVecB.set(state.curveDirX, state.curveDirY, state.curveDirZ).normalize();
+        this.tmpVecA.crossVectors(this.tmpVecB, this.tmpVecC).normalize();
+        this.tmpVecB.crossVectors(this.tmpVecC, this.tmpVecA).normalize();
+        this.tmpMat4.makeBasis(this.tmpVecA, this.tmpVecB, this.tmpVecC);
+        this.cometTailMesh.quaternion.setFromRotationMatrix(this.tmpMat4);
+        this.cometDebrisPoints.quaternion.copy(this.cometTailMesh.quaternion);
       }
     } else {
       this.cometGroup.visible = false;
-      this.cometVolMesh.visible = false;
     }
 
-    // G7 — Foreground Stardust & Faceted Crystal Flecks (boosted gently during Comet passage).
+    // G7 — Unified World-Space Stardust, Cool Faceted Crystals & Physical Motion-Blur Exposure.
     this.dustMat.uniforms.uDustSparkle!.value = Math.min(1.0, p.dustSparkle + cometBoost);
-
-    // G7b — Peripheral Kinetic Climax Speed Streaks (> 170 km/h, Ref 5).
-    let speedKmh = 60;
+    let speedMs = 60 / 3.6;
+    const camVel = this.dustMat.uniforms.uCamVel!.value as THREE.Vector3;
     if (this.path) {
       const dtS = 0.05;
-      speedKmh = ((this.path.distanceAt(trackTime + dtS) - this.path.distanceAt(trackTime)) / dtS) * 3.6;
+      speedMs = Math.max(0, (this.path.distanceAt(trackTime + dtS) - this.path.distanceAt(trackTime)) / dtS);
+      if (this.path.poseAt) {
+        const pose = this.path.poseAt(trackTime);
+        camVel.set(pose.fx * speedMs, pose.fy * speedMs, pose.fz * speedMs);
+      } else {
+        camVel.set(0, 0, -speedMs);
+      }
+    } else {
+      camVel.set(0, 0, -speedMs);
     }
-    const warpSpeed = smoothstep(168, 228, speedKmh);
-    const warpIntensity = a?.isSilent ? 0 : Math.min(1, Math.max(warpSpeed, climaxW * 0.72 * smoothstep(145, 195, speedKmh)));
-    this.streakMat.uniforms.uWarpIntensity!.value = warpIntensity;
-    this.streakLines.visible = warpIntensity > 0.015;
+    const speedKmh = speedMs * 3.6;
+    const shutterRamp = a?.isSilent ? 0 : smoothstep(135, 235, speedKmh);
+    const climaxShutter = a?.isSilent ? 0 : climaxW * 0.25 * smoothstep(130, 190, speedKmh);
+    this.dustMat.uniforms.uShutterS!.value = Math.min(0.036, (shutterRamp + climaxShutter) * 0.030);
 
     // G8 — Dense Nebula Rift macro-event boost + bounded ambient breath.
     this.skyMat.uniforms.uRiftBoost!.value = this.riftEvent && a && !a.isSilent ? 0.85 : 0.0;
     this.skyMat.uniforms.uDomeLift!.value = p.domeAmbientLift;
 
-    // G8c — Enlarged Rhythm-Synced Progressing Background Spiral Galaxies.
-    for (let i = 0; i < GALAXY_POOL_SIZE; i++) {
-      this.galaxyMeshes[i]!.visible = false;
+    // G8c — Continuous Persistent 3D Multi-Morphology Spiral Galaxies (path pose fallback for headless update()).
+    if (this.path?.poseAt) {
+      const pathPose = this.path.poseAt(trackTime);
+      this.tmpVecE.set(pathPose.fx, pathPose.fy, pathPose.fz);
+    } else {
+      this.tmpVecE.set(0, 0, -1);
     }
-    if (a && a.galaxies.length > 0) {
-      const spinPhase = sampleCurve(a.galaxySpinPhase, a.rate, trackTime);
-      const bhAtten = 1.0 - 0.35 * this.bhVisibility;
-      let poolIdx = 0;
-      for (let i = 0; i < a.galaxies.length && poolIdx < GALAXY_POOL_SIZE; i++) {
-        const g = a.galaxies[i]!;
-        if (trackTime < g.startS || trackTime > g.endS) continue;
-        const fadeIn = smoothstep(g.startS, g.startS + g.fadeInS, trackTime);
-        const fadeOut = smoothstep(g.endS, g.endS - g.fadeOutS, trackTime);
-        const vis = fadeIn * fadeOut;
-        if (vis <= 0.005) continue;
-
-        const prog = (trackTime - g.startS) / Math.max(1e-3, g.endS - g.startS);
-        this.tmpVecA
-          .set(
-            g.dirX + g.driftX * prog,
-            g.dirY + g.driftY * prog,
-            g.dirZ + g.driftZ * prog,
-          )
-          .normalize();
-        const mesh = this.galaxyMeshes[poolIdx]!;
-        const mat = this.galaxyMats[poolIdx]!;
-        mesh.visible = true;
-        mesh.position.copy(cameraPosition).addScaledVector(this.tmpVecA, 1300);
-        const quadDiam = 1300 * Math.tan(g.angularRadiusRad) * 2.0;
-        mesh.scale.set(quadDiam, quadDiam, 1);
-        buildCelestialBasis(this.tmpVecA, this.tmpVecB, this.tmpVecC, mesh.quaternion, this.tmpMat4, this.tmpVecB);
-
-        mat.uniforms.uSpinAngle!.value = spinPhase * g.spinDirection;
-        mat.uniforms.uTiltAspect!.value = g.tiltAspect;
-        mat.uniforms.uOrientation!.value = g.orientationRad;
-        mat.uniforms.uArmCount!.value = g.armCount;
-        mat.uniforms.uPaletteVariant!.value = g.paletteVariant;
-        mat.uniforms.uSeedPhase!.value = g.seedPhase;
-        mat.uniforms.uVisibility!.value = vis;
-        mat.uniforms.uBhAtten!.value = bhAtten;
-        poolIdx++;
-      }
-    }
+    this.updateGalaxyPool(cameraPosition, this.tmpVecE, trackTime);
   }
 
   /** Computes screen-space projection of G5 Black Hole using celestialCamera (zero allocations). */
@@ -1790,25 +2399,40 @@ export class SolarLoomScene implements ScenarioScene {
     bakeMat.dispose();
   }
 
-  /** Aligns celestial camera, billboards/streaks and renders via SolarPost HDR pipeline. */
+  /** Applies FOV-compensated angular radius and unclipped proxy quad scale for the Living Star (zero allocations). */
+  private applyStarScale(fovDeg: number): void {
+    const starRadiusRad = computeFovCompensatedStarRadiusRad(
+      this.lastStarHeat,
+      this.lastValley,
+      this.lastClimaxW,
+      this.lastSection,
+      fovDeg,
+      this.lastIsSilent,
+    );
+    const starQuadHalf =
+      STAR_DISTANCE * Math.tan(Math.min(STAR_QUAD_MAX_HALF_ANGLE_DEG * DEG, starRadiusRad * 2.34));
+    this.starMesh.scale.setScalar(starQuadHalf * 2.0);
+    this.starMat.uniforms.uStarRadiusRad!.value = starRadiusRad;
+  }
+
+  /** Aligns celestial camera and renders via SolarPost HDR pipeline. */
   render(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): void {
     this.ensureNebulaBaked(renderer);
+    this.applyStarScale(camera.fov);
     renderer.getDrawingBufferSize(this.tmpSize);
     const halfFovRad = camera.fov * 0.5 * DEG;
     const projScale = (0.5 * this.tmpSize.y) / Math.max(0.1, Math.tan(halfFovRad));
     this.dustMat.uniforms.uProjScale!.value = projScale;
+    (this.dustMat.uniforms.uResolution!.value as THREE.Vector2).set(
+      Math.max(1, this.tmpSize.x),
+      Math.max(1, this.tmpSize.y),
+    );
     this.cometDebrisMat.uniforms.uProjScale!.value = projScale;
 
     this.syncCelestialCamera(camera);
-
-    // Extract camera basis axes for peripheral climax warp streaks (zero allocations).
-    if (this.streakLines.visible) {
-      camera.updateMatrixWorld();
-      const e = camera.matrixWorld.elements;
-      (this.streakMat.uniforms.uCamRight!.value as THREE.Vector3).set(e[0]!, e[1]!, e[2]!).normalize();
-      (this.streakMat.uniforms.uCamUp!.value as THREE.Vector3).set(e[4]!, e[5]!, e[6]!).normalize();
-      (this.streakMat.uniforms.uCamFwd!.value as THREE.Vector3).set(-e[8]!, -e[9]!, -e[10]!).normalize();
-    }
+    // Live actual-view pool selection including +/-65 deg free-look, ultrawide aspect, and curved turns.
+    camera.getWorldDirection(this.tmpVecE);
+    this.updateGalaxyPool(camera.position, this.tmpVecE, this.lastTrackTime);
 
     if (!this.post) {
       renderer.render(this.celestialScene, this.celestialCamera);
@@ -1831,9 +2455,12 @@ export class SolarLoomScene implements ScenarioScene {
     }
     this.postFrame.solarDimming = 1.0 - 0.30 * bhFrontPresence;
 
+    if (this.cometGroup.visible) {
+      this.cometHaloMesh.quaternion.copy(camera.quaternion);
+    }
+
     this.volumetricMaterialsList.length = 0;
     if (this.pillarMesh.visible) this.volumetricMaterialsList.push(this.pillarMat);
-    if (this.cometVolMesh.visible) this.volumetricMaterialsList.push(this.cometVolMat);
     this.postFrame.volumetricMaterials = this.volumetricMaterialsList;
     this.postFrame.nebulaScene = this.volumetricMaterialsList.length > 0 ? this.nebulaScene : null;
     this.postFrame.starHeat = this.uStarHeat.value;
@@ -1850,6 +2477,11 @@ export class SolarLoomScene implements ScenarioScene {
       entry.geometry.dispose();
     }
     this.ribbons.clear();
+    for (const entry of this.farRibbons.values()) {
+      this.scene.remove(entry.mesh);
+      entry.geometry.dispose();
+    }
+    this.farRibbons.clear();
     this.hwSegments.clear();
     this.ringSegments.clear();
     this.torusSegments.clear();
@@ -1857,6 +2489,9 @@ export class SolarLoomScene implements ScenarioScene {
     this.pillarSegments.clear();
     this.astSegments.clear();
     this.crysSegments.clear();
+    this.farRingSegments.clear();
+    this.farSpireSegments.clear();
+    this.farAstSegments.clear();
 
     this.noiseTex.dispose();
     this.skyGeo.dispose();
@@ -1869,6 +2504,7 @@ export class SolarLoomScene implements ScenarioScene {
     this.bhGeo.dispose();
     this.bhMat.dispose();
     this.ribbonMat.dispose();
+    this.farRibbonMat.dispose();
     this.bracketGeo.dispose();
     this.collarGeo.dispose();
     this.hwMat.dispose();
@@ -1877,31 +2513,40 @@ export class SolarLoomScene implements ScenarioScene {
     this.ringGeo.dispose();
     this.ringMat.dispose();
     this.ringMesh.dispose();
+    this.farRingGeo.dispose();
+    this.farRingMat.dispose();
+    this.farRingMesh.dispose();
     this.torusGeo.dispose();
     this.torusMat.dispose();
     this.torusMesh.dispose();
     this.spireGeo.dispose();
     this.spireMat.dispose();
     this.spireMesh.dispose();
+    this.farSpireGeo.dispose();
+    this.farSpireMat.dispose();
+    this.farSpireMesh.dispose();
     this.pillarGeo.dispose();
     this.pillarMat.dispose();
     this.pillarMesh.dispose();
     this.astGeo.dispose();
     this.astMat.dispose();
     this.astMesh.dispose();
+    this.farAstGeo.dispose();
+    this.farAstMat.dispose();
+    this.farAstMesh.dispose();
     this.crysGeo.dispose();
     this.crysMat.dispose();
     this.crysMesh.dispose();
     this.cometCoreGeo.dispose();
     this.cometCoreMat.dispose();
+    this.cometHaloGeo.dispose();
+    this.cometHaloMat.dispose();
+    this.cometTailGeo.dispose();
+    this.cometTailMat.dispose();
     this.cometDebrisGeo.dispose();
     this.cometDebrisMat.dispose();
-    this.cometVolGeo.dispose();
-    this.cometVolMat.dispose();
     this.dustGeo.dispose();
     this.dustMat.dispose();
-    this.streakGeo.dispose();
-    this.streakMat.dispose();
     this.post?.dispose();
   }
 }

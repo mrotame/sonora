@@ -124,6 +124,12 @@ export interface SegmentInput {
 export interface ScenarioLogic<Params, Segment> {
   id: string;
   version: number;
+  /**
+   * Opt-in: derive the scenario seed via `createSongSignatureSeed(audioIdentity, scenarioId)` so a song's
+   * complete deterministic signature stays frozen across future visual-polish version bumps.
+   * Default: false (preserves versioned `createWorldSeed`).
+   */
+  readonly stableSongSeed?: boolean;
   config: ScenarioConfig;
   /**
    * Opt-in: music-driven camera speed and road elevation. Absent = constant speed on a flat road. A scenario whose road

@@ -7,7 +7,7 @@ import { Timeline } from './audio/intelligence/timeline';
 import { Experience } from './experience/controller/experience';
 import { scenarios } from './scenarios/registry';
 import { HomeScreen } from './home/HomeScreen';
-import { createWorldSeed } from './world/identity/seed';
+import { createScenarioSeed } from './world/identity/seed';
 import { WorldWorker } from './world/generation/workerClient';
 
 // One clear, non-technical sentence per failure (PRODUCT_SPEC 2.4).
@@ -128,11 +128,14 @@ export function App() {
       const audio = await decodeAudioFile(file);
 
       setStage('analyzing');
-      const worldSeed = createWorldSeed({
-        audioIdentity: audio.identity,
-        scenarioId: definition.logic.id,
-        scenarioVersion: definition.logic.version,
-      });
+      const worldSeed = createScenarioSeed(
+        {
+          audioIdentity: audio.identity,
+          scenarioId: definition.logic.id,
+          scenarioVersion: definition.logic.version,
+        },
+        { stableSongSeed: definition.logic.stableSongSeed },
+      );
       worker = new WorldWorker(() => finishWith('failed', 'INTERNAL'));
       const timelineData = await worker.init({
         scenarioId: definition.logic.id,

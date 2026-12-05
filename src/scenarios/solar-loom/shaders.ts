@@ -13,6 +13,13 @@ float ign(vec2 p) {
 }
 `;
 
+export const SAFE_MATH_GLSL = /* glsl */ `
+vec3 safeNormalize(vec3 x, vec3 fb) {
+  float l2 = dot(x, x);
+  return l2 > 1e-6 ? x * inversesqrt(l2) : fb;
+}
+`;
+
 // Continuous 3-regime thermal palettes (linear RGB):
 //   0.00..0.32 Cool Blue/Indigo (Refs 1, 3)
 //   0.32..0.68 Golden Sun + Emerald-Teal / Amber Nebula (Refs 2, 6, 7)
@@ -140,7 +147,10 @@ void main() {
   float rimGrad = clamp((ridgeA - ridgeSun) * 3.2, 0.0, 1.0);
 
   float dust = smoothstep(0.46, 0.86, texture(tNoise, wp * 1.45).a * 0.65 + ridgeB * 0.35) * mask;
-  float diffuse = mask * (1.0 - dust * 0.55);
+  // Subtle broad smooth FBM gas underlayer strictly along galBand preserving 65%-75% velvet-black deep space.
+  float broadGas = texture(tNoise, p * 0.42).g * 0.58 + texture(tNoise, p * 0.92 + vec3(0.11, -0.17, 0.29)).r * 0.42;
+  float gasLayer = smoothstep(0.32, 0.78, broadGas) * galBand * 0.14;
+  float diffuse = clamp(mask * (1.0 - dust * 0.55) + gasLayer * (1.0 - dust * 0.55), 0.0, 1.0);
   float ionRim = smoothstep(0.14, 0.58, mask) * (0.35 + 0.65 * rimGrad) * (1.0 - dust * 0.80);
   float coreGas = smoothstep(0.42, 0.88, mask * ridgeB * 1.35) * (1.0 - dust * 0.65);
 
@@ -274,13 +284,17 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// G8c — Enlarged Rhythm-Synced Progressing Background Spiral Galaxies (celestialScene)
+// G8c — Stationary Volumetric 3D Deep-Space Spiral Galaxies (celestialScene)
+// Fixed 3D world-space disk frame (uDiskU, uDiskV, uDiskN) + 5 front-to-back height slabs
+// + analytic 3D oblate spheroidal bulge + equatorial absorbing dust transmittance.
+// Uses PREMULTIPLIED_PRESERVE_ALPHA (dstAlpha stays 0.0 for god-rays & Black Hole lensing).
 // ---------------------------------------------------------------------------
 export const GALAXY_VERT = /* glsl */ `
-varying vec2 vUv;
+varying vec3 vWorldDir;
 void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorldDir = wp.xyz - cameraPosition;
+  gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
 
@@ -289,56 +303,179 @@ precision highp float;
 precision highp sampler3D;
 
 uniform sampler3D tNoise;
+uniform vec3 uDiskU;
+uniform vec3 uDiskV;
+uniform vec3 uDiskN;
+uniform vec3 uGalCamRel;
+uniform float uGalRadiusRad;
 uniform float uSpinAngle;
-uniform float uTiltAspect;
-uniform float uOrientation;
 uniform float uArmCount;
 uniform float uPaletteVariant;
 uniform float uSeedPhase;
 uniform float uVisibility;
 uniform float uBhAtten;
+uniform float uMorphology;
 
-varying vec2 vUv;
+varying vec3 vWorldDir;
 
 void main() {
   if (uVisibility < 0.005) discard;
-  vec2 p = vUv * 2.0 - 1.0;
 
-  // Orient galaxy ellipse on sky plane.
-  float co = cos(uOrientation), so = sin(uOrientation);
-  vec2 pr = vec2(p.x * co - p.y * so, p.x * so + p.y * co);
-  vec2 diskP = vec2(pr.x, pr.y * uTiltAspect);
-  float r = length(diskP);
-  if (r > 1.0) discard;
+  vec3 rdW = normalize(vWorldDir);
+  // Transform camera origin & view ray into fixed 3D galaxy-local space (units of physicalRadiusM).
+  vec3 roL = vec3(dot(uGalCamRel, uDiskU), dot(uGalCamRel, uDiskV), dot(uGalCamRel, uDiskN));
+  vec3 rdL = normalize(vec3(dot(rdW, uDiskU), dot(rdW, uDiskV), dot(rdW, uDiskN)));
 
-  // Spin spiral arms smoothly forward in sync with musical rhythm!
-  float ang = atan(diskP.y, diskP.x) + uSpinAngle;
-  float logR = log(max(r, 0.035));
-  float phase = ang * uArmCount - logR * 5.2 + uSeedPhase * 6.28318;
-  float armWave = 0.5 + 0.5 * cos(phase);
-  float arms = pow(armWave, 2.2);
+  // Fast early bounding-sphere rejection (radius = 1.15) saves >55% of quad fragments.
+  float tClosest = -dot(roL, rdL);
+  if (tClosest <= 0.0) discard;
+  vec3 closestPt = roL + rdL * tClosest;
+  if (dot(closestPt, closestPt) > 1.3225) discard;
 
-  vec4 nTex = texture(tNoise, vec3(cos(ang) * r * 1.4, sin(ang) * r * 1.4, uSeedPhase + r * 0.6));
-  float dustLane = smoothstep(0.35, 0.78, 0.5 + 0.5 * cos(phase + 0.85)) * (0.45 + 0.55 * nTex.a);
-  float h2Knots = smoothstep(0.66, 0.90, nTex.g) * arms * smoothstep(0.14, 0.45, r) * smoothstep(0.95, 0.35, r);
+  float isBarred = step(0.5, uMorphology) * (1.0 - step(1.5, uMorphology));
+  float isFlocc  = step(1.5, uMorphology);
 
-  float bulge = exp(-r * r * 16.0);
-  float diskEnv = exp(-r * 3.1) * smoothstep(1.0, 0.55, r);
+  float sizeFactor = smoothstep(0.030, 0.155, uGalRadiusRad);
+  float granFade   = smoothstep(0.028, 0.095, uGalRadiusRad);
 
-  vec3 bulgeCol = vec3(1.00, 0.86, 0.64);
-  vec3 armCool = vec3(0.42, 0.72, 1.00);
-  vec3 armViolet = vec3(0.68, 0.52, 0.96);
-  vec3 armAmber = vec3(0.96, 0.72, 0.45);
+  // Palette colors (Population II warm bulge, crisper spiral arm hues, H-II pink knots, stellar grain).
+  vec3 armCool   = vec3(0.34, 0.70, 1.00);
+  vec3 armViolet = vec3(0.64, 0.50, 0.98);
+  vec3 armAmber  = vec3(0.98, 0.72, 0.42);
   vec3 armCol = uPaletteVariant < 0.5
     ? mix(armCool, armViolet, uPaletteVariant * 2.0)
     : mix(armViolet, armAmber, (uPaletteVariant - 0.5) * 2.0);
-  vec3 knotCol = vec3(1.0, 0.45, 0.72);
+  vec3 knotCol = vec3(1.0, 0.42, 0.68);
+  float pitch = mix(2.35, 3.05, fract(uSeedPhase * 3.17));
+  float barAng = uSeedPhase * 3.14159;
+  float cb = cos(barAng), sb = sin(barAng);
 
-  vec3 col = bulgeCol * bulge * 1.15
-           + armCol * diskEnv * (0.28 + 0.95 * arms) * (1.0 - 0.48 * dustLane)
-           + knotCol * h2Knots * 0.75;
-  float alpha = clamp((bulge + diskEnv * (0.35 + 0.65 * arms)) * uVisibility * uBhAtten, 0.0, 0.92);
-  gl_FragColor = vec4(col * uVisibility * uBhAtten, alpha);
+  // Safe mid-plane ray denominator & front-to-back slab ordering along viewing ray.
+  float absRdz = max(abs(rdL.z), 0.14);
+  float denom = rdL.z >= 0.0 ? absRdz : -absRdz;
+  float zSign = rdL.z >= 0.0 ? -1.0 : 1.0;
+  float tMid = -roL.z / denom;
+  float obliqueFactor = clamp(1.0 - absRdz, 0.0, 1.0);
+
+  // Analytic 3D oblate spheroidal central bulge (c/a = 0.36) split cleanly into front & rear halves across z = 0.
+  vec3 roS = vec3(roL.x, roL.y, roL.z * 2.78);
+  vec3 rdS = vec3(rdL.x, rdL.y, rdL.z * 2.78);
+  float rdS2 = max(dot(rdS, rdS), 1e-5);
+  float tBulge = -dot(roS, rdS) / rdS2;
+  vec3 pBulgeS = roS + rdS * tBulge;
+  float bulgeR = length(pBulgeS);
+  float bulgeCore = (exp(-bulgeR * bulgeR * mix(28.0, 18.0, sizeFactor)) * 0.92
+                  + exp(-bulgeR * 6.8) * 0.36) * smoothstep(0.72, 0.22, bulgeR);
+  float sigmaB = 0.20 / sqrt(rdS2);
+  float frontBulgeFrac = smoothstep(-sigmaB, sigmaB, tMid - tBulge);
+  vec3 bulgeCol = mix(vec3(1.00, 0.88, 0.66), vec3(0.96, 0.68, 0.40), clamp(bulgeR * 2.2, 0.0, 1.0));
+  float coreGain = mix(0.58, 1.00, sizeFactor);
+  float diskGain = mix(0.76, 1.08, sizeFactor);
+
+  // 5 front-to-back height slabs across z in [-0.072, +0.072]: front halo, front arms, equatorial dust mid-plane, rear arms, rear halo.
+  float slabZ[5];
+  slabZ[0] =  0.072 * zSign;
+  slabZ[1] =  0.030 * zSign;
+  slabZ[2] =  0.000;
+  slabZ[3] = -0.030 * zSign;
+  slabZ[4] = -0.072 * zSign;
+
+  float slabW[5];
+  slabW[0] = 0.18;
+  slabW[1] = 0.30;
+  slabW[2] = 0.42;
+  slabW[3] = 0.30;
+  slabW[4] = 0.18;
+
+  vec3 accum = vec3(0.0);
+  float T = 1.0;
+
+  for (int k = 0; k < 5; k++) {
+    // Emit front half of 3D oblate bulge before the equatorial mid-plane dust slab (k == 2).
+    if (k == 2 && bulgeCore > 0.002) {
+      float bFront = bulgeCore * frontBulgeFrac;
+      accum += T * bulgeCol * bFront * coreGain;
+      T *= clamp(1.0 - bFront * mix(0.55, 0.72, sizeFactor), 0.08, 1.0);
+    }
+
+    float zOff = slabZ[k];
+    float dtSlab = clamp((zOff - roL.z) / denom - tMid, -0.34, 0.34);
+    vec3 pSlab = roL + rdL * (tMid + dtSlab);
+    vec2 diskP = pSlab.xy;
+    float r = length(diskP);
+
+    if (r < 1.08) {
+      float ang = atan(diskP.y, diskP.x) + uSpinAngle;
+      vec2 rotD = vec2(cos(ang), sin(ang)) * r;
+      float zSample = zOff * 1.85;
+
+      vec4 nBroad = texture(tNoise, vec3(rotD * 0.72 + vec2(uSeedPhase * 0.61), uSeedPhase * 0.83 + zSample));
+      vec4 nMid   = texture(tNoise, vec3(rotD * 1.65 + (nBroad.rg - 0.5) * 0.36, uSeedPhase * 1.17 + 0.25 + zSample));
+
+      float diskEnv = exp(-r * 2.35) * smoothstep(1.06, 0.46, r);
+      float armOnset = mix(smoothstep(0.08, 0.26, r), smoothstep(0.22, 0.40, r), isBarred);
+      float warpAng = (nBroad.r - 0.5) * 0.92 + (nMid.g - 0.5) * 0.42;
+      float logR = log(max(r, 0.04));
+      float phase = (ang + warpAng) * uArmCount - logR * pitch + uSeedPhase * 6.28318;
+
+      float primaryArm = pow(0.5 + 0.5 * cos(phase), 2.35) * (0.70 + 0.58 * nMid.r);
+      float spurArm = pow(0.5 + 0.5 * cos(phase * 2.0 + 1.4), 2.8) * 0.34 * nMid.b;
+      float armsGrand = primaryArm + spurArm;
+      float armsFlocc = smoothstep(0.24, 0.78, nBroad.g * 0.50 + nMid.r * 0.50)
+                      * (0.45 + 0.65 * pow(0.5 + 0.5 * cos(phase + (nBroad.b - 0.5) * 2.3), 1.35));
+      float arms = clamp(mix(armsGrand, armsFlocc, isFlocc) * armOnset, 0.0, 1.35);
+
+      vec2 barP = vec2(rotD.x * cb - rotD.y * sb, rotD.x * sb + rotD.y * cb);
+      float barDist = length(vec2(barP.x * 1.35, barP.y * 4.5));
+      float barEnv = exp(-barDist * barDist * 5.0) * smoothstep(0.46, 0.20, r) * isBarred;
+
+      float h2Knots = 0.0;
+      float starSpec = 0.0;
+      vec3 starGrainCol = vec3(0.92, 0.95, 1.0);
+      float dustFine = nBroad.a;
+
+      // High-frequency H-II star-forming knots & resolved stellar granulation anchored strictly on the mid-plane.
+      if (k == 2) {
+        vec4 nFine = texture(tNoise, vec3(rotD * 4.20 + (nMid.gb - 0.5) * 0.24, uSeedPhase * 1.49 + 0.60));
+        vec4 nStar = texture(tNoise, vec3(rotD * 8.60 + vec2(0.19, -0.37), uSeedPhase * 1.93));
+        float armRidge = smoothstep(0.32, 0.72, arms);
+        float h2Mask = diskEnv * armRidge * smoothstep(0.14, 0.34, r) * smoothstep(0.92, 0.42, r);
+        h2Knots = smoothstep(0.68, 0.90, nFine.g) * h2Mask;
+        starSpec = pow(clamp(nStar.g * 0.60 + nFine.r * 0.40, 0.0, 1.0), 3.2) * granFade * diskEnv * (0.42 + 0.58 * arms);
+        starGrainCol = mix(vec3(0.84, 0.92, 1.0), vec3(1.0, 0.88, 0.70), nStar.b);
+        dustFine = nBroad.a * 0.55 + nFine.a * 0.45;
+      }
+
+      // Concave spiral molecular dust lanes concentrated heavily at the equatorial mid-plane (k == 2).
+      float dustScale = k == 2 ? 1.55 : (k == 1 || k == 3) ? 0.52 : 0.14;
+      float dustSpiral = smoothstep(0.28, 0.80, 0.5 + 0.5 * cos(phase + 0.72 + (nMid.b - 0.5) * 0.65))
+                       * (0.42 + 0.58 * nMid.a) * armOnset;
+      float dustPatch = smoothstep(0.42, 0.84, dustFine);
+      float dustDensity = clamp((dustSpiral * 0.82 + dustPatch * 0.44) * diskEnv * dustScale * (1.0 + 0.55 * obliqueFactor), 0.0, 1.55);
+      float dustOcc = exp(-dustDensity * (k == 2 ? 1.55 : 0.48));
+
+      vec3 slabEmit = (armCol * diskEnv * (0.10 + 1.05 * arms) * diskGain
+                    + bulgeCol * barEnv * 0.78 * coreGain
+                    + knotCol * h2Knots * (0.55 + 0.28 * sizeFactor)
+                    + starGrainCol * starSpec * 0.72) * slabW[k];
+
+      accum += T * (slabEmit * dustOcc + vec3(0.012, 0.009, 0.007) * (1.0 - dustOcc) * 0.20);
+      float emitAlpha = clamp(diskEnv * (0.24 + 0.56 * arms) * slabW[k] * diskGain, 0.0, 0.65);
+      T *= clamp(dustOcc * (1.0 - emitAlpha * 0.65), 0.04, 1.0);
+    }
+
+    // Emit rear half of 3D oblate bulge AFTER the mid-plane dust slab so equatorial dust genuinely occludes it!
+    if (k == 2 && bulgeCore > 0.002) {
+      float bBack = bulgeCore * (1.0 - frontBulgeFrac);
+      accum += T * bulgeCol * bBack * coreGain;
+      T *= clamp(1.0 - bBack * mix(0.55, 0.72, sizeFactor), 0.08, 1.0);
+    }
+  }
+
+  float vis = uVisibility * uBhAtten;
+  float totalAlpha = clamp((1.0 - T) * vis, 0.0, 0.96);
+  if (totalAlpha < 0.004 && dot(accum, accum) < 1e-6) discard;
+  gl_FragColor = vec4(accum * vis, totalAlpha);
 }
 `;
 
@@ -425,20 +562,20 @@ void main() {
     vec4 c3 = textureLod(tNoise, p * 4.10 - (c2.rgb - 0.5) * 0.18 + vec3(uTime * 0.009, -uTime * 0.012, 0.0), 0.0);
 
     float cells = c1.g * 0.45 + c2.g * 0.35 + c3.b * 0.20;
-    float pore = smoothstep(0.42, 0.12, cells);
+    float pore = smoothstep(0.48, 0.16, cells);
     float activeFissure = smoothstep(0.60, 0.92, c2.b * 0.55 + cells * 0.45);
     float hotSpot = smoothstep(0.76, 0.96, c1.r * 0.5 + c2.g * 0.5);
 
-    float limb = pow(ndotv, 0.65);
-    vec3 surface = mix(poreCol * 0.85, coreCol, 0.25 + 0.75 * limb);
-    surface = mix(surface, poreCol * 0.42, pore * 0.82);
-    surface = mix(surface, hotCol, activeFissure * (0.42 + 0.35 * limb) + hotSpot * 0.36);
+    float limb = pow(clamp(ndotv, 0.0, 1.0), 0.92);
+    vec3 surface = mix(poreCol * 0.78, coreCol, 0.22 + 0.78 * limb);
+    surface = mix(surface, poreCol * 0.22, pore * 0.90);
+    surface = mix(surface, hotCol, activeFissure * (0.44 + 0.36 * limb) + hotSpot * 0.38);
 
-    float outerRim = pow(1.0 - ndotv, 4.2);
+    float outerRim = pow(max(1.0 - clamp(ndotv, 0.0, 1.0), 0.0), 4.2);
     vec3 rimGlow = mix(rimCol, hotCol, 0.25) * outerRim * (0.95 + 0.20 * uCoronaPulse);
 
-    float baseGain = mix(0.88, 1.08, smoothstep(0.15, 0.75, effHeat));
-    photosphere = surface * baseGain + hotCol * (hotSpot * 0.52 + activeFissure * 0.32) + rimGlow;
+    float baseGain = mix(0.68, 0.84, smoothstep(0.15, 0.75, effHeat));
+    photosphere = surface * baseGain + hotCol * (hotSpot * 0.62 + activeFissure * 0.38) + rimGlow;
   }
 
   // 2) 360° Celestial-Anchored Solar Prominences & Corona Plumes locked strictly to rNorm = 1.0!
@@ -504,12 +641,12 @@ void main() {
 
 export const RIBBON_FRAG = /* glsl */ `
 precision highp float;
-precision highp sampler3D;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
 ${SOLAR_PALETTE_GLSL}
 
-uniform sampler3D tNoise;
+uniform samplerCube tNebulaCube;
 uniform float uTime;
-uniform float uSalt;
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
@@ -519,7 +656,7 @@ uniform float uSlopeBias;
 uniform float uFilamentWave;
 uniform float uFluxGlow;
 uniform float uRailSpark;
-uniform vec2 uFadeRange;
+uniform vec2 uHandoverRange;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
@@ -538,7 +675,7 @@ float hash21(vec2 p) {
   return fract(p.x * p.y);
 }
 
-// Symmetric/orthogonal etched micro-circuit pattern + subtle junction nodes (Refs 1, 3).
+// Symmetric/orthogonal etched micro-circuit pattern + subtle junction nodes.
 float circuitPattern(vec2 uv, float detailKeep) {
   vec2 symUv = vec2(abs(uv.x) * 4.5, uv.y * 0.9);
   vec2 cell = floor(symUv);
@@ -555,26 +692,32 @@ float circuitPattern(vec2 uv, float detailKeep) {
 
 void main() {
   float dist = length(vWorldPos - uCamPos);
-  float distFade = smoothstep(uFadeRange.y, uFadeRange.x, dist);
-  if (distFade < 0.008) discard;
+  float handCut = smoothstep(uHandoverRange.x, uHandoverRange.y, dist);
+  if (handCut > 0.001 && ign(gl_FragCoord.xy) < handCut) discard;
 
-  vec3 n = normalize(vWorldNormal);
-  vec3 v = normalize(uCamPos - vWorldPos);
-  vec3 l = normalize(uStarDir);
-  float ndotv = max(abs(dot(n, v)), 0.001);
-  float fresnel = 0.06 + 0.94 * pow(1.0 - ndotv, 4.0);
-  float ndotl = max(dot(n, l), 0.0);
-  vec3 hVec = normalize(l + v);
-  float specTight = pow(max(dot(n, hVec), 0.0), 96.0);
+  vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float ndotv = clamp(abs(dot(n, v)), 0.001, 1.0);
+  float fresnel = 0.06 + 0.94 * pow(max(1.0 - ndotv, 0.0), 4.0);
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  vec3 hVec = safeNormalize(l + v, n);
+  float specTight = pow(clamp(dot(n, hVec), 0.0, 1.0), 96.0);
 
-  // Zero-pass analytical reflection of Living Star + dual-color Cosmic Nebula on the glass deck (Refs 1, 3, 6).
+  // Sky-faithful cubemap reflection of the actual overhead celestial vault + compressed solar sheen.
   vec3 reflDir = reflect(-v, n);
-  float sunReflTight = pow(max(dot(reflDir, l), 0.0), 110.0);
-  float sunReflBroad = pow(max(dot(reflDir, l), 0.0), 14.0);
-  vec4 envSample = texture(tNoise, reflDir * 0.52 + vec3(uSalt * 0.37, 0.12, -uSalt * 0.29));
+  float sunReflTight = pow(clamp(dot(reflDir, l), 0.0, 1.0), 110.0);
+  float sunReflBroad = pow(clamp(dot(reflDir, l), 0.0, 1.0), 22.0);
+  float galAng = uTime * (6.2831853 / 1500.0);
+  float cg = cos(galAng), sg = sin(galAng);
+  vec3 reflGDir = vec3(reflDir.x * cg - reflDir.z * sg, reflDir.y, reflDir.x * sg + reflDir.z * cg);
+  vec4 envNebSample = texture(tNebulaCube, reflGDir);
   vec3 nebA, nebB;
   nebulaDualPalette(uStarHeat, uSlopeBias, nebA, nebB);
-  vec3 envNeb = mix(nebA, nebB, smoothstep(0.28, 0.72, envSample.g)) * (0.65 + 1.45 * envSample.r);
+  vec3 rimTint = mix(nebB, starCorePalette(uStarHeat), 0.40);
+  vec3 envNeb = nebA * envNebSample.r * (1.0 - 0.85 * envNebSample.a)
+              + nebB * envNebSample.b
+              + rimTint * envNebSample.g * 0.42;
 
   float absU = abs(vUv.x);
   // Architectural profile zone masks matching 19-vertex cross-section in geometry.ts:
@@ -589,23 +732,25 @@ void main() {
   float wGold = smoothstep(0.20, 0.44, uStarHeat) * (1.0 - smoothstep(0.64, 0.82, uStarHeat));
   float wRed  = smoothstep(0.64, 0.82, uStarHeat);
 
-  // 1) Cool Blue (Refs 1, 3): etched micro-circuits + junction nodes.
+  // 1) Cool Blue: etched micro-circuits + junction nodes.
   float circuits = circuitPattern(vUv, detailKeep);
-  // 2) Golden/Canyon (Refs 2, 6): diagonal triangular glass-truss ribs + delicate longitudinal golden filaments.
+  // 2) Golden/Canyon: diagonal triangular glass-truss ribs + delicate longitudinal golden filaments.
   float trussDiagA = aaLine(vUv.x * 2.4 + vUv.y * 0.75, 0.55);
   float trussDiagB = aaLine(vUv.x * 2.4 - vUv.y * 0.75, 0.55);
   float trussCross = aaLine(vUv.y * 0.75, 0.65);
   float fineGoldThreads = aaLine(vUv.x * 7.5, 0.42) * (0.45 + 0.55 * sin(vUv.y * 1.8 - uTime * 3.2));
   float goldPattern = clamp((trussDiagA + trussDiagB) * 0.42 + trussCross * 0.35 + fineGoldThreads * 0.65 * detailKeep, 0.0, 1.0);
-  // 3) Red Giant (Ref 4): sleek smoked glass with subtle longitudinal light lines.
+  // 3) Red Giant: sleek smoked glass with subtle longitudinal light lines.
   float redLines = aaLine(vUv.x * 3.5, 0.45) * 0.45 * detailKeep;
 
   float deckPattern = (circuits * wBlue + goldPattern * wGold + redLines * wRed) * isGlass;
 
-  // Dark mirror glass base + crisp star streak reflection + vivid emerald/amber/indigo nebula reflection.
-  vec3 glassBase = vec3(0.010, 0.014, 0.022)
-    + envNeb * (0.45 + 1.35 * fresnel)
-    + uStarColor * (sunReflBroad * (0.35 + 0.65 * fresnel) + sunReflTight * 2.4);
+  // Dark smoked-mirror glass base + restrained true-sky reflection + shoulder-compressed solar highlight.
+  float rawSunSpec = sunReflBroad * (0.28 + 0.52 * fresnel) + sunReflTight * 1.95;
+  float compressedSunSpec = rawSunSpec / (1.0 + 0.68 * rawSunSpec);
+  vec3 glassBase = vec3(0.007, 0.010, 0.016)
+    + envNeb * (0.14 + 0.36 * fresnel)
+    + uStarColor * compressedSunSpec;
   vec3 patternGlow = mix(uAccentColor, uStarColor, 0.25) * deckPattern
     * (0.35 + 0.85 * uFilamentWave * (0.6 + 0.4 * sin(vUv.y * 2.0 - uTime * 3.0)));
 
@@ -634,7 +779,7 @@ void main() {
   // Glass stays gracefully semi-translucent so stars & nebula peek through (Ref 2), while rails & guardrails are 100% solid.
   float glassAlpha = clamp(mix(0.46, 0.72, wBlue * 0.7 + wRed * 0.4) + 0.36 * fresnel + deckPattern * 0.40, 0.0, 0.94);
   float solidMask = clamp(isNeonRail + isMetalGuard + isKeel, 0.0, 1.0);
-  float finalAlpha = mix(glassAlpha, 1.0, solidMask) * distFade;
+  float finalAlpha = mix(glassAlpha, 1.0, solidMask);
   gl_FragColor = vec4(col, finalAlpha);
 }
 `;
@@ -668,6 +813,8 @@ void main() {
 export const HARDWARE_FRAG = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
 ${SOLAR_PALETTE_GLSL}
 
 uniform sampler3D tNoise;
@@ -679,7 +826,7 @@ uniform vec3 uAccentColor;
 uniform float uStarHeat;
 uniform float uSlopeBias;
 uniform float uFluxGlow;
-uniform vec2 uFadeRange;
+uniform vec2 uNearOnlyFade;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
@@ -689,16 +836,16 @@ varying vec2 vHwMeta;
 
 void main() {
   float dist = length(vWorldPos - uCamPos);
-  float fade = smoothstep(uFadeRange.y, uFadeRange.x, dist);
-  if (fade < 0.01) discard;
+  float fadeCut = smoothstep(uNearOnlyFade.x, uNearOnlyFade.y, dist);
+  if (fadeCut > 0.001 && ign(gl_FragCoord.xy) < fadeCut) discard;
 
-  vec3 n = normalize(vWorldNormal);
-  vec3 v = normalize(uCamPos - vWorldPos);
-  vec3 l = normalize(uStarDir);
-  float ndotl = max(dot(n, l), 0.0);
-  float ndotv = max(dot(n, v), 0.0);
-  float fresnel = pow(1.0 - ndotv, 3.0);
-  vec3 h = normalize(l + v);
+  vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  float ndotv = clamp(dot(n, v), 0.0, 1.0);
+  float fresnel = pow(max(1.0 - ndotv, 0.0), 3.0);
+  vec3 h = safeNormalize(l + v, n);
   vec3 reflDir = reflect(-v, n);
 
   // Subtle cosmic nebula environment reflection so backlit dark gunmetal chamfers always read volumetrically.
@@ -711,31 +858,36 @@ void main() {
   float isInnerMetal = smoothstep(0.25, 0.45, vChannelMask) * (1.0 - isNeon);
   float isShell = clamp(1.0 - isNeon - isInnerMetal, 0.0, 1.0);
 
-  // 1) Dark beveled metallic shell / edge brackets.
-  float specShell = pow(max(dot(n, h), 0.0), 72.0);
-  float sunReflShell = pow(max(dot(reflDir, l), 0.0), 18.0);
+  // Calm reactive glow & neon intensity smoothly with distance so distant collars stay subtle.
+  float distPulse = mix(1.0, 0.20, smoothstep(110.0, 420.0, dist));
+  float distGlow = mix(1.0, 0.38, smoothstep(140.0, 520.0, dist));
+  float fluxLocal = uFluxGlow * distPulse;
+
+  // 1) Dark beveled metallic shell / sleek chamfered edge brackets (restrained satin specular).
+  float specShell = pow(clamp(dot(n, h), 0.0, 1.0), 72.0);
+  float sunReflShell = pow(clamp(dot(reflDir, l), 0.0, 1.0), 18.0);
   vec3 shellCol = vec3(0.022, 0.026, 0.036) * (0.48 + 0.95 * ndotl)
     + envNeb * (0.28 + 0.55 * fresnel)
-    + mix(vec3(1.0), uStarColor, 0.48) * (specShell * 1.45 + sunReflShell * 0.30)
-    + mix(uStarColor, uAccentColor, 0.45) * fresnel * (0.42 + 0.28 * uFluxGlow);
+    + mix(vec3(1.0), uStarColor, 0.48) * (specShell * 0.95 + sunReflShell * 0.28)
+    + mix(uStarColor, uAccentColor, 0.45) * fresnel * (0.42 * distGlow + 0.28 * fluxLocal);
 
   // 2) Polished curved inner barrel reflecting bright golden/thermal solar light + nebula sheen.
-  float sunReflBroad = pow(max(dot(reflDir, l), 0.0), 8.0);
-  float sunReflMed   = pow(max(dot(reflDir, l), 0.0), 32.0);
-  float sunReflSharp = pow(max(dot(reflDir, l), 0.0), 110.0);
+  float sunReflBroad = pow(clamp(dot(reflDir, l), 0.0, 1.0), 8.0);
+  float sunReflMed   = pow(clamp(dot(reflDir, l), 0.0, 1.0), 32.0);
+  float sunReflSharp = pow(clamp(dot(reflDir, l), 0.0, 1.0), 110.0);
   float wrapSun = clamp(dot(n, l) * 0.65 + 0.35, 0.0, 1.0);
   vec3 hotSolar = mix(uStarColor, starHotPalette(uStarHeat), 0.52);
   vec3 innerMetalCol = vec3(0.032, 0.038, 0.050) * (0.55 + 0.85 * wrapSun)
     + envNeb * (0.48 + 0.85 * fresnel)
     + uStarColor * (sunReflBroad * 0.85 + wrapSun * 0.24)
     + hotSolar * (sunReflMed * 1.45 + sunReflSharp * 2.10)
-    + uAccentColor * (0.18 + 0.22 * uFluxGlow);
+    + uAccentColor * (0.18 * distGlow + 0.22 * fluxLocal);
 
   // 3) Crisp inner HDR neon accent band.
-  vec3 neonCol = mix(uAccentColor, starHotPalette(uStarHeat), 0.38) * (1.35 + 1.15 * uFluxGlow);
+  vec3 neonCol = mix(uAccentColor, starHotPalette(uStarHeat), 0.38) * (1.35 * distGlow + 1.15 * fluxLocal);
 
   vec3 col = shellCol * isShell + innerMetalCol * isInnerMetal + neonCol * isNeon;
-  gl_FragColor = vec4(col * fade, fade);
+  gl_FragColor = vec4(col, 1.0);
 }
 `;
 
@@ -772,6 +924,8 @@ void main() {
 export const RING_FRAG = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
 ${SOLAR_PALETTE_GLSL}
 
 uniform sampler3D tNoise;
@@ -785,7 +939,8 @@ uniform float uStarHeat;
 uniform float uSlopeBias;
 uniform float uFluxGlow;
 uniform float uRingAccent;
-uniform vec2 uFadeRange;
+uniform vec2 uHandoverRange;
+uniform float uIntroReveal;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
@@ -808,19 +963,21 @@ float noise1D(float x) {
 }
 
 void main() {
+  if (uIntroReveal <= 0.001) discard;
+  if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
   float dist = length(vWorldPos - uCamPos);
-  float distFade = smoothstep(uFadeRange.y, uFadeRange.x, dist);
-  if (distFade < 0.01) discard;
+  float handCut = smoothstep(uHandoverRange.x, uHandoverRange.y, dist);
+  if (handCut > 0.001 && ign(gl_FragCoord.xy) < handCut) discard;
 
-  vec3 n = normalize(vWorldNormal);
-  vec3 v = normalize(uCamPos - vWorldPos);
-  vec3 l = normalize(uStarDir);
-  float ndotl = max(dot(n, l), 0.0);
-  float ndotv = max(dot(n, v), 0.0);
-  float fresnel = pow(1.0 - ndotv, 3.0);
-  vec3 h = normalize(l + v);
+  vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  float ndotv = clamp(dot(n, v), 0.0, 1.0);
+  float fresnel = pow(max(1.0 - ndotv, 0.0), 3.0);
+  vec3 h = safeNormalize(l + v, n);
   vec3 reflDir = reflect(-v, n);
-  float spec = pow(max(dot(n, h), 0.0), 48.0);
+  float spec = pow(clamp(dot(n, h), 0.0, 1.0), 48.0);
 
   // Analytical cosmic nebula reflection so both dark shell bevels and polished inner barrel stay alive in backlight.
   vec4 envTex = texture(tNoise, reflDir * 0.48 + vec3(uSalt * 0.37, 0.12, -uSalt * 0.29));
@@ -828,12 +985,12 @@ void main() {
   nebulaDualPalette(uStarHeat, uSlopeBias, nebA, nebB);
   vec3 envNeb = mix(nebA, nebB, smoothstep(0.28, 0.72, envTex.g)) * (0.55 + 1.25 * envTex.r);
 
-  // Heavy paneled dark industrial titanium shell with circumferential seams & subtle radial ribs.
+  // Sleek paneled dark industrial titanium shell with circumferential seams & subtle radial ribs.
   float ang = atan(vLocalPos.y, vLocalPos.x);
   float panelPhase = fract((ang / 6.2831853 + 0.5) * 16.0);
   float panelSeam = smoothstep(0.0, 0.04, panelPhase) * smoothstep(1.0, 0.96, panelPhase);
   float ribBand = 0.84 + 0.16 * sin(ang * 32.0 + vRingMeta.y * 6.28318);
-  float rNorm = clamp((length(vLocalPos.xy) - 10.5) / 3.5, 0.0, 1.0);
+  float rNorm = clamp((length(vLocalPos.xy) - 10.5) / 1.35, 0.0, 1.0);
   float recessAo = (0.48 + 0.52 * rNorm) * (0.74 + 0.26 * panelSeam);
 
   // Zone masks from multi-zone lathe geometry: 0.0 = outer shell, 0.5 = sunlit inner metallic barrel, 1.0 = dual neon strips.
@@ -841,18 +998,23 @@ void main() {
   float isInnerBarrel = smoothstep(0.25, 0.45, vChannelMask) * (1.0 - isNeon);
   float isShell = clamp(1.0 - isNeon - isInnerBarrel, 0.0, 1.0);
 
-  // 1) Dark beveled titanium shell: readable volumetric gunmetal with chamfer speculars, nebula sheen & warm inner neon bounce.
-  float sunReflBevel = pow(max(dot(reflDir, l), 0.0), 16.0);
-  float innerBounce = exp(-rNorm * 4.5) * (0.36 + 0.42 * uFluxGlow);
-  float outerRimAccent = smoothstep(0.92, 0.99, rNorm) * (0.14 + 0.16 * uFluxGlow);
-  vec3 shell = vec3(0.018, 0.022, 0.032) * recessAo * (0.45 + 0.85 * ndotl)
-             + envNeb * (0.28 + 0.65 * fresnel) * recessAo
-             + uStarColor * (0.52 * spec * ribBand + 0.34 * sunReflBevel * ribBand + 0.28 * fresnel)
+  // Attenuate brightness calmly with distance so corridor discs stay steadily lit without beat strobing.
+  float distPulse = mix(1.0, 0.18, smoothstep(120.0, 480.0, dist));
+  float distGlow = mix(1.0, 0.36, smoothstep(150.0, 620.0, dist));
+  float steadyFill = 0.08 * clamp(uFluxGlow, 0.0, 1.0) * distPulse + 0.02 * clamp(uRingAccent, 0.0, 1.0) * distPulse;
+
+  // 1) Sleek dark beveled titanium shell: crisp metallic gunmetal with sharp titanium-vs-trim separation.
+  float sunReflBevel = pow(clamp(dot(reflDir, l), 0.0, 1.0), 18.0);
+  float innerBounce = exp(-rNorm * 5.8) * (0.24 * distGlow + 0.04 * distPulse);
+  float outerRimAccent = smoothstep(0.95, 1.0, rNorm) * (0.08 * distGlow);
+  vec3 shell = vec3(0.013, 0.016, 0.024) * recessAo * (0.40 + 0.85 * ndotl)
+             + envNeb * (0.14 + 0.34 * fresnel) * recessAo
+             + uStarColor * (0.48 * spec * ribBand + 0.28 * sunReflBevel * ribBand + 0.14 * fresnel)
              + uAccentColor * (innerBounce + outerRimAccent);
 
   // Procedural jagged high-voltage lightning arc dancing along inner circumference in climaxes.
   float climaxPlasma = clamp(vRingMeta.x, 0.0, 1.0);
-  float zNorm = clamp(vLocalPos.z / 1.55, -1.0, 1.0);
+  float zNorm = clamp(vLocalPos.z / 0.62, -1.0, 1.0);
   float arcCoord = ang * 8.5 + vRingMeta.y * 19.0;
   float jag1 = noise1D(arcCoord + uTime * 11.0) - 0.5;
   float jag2 = (noise1D(arcCoord * 2.9 - uTime * 18.0) - 0.5) * 0.52;
@@ -860,50 +1022,76 @@ void main() {
   float boltA = exp(-abs(zNorm - arcCenter) * 16.0);
   float boltB = exp(-abs(zNorm + arcCenter * 0.78) * 20.0);
   float hotspots = pow(noise1D(ang * 5.0 + uTime * 7.5 + vRingMeta.y * 31.0), 3.4);
-  float lightning = (boltA * 1.15 + boltB * 0.75 + hotspots * 1.7) * climaxPlasma;
+  float lightning = (boltA * 1.15 + boltB * 0.75 + hotspots * 1.7) * climaxPlasma * distPulse;
 
-  // 2) Wide polished curved inner metallic barrel catching sweeping solar reflection (key visual landmark!).
-  float sunReflBroad = pow(max(dot(reflDir, l), 0.0), 6.5);
-  float sunReflMed   = pow(max(dot(reflDir, l), 0.0), 26.0);
-  float sunReflSharp = pow(max(dot(reflDir, l), 0.0), 96.0);
+  // 2) Polished curved inner metallic barrel catching sweeping solar reflection with tightened edgeSpill.
+  float sunReflBroad = pow(clamp(dot(reflDir, l), 0.0, 1.0), 6.5);
+  float sunReflMed   = pow(clamp(dot(reflDir, l), 0.0, 1.0), 26.0);
+  float sunReflSharp = pow(clamp(dot(reflDir, l), 0.0, 1.0), 96.0);
   float wrapSun = clamp(dot(n, l) * 0.65 + 0.35, 0.0, 1.0);
   float barrelBrush = 0.88 + 0.12 * sin(vLocalPos.z * 26.0 + ang * 16.0);
-  float edgeSpill = smoothstep(0.45, 0.98, abs(vLocalPos.z) / 1.22);
+  float edgeSpill = smoothstep(0.72, 0.98, abs(vLocalPos.z) / 0.48);
   vec3 hotSolar = mix(uStarColor, starHotPalette(uStarHeat), 0.55);
-  vec3 innerBarrel = vec3(0.024, 0.028, 0.038) * recessAo * (0.50 + 0.85 * wrapSun)
-                   + envNeb * (0.52 + 0.95 * fresnel) * barrelBrush
-                   + uStarColor * (sunReflBroad * 1.05 + wrapSun * 0.30) * barrelBrush
-                   + hotSolar * (sunReflMed * 1.65 + sunReflSharp * 2.45) * barrelBrush
-                   + mix(uAccentColor, hotSolar, 0.30) * edgeSpill * (0.45 + 0.55 * uFluxGlow)
-                   + vec3(1.0, 0.94, 0.72) * lightning * (2.6 + 1.6 * uRingAccent);
+  vec3 innerBarrel = vec3(0.020, 0.024, 0.034) * recessAo * (0.48 + 0.85 * wrapSun)
+                   + envNeb * (0.46 + 0.85 * fresnel) * barrelBrush
+                   + uStarColor * (sunReflBroad * 0.95 + wrapSun * 0.28) * barrelBrush
+                   + hotSolar * (sunReflMed * 1.50 + sunReflSharp * 2.25) * barrelBrush
+                   + mix(uAccentColor, hotSolar, 0.30) * edgeSpill * (0.32 * distGlow + steadyFill)
+                   + vec3(1.0, 0.94, 0.72) * lightning * 2.5;
 
-  // 3) Dual HDR neon accent strips framing both sides of the inner barrel (readable near & far without washing bevels).
-  float neonPower = 0.95 + 0.80 * uFluxGlow + 0.35 * uRingAccent;
+  // 3) Dual steady always-lit HDR neon accent strips framing both sides of the inner barrel (zero beat strobing).
+  float neonPower = 0.86 * distGlow + steadyFill;
   vec3 neonStrip = mix(uAccentColor, starHotPalette(uStarHeat), 0.42) * neonPower
-                 + vec3(1.0, 0.95, 0.78) * lightning * (1.85 + 1.15 * uRingAccent);
+                 + vec3(1.0, 0.95, 0.78) * lightning * 1.95;
 
   vec3 col = shell * isShell + innerBarrel * isInnerBarrel + neonStrip * isNeon;
   // Subtle plasma & neon spill onto adjacent front bevel during high-energy climaxes.
   col += vec3(1.0, 0.88, 0.55) * lightning * exp(-rNorm * 8.0) * isShell * 0.48;
-  gl_FragColor = vec4(col * distFade, distFade);
+  gl_FragColor = vec4(col, 1.0);
 }
 `;
 
 // ---------------------------------------------------------------------------
-// G3b — Floating Smooth Glossy Dark Obsidian Tori (Ref 2)
+// G3b — Floating Beat-Synchronized Glossy Dark Obsidian Tori (Unison Radial Pulse + Rim Resonance)
 // ---------------------------------------------------------------------------
 export const TORUS_VERT = /* glsl */ `
 attribute vec2 aTorusMeta;
 uniform float uTime;
+uniform float uRingBeatPulse;
+uniform float uRingBeatAge;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
+varying float vPhi;
+varying float vSeedPhase;
+varying float vLocalZ;
 
 void main() {
-  float a = uTime * aTorusMeta.x + aTorusMeta.y * 6.28318;
+  float phase = aTorusMeta.y * 6.28318;
+  float phi = atan(position.y, position.x);
+  vPhi = phi;
+  vSeedPhase = aTorusMeta.y;
+  vLocalZ = position.z;
+
+  // Unison outward radial expansion (+12% major radius, constant slender tube thickness) + rim standing-wave vibration (< 1.18).
+  float xyLen = length(position.xy);
+  vec2 radDir = xyLen > 1e-4 ? position.xy / xyLen : vec2(1.0, 0.0);
+  float vibHarm = sin(uRingBeatAge * 44.0) * cos(phi * 3.0 + phase)
+                + 0.55 * sin(uRingBeatAge * 68.0 + 1.1) * sin(phi * 5.0 - phase * 0.5);
+  float vibRadial = 0.038 * uRingBeatPulse * vibHarm;
+  float vibAxial = 0.035 * uRingBeatPulse * sin(uRingBeatAge * 52.0 + phi * 2.0 + phase);
+  float radialExpand = 0.12 * uRingBeatPulse + vibRadial;
+
+  vec3 pDef = vec3(
+    position.xy + radDir * radialExpand,
+    position.z + vibAxial
+  );
+  vec3 nDef = normalize(normal + vec3(radDir * (vibRadial * 1.4), vibAxial * 1.8));
+
+  float a = uTime * aTorusMeta.x + phase;
   float ca = cos(a), sa = sin(a);
-  vec3 rp = vec3(position.x * ca - position.z * sa, position.y, position.x * sa + position.z * ca);
-  vec3 rn = vec3(normal.x * ca - normal.z * sa, normal.y, normal.x * sa + normal.z * ca);
+  vec3 rp = vec3(pDef.x * ca - pDef.z * sa, pDef.y, pDef.x * sa + pDef.z * ca);
+  vec3 rn = vec3(nDef.x * ca - nDef.z * sa, nDef.y, nDef.x * sa + nDef.z * ca);
   vec4 wp = modelMatrix * instanceMatrix * vec4(rp, 1.0);
   vWorldPos = wp.xyz;
   vWorldNormal = normalize(mat3(modelMatrix) * (mat3(instanceMatrix) * rn));
@@ -913,34 +1101,57 @@ void main() {
 
 export const TORUS_FRAG = /* glsl */ `
 precision highp float;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
-uniform vec2 uFadeRange;
+uniform vec3 uAccentColor;
+uniform vec2 uNearOnlyFade;
+uniform float uRingBeatPulse;
+uniform float uRingBeatAge;
+uniform float uIntroReveal;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
+varying float vPhi;
+varying float vSeedPhase;
+varying float vLocalZ;
 
 void main() {
+  if (uIntroReveal <= 0.001) discard;
+  if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
   float dist = length(vWorldPos - uCamPos);
-  float fade = smoothstep(uFadeRange.y, uFadeRange.x, dist);
-  if (fade < 0.01) discard;
+  float fadeCut = smoothstep(uNearOnlyFade.x, uNearOnlyFade.y, dist);
+  if (fadeCut > 0.001 && ign(gl_FragCoord.xy) < fadeCut) discard;
 
-  vec3 n = normalize(vWorldNormal);
-  vec3 v = normalize(uCamPos - vWorldPos);
-  vec3 l = normalize(uStarDir);
-  float ndotl = max(dot(n, l), 0.0);
-  float ndotv = max(dot(n, v), 0.0);
-  float fresnel = pow(1.0 - ndotv, 3.0);
-  vec3 h = normalize(l + v);
-  float specSharp = pow(max(dot(n, h), 0.0), 110.0);
-  float specBroad = pow(max(dot(n, h), 0.0), 18.0);
+  vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  float ndotv = clamp(dot(n, v), 0.0, 1.0);
+  float fresnel = pow(max(1.0 - ndotv, 0.0), 3.8);
+  vec3 h = safeNormalize(l + v, n);
+  float specSharp = pow(clamp(dot(n, h), 0.0, 1.0), 110.0);
+  float specBroad = pow(clamp(dot(n, h), 0.0, 1.0), 18.0);
 
-  // Polished dark obsidian/chrome torus catching crisp golden solar specular bands (Ref 2).
-  vec3 col = vec3(0.009, 0.011, 0.015) * (0.25 + 0.85 * ndotl)
-           + uStarColor * (specBroad * 0.28 + fresnel * 0.52)
-           + mix(vec3(1.0), uStarColor, 0.35) * specSharp * 1.9;
-  gl_FragColor = vec4(col * fade, fade);
+  // Smoothly reduce glow and beat-blinking intensity at distance so distant rings stay calm and non-distracting.
+  float distPulse = mix(1.0, 0.14, smoothstep(95.0, 360.0, dist));
+  float distGlow = mix(1.0, 0.34, smoothstep(130.0, 480.0, dist));
+
+  // Glossy dark obsidian core preserving deep black interior on beats; illumination concentrates on rim & equatorial line.
+  float eqLine = exp(-pow(vLocalZ / 0.022, 2.0));
+  vec3 base = vec3(0.009, 0.012, 0.018) * (0.24 + 0.80 * ndotl)
+            + uStarColor * (specBroad * 0.22 + fresnel * 0.34) * mix(1.0, 0.55, smoothstep(160.0, 520.0, dist))
+            + mix(vec3(1.0), uStarColor, 0.35) * specSharp * 1.55 * mix(1.0, 0.45, smoothstep(140.0, 480.0, dist))
+            + uAccentColor * (0.02 + 0.24 * fresnel + 0.22 * eqLine) * distGlow;
+
+  // Unison beat-synchronized sharp outer Fresnel rim + slender equatorial line crossing Bloom 1.05 without flat wash.
+  float shimmer = 0.88 + 0.12 * cos(vPhi * 3.0 + vSeedPhase * 6.28318 + uRingBeatAge * 26.0);
+  vec3 glowTint = mix(uAccentColor, mix(vec3(1.0), uStarColor, 0.40), 0.32);
+  vec3 beatGlow = glowTint * (uRingBeatPulse * distPulse) * shimmer * (0.04 + 1.95 * fresnel + 1.75 * eqLine + 0.35 * specBroad);
+
+  gl_FragColor = vec4(base + beatGlow, 1.0);
 }
 `;
 
@@ -970,10 +1181,13 @@ void main() {
 
 export const SPIRE_FRAG = /* glsl */ `
 precision highp float;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
-uniform vec2 uFadeRange;
+uniform vec2 uHandoverRange;
+uniform float uIntroReveal;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
@@ -981,24 +1195,29 @@ varying vec3 vLocalPos;
 varying vec2 vSpireMeta;
 
 void main() {
+  if (uIntroReveal <= 0.001) discard;
+  if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
+  float endFade = smoothstep(0.50, 0.34, abs(vLocalPos.y));
+  if (endFade < 0.02) discard;
   float dist = length(vWorldPos - uCamPos);
-  float fade = smoothstep(uFadeRange.y * 1.15, uFadeRange.x * 0.9, dist);
-  if (fade < 0.01) discard;
+  float handCut = smoothstep(uHandoverRange.x, uHandoverRange.y, dist);
+  if (handCut > 0.001 && ign(gl_FragCoord.xy) < handCut) discard;
 
-  vec3 n = normalize(vWorldNormal);
-  vec3 v = normalize(uCamPos - vWorldPos);
-  vec3 l = normalize(uStarDir);
-  float ndotl = max(dot(n, l), 0.0);
-  float ndotv = max(dot(n, v), 0.0);
-  float rim = pow(1.0 - ndotv, 4.2);
-  vec3 h = normalize(l + v);
-  float spec = pow(max(dot(n, h), 0.0), 64.0);
+  vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  float ndotv = clamp(dot(n, v), 0.0, 1.0);
+  float rim = pow(max(1.0 - ndotv, 0.0), 4.2);
+  vec3 h = safeNormalize(l + v, n);
+  float spec = pow(clamp(dot(n, h), 0.0, 1.0), 64.0);
 
-  // Dark obsidian/gunmetal industrial conduit silhouette with subtle recessed collars & sun-edge rim (Refs 6, 7).
-  float collar = 0.78 + 0.22 * smoothstep(0.65, 0.95, abs(sin(vLocalPos.y * 28.0 + vSpireMeta.y * 6.28)));
-  vec3 base = vec3(0.008, 0.011, 0.016) * collar * (0.25 + 0.80 * ndotl);
-  vec3 rimLight = uStarColor * (rim * 0.58 * (0.25 + 0.75 * ndotl) + spec * 0.42);
-  gl_FragColor = vec4((base + rimLight) * fade, fade);
+  // Monumental dark obsidian/gunmetal conduit silhouette with subtle recessed collars, longitudinal fluting & smooth end fade.
+  float collar = 0.78 + 0.22 * smoothstep(0.65, 0.95, abs(sin(vLocalPos.y * 42.0 + vSpireMeta.y * 6.28)));
+  float flute = 0.88 + 0.12 * sin(atan(vLocalPos.z, vLocalPos.x) * 8.0);
+  vec3 base = vec3(0.008, 0.011, 0.016) * collar * flute * (0.25 + 0.80 * ndotl);
+  vec3 rimLight = uStarColor * (rim * 0.56 * (0.25 + 0.75 * ndotl) + spec * 0.40 * flute);
+  gl_FragColor = vec4(base + rimLight, endFade);
 }
 `;
 
@@ -1044,6 +1263,7 @@ export const CANYON_PILLAR_FRAG = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
 ${IGN_GLSL}
+${SOLAR_PALETTE_GLSL}
 
 uniform sampler3D tNoise;
 uniform sampler2D tDepth;
@@ -1058,6 +1278,7 @@ uniform vec3 uStarDir;
 uniform vec3 uStarColor;
 uniform float uStarHeat;
 uniform vec2 uFadeRange;
+uniform float uIntroReveal;
 
 varying vec3 vWorldPos;
 varying vec3 vLocalPos;
@@ -1070,6 +1291,8 @@ float linearViewZ(float d, float nearP, float farP) {
 }
 
 void main() {
+  if (uIntroReveal <= 0.001) discard;
+  if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
   vec3 toBack = vWorldPos - uCamPos;
   float distToBack = length(toBack);
   if (distToBack < 0.2) discard;
@@ -1108,22 +1331,19 @@ void main() {
   float t1 = min(tExit, sceneDist);
   if (t1 <= t0 + 0.25) discard;
 
-  // Rich cosmic mist palette harmonized with the 3 thermal regimes (emerald / violet / amber / ember).
-  vec3 cEmerald = vec3(0.03, 0.34, 0.32);
-  vec3 cViolet  = vec3(0.26, 0.06, 0.42);
-  vec3 cAmber   = vec3(0.42, 0.18, 0.035);
+  // Harmonize close volumetric mist palette directly with the active sky nebula dual palette.
   float cm = vPillarMeta.x;
-  vec3 cloudHue = cm < 0.5 ? mix(cEmerald, cViolet, cm * 2.0) : mix(cViolet, cAmber, (cm - 0.5) * 2.0);
-  float wBlue = 1.0 - smoothstep(0.18, 0.45, uStarHeat);
-  float wRed  = smoothstep(0.64, 0.90, uStarHeat);
-  cloudHue = mix(cloudHue, mix(vec3(0.04, 0.14, 0.38), vec3(0.24, 0.06, 0.40), cm), wBlue * 0.72);
-  cloudHue = mix(cloudHue, mix(vec3(0.34, 0.035, 0.055), vec3(0.46, 0.12, 0.025), cm), wRed * 0.78);
+  vec3 nebA, nebB;
+  nebulaDualPalette(uStarHeat, 0.0, nebA, nebB);
+  vec3 cViolet = vec3(0.24, 0.055, 0.38);
+  vec3 cloudHue = mix(nebA * 1.75, nebB * 1.55, cm);
+  cloudHue = mix(cloudHue, cViolet, 0.22 * (1.0 - abs(cm - 0.5) * 2.0));
 
   // Forward scattering toward the Living Star (Henyey-Greenstein-inspired backlit nebula glow).
   float cosSun = dot(worldRay, normalize(uStarDir));
   float forwardScatter = 0.45 + 0.85 * pow(max(cosSun * 0.5 + 0.5, 0.0), 3.0);
 
-  const int STEPS = 8;
+  const int STEPS = 12;
   float marchLen = min(t1 - t0, 320.0);
   float stepLen = marchLen / float(STEPS);
   float jitter = ign(gl_FragCoord.xy);
@@ -1139,31 +1359,33 @@ void main() {
     float r2 = dot(lp, lp);
     if (r2 >= 1.0) continue;
 
-    // Soft organic 3D ellipsoid falloff (denser lower core, wispy feathered edges).
-    float env = pow(1.0 - r2, 1.35) * mix(1.05, 0.82, clamp(lp.y * 0.5 + 0.5, 0.0, 1.0));
     float nearSoft = smoothstep(2.0, 14.0, t);
     float farFade = smoothstep(uFadeRange.y * 1.15, uFadeRange.x * 0.82, t);
-    float mask = env * nearSoft * farFade;
-    if (mask < 0.005) continue;
+    if (nearSoft * farFade < 0.005) continue;
 
-    // World-anchored 3D noise sampling guarantees genuine 3D parallax from every viewing angle!
+    // World-anchored 3D noise sampling with organic noise-warped radial boundary (eliminates oval ellipsoid outlines).
     vec3 wp = uCamPos + worldRay * t;
     vec3 sampleP = wp * 0.0044 + seedShift;
     vec4 n0 = textureLod(tNoise, sampleP, 0.0);
     vec4 n1 = textureLod(tNoise, sampleP * 2.15 + (n0.rgb - 0.5) * 0.30, 0.0);
+    float radialWarp = clamp(r2 + (n0.r - 0.5) * 0.42 + (n1.g - 0.5) * 0.18, 0.0, 1.0);
+    float env = pow(max(1.0 - radialWarp, 0.0), 1.85) * mix(1.05, 0.82, clamp(lp.y * 0.5 + 0.5, 0.0, 1.0));
+    float mask = env * nearSoft * farFade;
+    if (mask < 0.005) continue;
+
     float rawD = n0.r * 0.62 + n1.b * 0.38;
     float d = smoothstep(0.28, 0.80, rawD * (0.48 + 1.12 * env)) * mask * vPillarMeta.y;
     if (d < 0.003) continue;
 
-    // 1 directional scattering tap toward the Sun for dark dust depth + glowing ionized mist edges.
+    // 1 directional scattering tap toward the Sun for deeper absorbing dark dust cores + sunlit ionized rims.
     float dSun = textureLod(tNoise, sampleP + sunStep, 0.0).r;
-    float selfShadow = exp(-max(dSun - 0.28, 0.0) * 2.2);
-    float dustCore = smoothstep(0.38, 0.82, n0.a * 0.65 + n1.a * 0.35);
+    float selfShadow = exp(-max(dSun - 0.26, 0.0) * 2.5);
+    float dustCore = smoothstep(0.34, 0.78, n0.a * 0.65 + n1.a * 0.35);
 
-    vec3 darkDust = vec3(0.006, 0.009, 0.018) + cloudHue * 0.14;
-    vec3 mistLit = cloudHue * (0.85 + 0.65 * selfShadow * forwardScatter)
-                 + uStarColor * (0.28 * selfShadow * forwardScatter * (1.0 - 0.65 * dustCore));
-    vec3 scatter = mix(mistLit, darkDust, dustCore * 0.62);
+    vec3 darkDust = vec3(0.003, 0.005, 0.011) + cloudHue * 0.08;
+    vec3 mistLit = cloudHue * (0.85 + 0.72 * selfShadow * forwardScatter)
+                 + uStarColor * (0.36 * selfShadow * forwardScatter * (1.0 - 0.72 * dustCore));
+    vec3 scatter = mix(mistLit, darkDust, dustCore * 0.78);
 
     float sigma = d * 0.0145;
     float stepT = exp(-sigma * stepLen);
@@ -1186,11 +1408,18 @@ void main() {
 // ---------------------------------------------------------------------------
 export const ASTEROID_VERT = /* glsl */ `
 attribute vec4 aSpin;
+attribute vec4 aAstMeta;
 uniform float uTime;
+uniform vec3 uCamPos;
+uniform vec2 uNearOnlyFade;
+uniform float uFarMinDiam;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
 varying vec3 vObjPos;
+varying vec4 vAstMeta;
+varying float vApproxDiam;
+varying mat3 vObjToWorldN;
 
 vec3 rotateAxis(vec3 p, vec3 axis, float angle) {
   float c = cos(angle);
@@ -1204,10 +1433,33 @@ void main() {
   vec3 rp = rotateAxis(position, axis, angle);
   vec3 rn = rotateAxis(normal, axis, angle);
   vObjPos = position;
+  vAstMeta = aAstMeta;
 
-  vec4 wp = modelMatrix * instanceMatrix * vec4(rp, 1.0);
+  float sx = length(instanceMatrix[0].xyz);
+  float sy = length(instanceMatrix[1].xyz);
+  float sz = length(instanceMatrix[2].xyz);
+  vApproxDiam = 2.0 * max(sx, max(sy, sz));
+
+  // Smooth spawn scale-in for small near-only asteroids so distant specks emerge organically instead of popping.
+  vec3 centerWorld = (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
+  float centerDist = length(centerWorld - uCamPos);
+  float spawnScale = 1.0;
+  if (uFarMinDiam > 0.5 && vApproxDiam < uFarMinDiam) {
+    spawnScale = mix(0.18, 1.0, smoothstep(uNearOnlyFade.y, uNearOnlyFade.x + 25.0, centerDist));
+  }
+
+  vec4 wp = modelMatrix * instanceMatrix * vec4(rp * spawnScale, 1.0);
   vWorldPos = wp.xyz;
-  vWorldNormal = normalize(mat3(modelMatrix) * (mat3(instanceMatrix) * rn));
+  mat3 normalMat = transpose(inverse(mat3(instanceMatrix)));
+  mat3 spinMat = mat3(
+    rotateAxis(vec3(1.0, 0.0, 0.0), axis, angle),
+    rotateAxis(vec3(0.0, 1.0, 0.0), axis, angle),
+    rotateAxis(vec3(0.0, 0.0, 1.0), axis, angle)
+  );
+  mat3 objToWorld = mat3(modelMatrix) * (normalMat * spinMat);
+  float meanColLen = max((length(objToWorld[0]) + length(objToWorld[1]) + length(objToWorld[2])) / 3.0, 1e-4);
+  vObjToWorldN = objToWorld / meanColLen;
+  vWorldNormal = normalize(mat3(modelMatrix) * (normalMat * rn));
   gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
@@ -1215,47 +1467,271 @@ void main() {
 export const ASTEROID_FRAG = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
 
 uniform sampler3D tNoise;
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
+uniform float uStarHeat;
 uniform float uRimBoost;
-uniform vec2 uFadeRange;
+uniform vec2 uHandoverRange;
+uniform vec2 uNearOnlyFade;
+uniform float uFarMinDiam;
+uniform float uIntroReveal;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
 varying vec3 vObjPos;
+varying vec4 vAstMeta;
+varying float vApproxDiam;
+varying mat3 vObjToWorldN;
+
+// 10 deterministic spherical impact craters per asteroid (C¹-smooth analytical gradients + pixel-chord AA).
+// Returns vec3(heightOffset, bowlMask [0..1], rimMask [0..1]) and outputs anti-aliased object-space surface height gradient.
+vec3 evalCratersAnalytical(vec3 dir, float seedOff, float pxChord, out vec3 outGradObj) {
+  float hSum = 0.0;
+  float bowlMax = 0.0;
+  float rimMax = 0.0;
+  outGradObj = vec3(0.0);
+  for (int i = 0; i < 10; i++) {
+    float fi = float(i);
+    float s0 = fract(sin(fi * 127.1 + seedOff * 311.7) * 43758.5453);
+    float s1 = fract(sin(fi * 269.5 + seedOff * 183.3) * 43758.5453);
+    float s2 = fract(sin(fi * 419.2 + seedOff * 521.9) * 43758.5453);
+    float cz = s0 * 2.0 - 1.0;
+    float phi = s1 * 6.2831853;
+    float sr = sqrt(max(0.0, 1.0 - cz * cz));
+    vec3 cDir = vec3(sr * cos(phi), cz, sr * sin(phi));
+    float rad = i < 4 ? mix(0.22, 0.36, s2) : mix(0.10, 0.19, s2);
+    vec3 diff = dir - cDir;
+    float chord = length(diff);
+    float u = chord / rad;
+    if (u < 1.32) {
+      float depthW = i < 4 ? 1.0 : 0.72;
+      float q = clamp(u / 0.86, 0.0, 1.0);
+      float s = 1.0 - q * q;
+      float bowl = s * s;
+      float dBowlDu = (-4.0 / 0.86) * q * s;
+
+      float rimArg = (u - 0.88) / 0.17;
+      float g = exp(-rimArg * rimArg);
+      float tWin = clamp((1.32 - u) / 0.28, 0.0, 1.0);
+      float win = tWin * tWin * (3.0 - 2.0 * tWin);
+      float dWinDu = (u > 1.04 && u < 1.32) ? (-6.0 * tWin * (1.0 - tWin) / 0.28) : 0.0;
+      float dGDu = g * (-2.0 * (u - 0.88) / (0.17 * 0.17));
+      float rim = g * win;
+      float dRimDu = dGDu * win + g * dWinDu;
+
+      hSum += (rim * 0.28 - bowl * 0.82) * depthW;
+      bowlMax = max(bowlMax, bowl * depthW);
+      rimMax = max(rimMax, rim * depthW);
+
+      if (chord > 1e-4) {
+        float dHdu = (dRimDu * 0.28 - dBowlDu * 0.82) * depthW;
+        vec3 dChordDir = (diff - dir * dot(diff, dir)) / chord;
+        float ratio = pxChord / max(rad * 0.18, 1e-4);
+        float aaFade = 1.0 / (1.0 + ratio * ratio);
+        outGradObj += dChordDir * ((dHdu / rad) * aaFade);
+      }
+    }
+  }
+  return vec3(clamp(hSum, -1.1, 0.5), clamp(bowlMax, 0.0, 1.0), clamp(rimMax, 0.0, 1.0));
+}
 
 void main() {
+  vec3 baseN = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  // Evaluate screen-space facet derivative strictly BEFORE any discard so 2x2 helper lanes stay valid.
+  vec3 rawFacet = cross(dFdx(vWorldPos), dFdy(vWorldPos));
+  vec3 facetN = dot(rawFacet, rawFacet) > 1e-10 ? normalize(rawFacet) : baseN;
+  if (dot(facetN, baseN) < 0.0) facetN = -facetN;
+
+  if (uIntroReveal <= 0.001) discard;
+  if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
+
   float dist = length(vWorldPos - uCamPos);
-  float fade = smoothstep(uFadeRange.y, uFadeRange.x, dist);
-  if (fade < 0.01) discard;
+  bool isSmall = vApproxDiam < uFarMinDiam;
+  vec2 fadeBounds = isSmall ? uNearOnlyFade : uHandoverRange;
+  float fadeCut = smoothstep(fadeBounds.x, fadeBounds.y, dist);
+  if (fadeCut > 0.001 && ign(gl_FragCoord.xy) < fadeCut) discard;
+  float smallSpawnDim = isSmall ? mix(0.28, 1.0, smoothstep(uNearOnlyFade.y, uNearOnlyFade.x, dist)) : 1.0;
 
-  // Organic craggy volcanic rock normals via smooth surface normal + 3D procedural bump perturbation (zero flat-poly look!).
-  vec4 nTex = texture(tNoise, vObjPos * 1.65);
-  vec4 nFine = texture(tNoise, vObjPos * 3.80 + (nTex.rgb - 0.5) * 0.25);
-  vec3 bump = (nTex.rgb - 0.5) * 0.65 + (nFine.rgb - 0.5) * 0.35;
-  vec3 n = normalize(normalize(vWorldNormal) + bump);
-  vec3 v = normalize(uCamPos - vWorldPos);
-  if (dot(n, v) < 0.0) n = normalize(vWorldNormal);
-  vec3 l = normalize(uStarDir);
+  float seedOff = vAstMeta.x;
+  float variantRoll = vAstMeta.y;
+  float mineralTint = vAstMeta.z;
+  float crackFreq = vAstMeta.w;
 
-  float rough = nTex.b * 0.65 + nFine.b * 0.35;
-  float ndotl = max(dot(n, l), 0.0);
-  float ndotv = max(dot(n, v), 0.0);
-  // Crisp fiery backlit grazing rim silhouetted between camera and star (Ref 4).
-  float backlit = clamp(0.32 + 0.68 * max(dot(-v, l), 0.0), 0.0, 1.0);
-  float rim = pow(1.0 - ndotv, 3.8) * backlit * (0.65 + 0.55 * nFine.g);
-  vec3 h = normalize(l + v);
-  float spec = pow(max(dot(n, h), 0.0), 36.0) * rough;
+  float fireMix = smoothstep(0.46, 0.64, uStarHeat);
+  float iceMix = 1.0 - smoothstep(0.28, 0.44, uStarHeat);
+  float isLava = step(0.52, variantRoll) * fireMix;
+  float isIce = (1.0 - step(0.48, variantRoll)) * iceMix;
 
-  // Deep volcanic basalt silhouette (zero painted cyan veins!).
-  vec3 rock = vec3(0.006, 0.006, 0.008) * (0.25 + 0.75 * rough) * (0.16 + 0.95 * ndotl);
-  vec3 sunSide = uStarColor * (0.10 * ndotl * (0.4 + 0.6 * rough) + 0.16 * spec);
-  vec3 rimFire = uStarColor * rim * (0.85 + 0.85 * uRimBoost);
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  vec3 seedVec = vec3(seedOff * 7.31, seedOff * 13.7, seedOff * 5.13);
+  float geoSunGate = smoothstep(-0.10, 0.22, dot(baseN, l));
+  float sunRimWeight = smoothstep(-0.25, 0.45, dot(baseN, l));
+  float silDamp = smoothstep(0.05, 0.35, clamp(dot(baseN, v), 0.0, 1.0));
 
-  gl_FragColor = vec4((rock + sunSide + rimFire) * fade, fade);
+  // Distance shader LOD: >= 380 m uses 1 mip-friendly lookup; crater gradients already fade to 0 by 340 m for zero LOD pop.
+  if (dist >= 380.0) {
+    vec4 nCoarse = textureLod(tNoise, vObjPos * 1.45 + seedVec, 0.0);
+    vec3 coarseBumpW = vObjToWorldN * ((nCoarse.rgb - 0.5) * 0.34);
+    vec3 tangCoarse = (coarseBumpW - baseN * dot(coarseBumpW, baseN)) * silDamp;
+    vec3 n = safeNormalize(baseN + tangCoarse, baseN);
+    float nv = dot(n, v);
+    if (nv < 0.06) n = safeNormalize(n + v * (0.06 - nv), baseN);
+    float ndotl = clamp(dot(n, l), 0.0, 1.0);
+    float ndotv = clamp(dot(n, v), 0.0, 1.0);
+    float backlit = clamp(0.32 + 0.68 * clamp(dot(-v, l), 0.0, 1.0), 0.0, 1.0);
+    float rim = pow(max(1.0 - ndotv, 0.0), 3.6) * backlit;
+
+    vec3 basaltBase = mix(vec3(0.007, 0.007, 0.009), vec3(0.022, 0.016, 0.014), mineralTint);
+    vec3 mineralCol = basaltBase * (0.25 + 0.75 * nCoarse.b) * (0.18 + 0.92 * ndotl)
+                    + uStarColor * (0.10 * ndotl + rim * (0.75 + 0.75 * uRimBoost) * sunRimWeight);
+
+    if (isLava > 0.01) {
+      float sunMaskFire = smoothstep(-0.10, 0.40, dot(n, l)) * geoSunGate;
+      vec3 charred = vec3(0.004, 0.004, 0.005) * (0.45 + 0.55 * nCoarse.b) * (0.20 + 0.75 * ndotl)
+                   + uStarColor * (0.032 * ndotl + rim * (0.18 + 0.14 * uRimBoost) * sunMaskFire);
+      float sparseVein = smoothstep(0.78, 0.95, 1.0 - nCoarse.g) * smoothstep(0.35, 0.68, nCoarse.r);
+      vec3 fireCol = charred + vec3(4.2, 1.15, 0.08) * sparseVein * (1.15 + 0.35 * uRimBoost);
+      mineralCol = mix(mineralCol, fireCol, isLava);
+    }
+
+    if (isIce > 0.01) {
+      vec3 iceBase = safeNormalize(mix(baseN, facetN, 0.14), baseN);
+      vec3 iceTang = (coarseBumpW - iceBase * dot(coarseBumpW, iceBase)) * silDamp;
+      vec3 nIce = safeNormalize(iceBase + iceTang * 0.55, iceBase);
+      float nvIce = dot(nIce, v);
+      if (nvIce < 0.06) nIce = safeNormalize(nIce + v * (0.06 - nvIce), iceBase);
+      float ndotlIce = clamp(dot(nIce, l), 0.0, 1.0);
+      float ndotvIce = clamp(dot(nIce, v), 0.0, 1.0);
+      vec3 hIce = safeNormalize(l + v, nIce);
+      float sunRimMask = smoothstep(-0.08, 0.35, dot(nIce, l)) * geoSunGate;
+      float specGate = smoothstep(0.0, 0.16, ndotlIce) * geoSunGate;
+      float iceSpec = pow(clamp(dot(nIce, hIce), 0.0, 1.0), 22.0) * specGate;
+      float iceFresnel = pow(max(1.0 - ndotvIce, 0.0), 3.2) * sunRimMask;
+      vec3 starTint = mix(vec3(0.78, 0.91, 1.0), uStarColor, 0.65);
+      vec3 iceAlbedo = mix(vec3(0.24, 0.46, 0.68), vec3(0.72, 0.84, 0.93), nCoarse.b);
+      vec3 iceCol = iceAlbedo * vec3(0.014, 0.030, 0.056)
+                  + iceAlbedo * starTint * (0.72 * ndotlIce)
+                  + starTint * (iceSpec * 0.80 + iceFresnel * 0.24);
+      mineralCol = mix(mineralCol, iceCol, isIce);
+    }
+
+    gl_FragColor = vec4(mineralCol * smallSpawnDim, 1.0);
+    return;
+  }
+
+  // Unwarped 2-octave mipmapped noise (eliminates 8-bit 64³ domain-warp quantization shimmer).
+  vec3 pObj = vObjPos * crackFreq * 4.2 + seedVec;
+  vec4 nTex = texture(tNoise, pObj);
+  vec4 nFine = texture(tNoise, pObj * 2.1 + vec3(0.37, 0.71, 0.19));
+
+  // Analytical pixel-chord AA & smooth 180..340 m LOD fade on C¹ spherical impact craters.
+  float pxChord = clamp((dist * 0.0018) / max(vApproxDiam * 0.5, 0.5), 0.0, 0.35);
+  float craterLodFade = 1.0 - smoothstep(180.0, 340.0, dist);
+  vec3 objDir = safeNormalize(vObjPos, vec3(0.0, 1.0, 0.0));
+  vec3 gradObj;
+  vec3 crat = evalCratersAnalytical(objDir, seedOff, pxChord, gradObj);
+  float craterBowl = crat.y * craterLodFade;
+  float craterRim = crat.z * craterLodFade;
+  float craterAo = 1.0 - 0.52 * craterBowl;
+
+  vec3 craterGradW = vObjToWorldN * (gradObj * 0.11 * craterLodFade);
+  vec3 rawTangCraterW = (craterGradW - baseN * dot(craterGradW, baseN)) * silDamp;
+  vec3 tangCraterW = rawTangCraterW / (1.0 + length(rawTangCraterW) * 0.65);
+
+  float fineDistWeight = smoothstep(160.0, 30.0, dist);
+  vec3 rawBumpW = vObjToWorldN * ((nTex.rgb - 0.5) * 0.42 + (nFine.rgb - 0.5) * 0.18 * fineDistWeight);
+  vec3 tangBump = (rawBumpW - baseN * dot(rawBumpW, baseN)) * silDamp;
+
+  vec3 n = safeNormalize(baseN - tangCraterW + tangBump, baseN);
+  float nv = dot(n, v);
+  if (nv < 0.06) n = safeNormalize(n + v * (0.06 - nv), baseN);
+
+  float rough = mix(nTex.b, nTex.b * 0.65 + nFine.b * 0.35, fineDistWeight);
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  float ndotv = clamp(dot(n, v), 0.0, 1.0);
+  float backlit = clamp(0.32 + 0.68 * clamp(dot(-v, l), 0.0, 1.0), 0.0, 1.0);
+  float rim = pow(max(1.0 - ndotv, 0.0), 3.8) * backlit * (0.65 + 0.45 * mix(0.5, nFine.g, fineDistWeight));
+  vec3 h = safeNormalize(l + v, n);
+  float specExp = mix(36.0, 14.0, clamp(smoothstep(28.0, 260.0, dist) + 0.30 * length(tangCraterW), 0.0, 1.0));
+  float spec = pow(clamp(dot(n, h), 0.0, 1.0), specExp) * rough * geoSunGate;
+
+  // 1) Varied mineral basalt (charcoal, iron-oxide, slate, obsidian) with crater cavity AO & dusty sunlit rims.
+  vec3 tintA = vec3(0.006, 0.006, 0.008);
+  vec3 tintB = vec3(0.022, 0.014, 0.012);
+  vec3 tintC = vec3(0.012, 0.016, 0.024);
+  vec3 baseAlbedo = mineralTint < 0.5
+    ? mix(tintA, tintB, mineralTint * 2.0)
+    : mix(tintB, tintC, (mineralTint - 0.5) * 2.0);
+  vec3 rock = baseAlbedo * (0.28 + 0.72 * rough) * craterAo * (0.18 + 0.95 * ndotl);
+  vec3 sunSide = uStarColor * (0.10 * ndotl * (0.4 + 0.6 * rough + 0.25 * craterRim) + 0.16 * spec);
+  vec3 rimFire = uStarColor * rim * (0.85 + 0.85 * uRimBoost) * sunRimWeight;
+  vec3 mineralCol = rock + sunSide + rimFire;
+
+  // 2) Hot-regime dark matte volcanic crust + analytical crater relief + close-range (< 140 m) continuous magma veins.
+  if (isLava > 0.01) {
+    vec3 pLava = vObjPos * crackFreq * 2.15 + seedVec;
+    vec4 nLava = texture(tNoise, pLava);
+    vec4 warpLava = texture(tNoise, pLava * 1.30 + (nLava.gbr - 0.5) * 0.28);
+    float worley = mix(nLava.g, warpLava.g, 0.52);
+    float closeLava = 1.0 - smoothstep(45.0, 140.0, dist);
+    float veinCluster = smoothstep(mix(0.36, 0.24, closeLava), mix(0.68, 0.56, closeLava), warpLava.r);
+    float rawCrack = 1.0 - worley;
+    float veinOuter = smoothstep(mix(0.76, 0.69, closeLava), mix(0.90, 0.86, closeLava), rawCrack) * veinCluster;
+    float veinCore = smoothstep(mix(0.86, 0.82, closeLava), 0.97, rawCrack) * veinCluster;
+    float bevel = smoothstep(0.68, 0.78, rawCrack) * (1.0 - smoothstep(0.84, 0.94, rawCrack)) * 0.30 * veinCluster;
+
+    float sunMaskFire = smoothstep(-0.10, 0.40, dot(n, l)) * geoSunGate;
+    vec3 charredAlbedo = vec3(0.004, 0.004, 0.005) * (0.45 + 0.55 * rough) * craterAo;
+    vec3 charredRock = charredAlbedo * (0.20 + 0.75 * ndotl) * (0.82 + bevel * 0.4)
+                     + uStarColor * (0.032 * ndotl * (0.45 + 0.55 * rough + 0.18 * craterRim) + 0.03 * spec + rim * (0.18 + 0.14 * uRimBoost) * sunMaskFire);
+
+    vec3 lavaCol = mix(vec3(2.2, 0.16, 0.01), vec3(4.2, 1.15, 0.08), veinOuter);
+    lavaCol = mix(lavaCol, vec3(6.2, 4.4, 1.65), veinCore);
+    vec3 fireCol = charredRock + lavaCol * veinOuter * (1.15 + 0.35 * uRimBoost);
+    mineralCol = mix(mineralCol, fireCol, isLava);
+  }
+
+  // 3) Cool-regime physically sunlit cratered glacial ice with analytical AA & bounded NaN-free Fresnel/specular.
+  if (isIce > 0.01) {
+    vec3 iceBaseN = safeNormalize(mix(baseN, facetN, 0.14), baseN);
+    vec3 rawIceGrad = (craterGradW * 1.15 - iceBaseN * dot(craterGradW * 1.15, iceBaseN)) * silDamp;
+    vec3 iceCraterGrad = rawIceGrad / (1.0 + length(rawIceGrad) * 0.65);
+    vec3 iceBump = (rawBumpW - iceBaseN * dot(rawBumpW, iceBaseN)) * silDamp * 0.45;
+    vec3 nIce = safeNormalize(iceBaseN - iceCraterGrad + iceBump, iceBaseN);
+    float nvIce = dot(nIce, v);
+    if (nvIce < 0.06) nIce = safeNormalize(nIce + v * (0.06 - nvIce), iceBaseN);
+
+    float ndotlIce = clamp(dot(nIce, l), 0.0, 1.0);
+    float ndotvIce = clamp(dot(nIce, v), 0.0, 1.0);
+    vec3 hIce = safeNormalize(l + v, nIce);
+    float sunRimMask = smoothstep(-0.08, 0.35, dot(nIce, l)) * geoSunGate;
+    float specGate = smoothstep(0.0, 0.16, ndotlIce) * geoSunGate;
+
+    float frostVar = smoothstep(0.28, 0.78, nTex.g * 0.62 + mix(nTex.b, nFine.b, fineDistWeight) * 0.38);
+    vec3 deepCrater = vec3(0.05, 0.13, 0.24);
+    vec3 frostSurface = mix(vec3(0.32, 0.56, 0.77), vec3(0.76, 0.87, 0.94), rough);
+    vec3 iceAlbedo = mix(frostSurface * (0.72 + 0.28 * frostVar), deepCrater, clamp(craterBowl * 0.88, 0.0, 1.0));
+    iceAlbedo = mix(iceAlbedo, vec3(0.84, 0.93, 0.99), craterRim * 0.42);
+
+    vec3 starTint = mix(vec3(0.78, 0.91, 1.0), uStarColor, 0.65);
+    float iceSpecExp = mix(64.0, 18.0, clamp(smoothstep(24.0, 260.0, dist) + 0.35 * length(iceCraterGrad), 0.0, 1.0));
+    float iceSpec = pow(clamp(dot(nIce, hIce), 0.0, 1.0), iceSpecExp) * (0.78 + 0.42 * rough) * specGate;
+    float iceBroad = pow(clamp(dot(nIce, hIce), 0.0, 1.0), 16.0) * specGate;
+    float iceFresnel = pow(max(1.0 - ndotvIce, 0.0), 3.2) * sunRimMask;
+
+    vec3 iceCol = iceAlbedo * vec3(0.014, 0.030, 0.056) * craterAo
+                + iceAlbedo * starTint * (0.72 * ndotlIce + 0.16 * craterRim * ndotlIce)
+                + starTint * (iceSpec * 0.85 + iceBroad * 0.18 + iceFresnel * 0.26);
+    mineralCol = mix(mineralCol, iceCol, isIce);
+  }
+
+  gl_FragColor = vec4(mineralCol * smallSpawnDim, 1.0);
 }
 `;
 
@@ -1264,42 +1740,365 @@ void main() {
 // ---------------------------------------------------------------------------
 export const CRYSTAL_FRAG = /* glsl */ `
 precision highp float;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
 uniform vec3 uStarColor;
 uniform vec3 uAccentColor;
 uniform float uStarHeat;
 uniform float uRimBoost;
-uniform vec2 uFadeRange;
+uniform vec2 uNearOnlyFade;
+uniform float uIntroReveal;
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
 varying vec3 vObjPos;
 
 void main() {
+  vec3 rawFacet = cross(dFdx(vWorldPos), dFdy(vWorldPos));
+  if (uIntroReveal <= 0.001) discard;
+  if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
   float coolFade = 1.0 - smoothstep(0.26, 0.42, uStarHeat);
   if (coolFade < 0.01) discard;
 
   float dist = length(vWorldPos - uCamPos);
-  float fade = smoothstep(uFadeRange.y, uFadeRange.x, dist) * coolFade;
-  if (fade < 0.01) discard;
+  float fadeCut = smoothstep(uNearOnlyFade.x, uNearOnlyFade.y, dist);
+  if (fadeCut > 0.001 && ign(gl_FragCoord.xy) < fadeCut) discard;
 
-  vec3 n = normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos)));
-  vec3 v = normalize(uCamPos - vWorldPos);
+  vec3 n = safeNormalize(rawFacet, safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0)));
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
   if (dot(n, v) < 0.0) n = -n;
-  vec3 l = normalize(uStarDir);
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
 
-  float ndotl = max(dot(n, l), 0.0);
-  float ndotv = max(dot(n, v), 0.0);
-  float fresnel = pow(1.0 - ndotv, 2.2);
-  vec3 h = normalize(l + v);
-  float spec = pow(max(dot(n, h), 0.0), 72.0);
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  float ndotv = clamp(dot(n, v), 0.0, 1.0);
+  float fresnel = pow(max(1.0 - ndotv, 0.0), 2.2);
+  vec3 h = safeNormalize(l + v, n);
+  float spec = pow(clamp(dot(n, h), 0.0, 1.0), 72.0);
 
   // Crisp glacier-ice facets exclusive to cool/calm passages.
   vec3 ice = vec3(0.22, 0.34, 0.48) * (0.48 + 0.95 * ndotl);
   vec3 rim = mix(vec3(0.72, 0.92, 1.0), uStarColor, 0.25) * fresnel * (1.05 + 0.55 * uRimBoost);
   vec3 glint = mix(vec3(0.92, 0.98, 1.0), uAccentColor, 0.20) * spec * (2.3 + 0.8 * uRimBoost);
-  gl_FragColor = vec4((ice + rim + glint) * fade, fade);
+  gl_FragColor = vec4((ice + rim + glint) * coolFade, 1.0);
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Far-Field LOD Shaders (660..2100 m): Complementary IGN dissolve, low-poly geometry, alpha = 1.0
+// ---------------------------------------------------------------------------
+export const FAR_RIBBON_VERT = /* glsl */ `
+attribute float aSpineFactor;
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec2 vUv;
+varying float vSpineFactor;
+
+void main() {
+  vUv = uv;
+  vSpineFactor = aSpineFactor;
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
+  vWorldNormal = normalize(mat3(modelMatrix) * normal);
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+export const FAR_RIBBON_FRAG = /* glsl */ `
+precision highp float;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
+${SOLAR_PALETTE_GLSL}
+
+uniform samplerCube tNebulaCube;
+uniform float uTime;
+uniform float uStarHeat;
+uniform float uSlopeBias;
+uniform vec3 uCamPos;
+uniform vec3 uStarDir;
+uniform vec3 uStarColor;
+uniform vec3 uAccentColor;
+uniform vec2 uHandoverRange;
+uniform vec2 uFarFadeRange;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec2 vUv;
+varying float vSpineFactor;
+
+void main() {
+  float dist = length(vWorldPos - uCamPos);
+  float handCut = smoothstep(uHandoverRange.x, uHandoverRange.y, dist);
+  if (ign(gl_FragCoord.xy) >= handCut) discard;
+  float horizonAlpha = smoothstep(2100.0, 1500.0, dist);
+  if (horizonAlpha < 0.005) discard;
+
+  vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float ndotv = clamp(abs(dot(n, v)), 0.001, 1.0);
+  float fresnel = 0.06 + 0.94 * pow(max(1.0 - ndotv, 0.0), 4.0);
+
+  // Luminance-matched dark smoked-mirror deck reflecting tNebulaCube with shoulder-compressed solar sheen.
+  vec3 reflDir = reflect(-v, n);
+  float sunReflTight = pow(clamp(dot(reflDir, l), 0.0, 1.0), 110.0);
+  float sunReflBroad = pow(clamp(dot(reflDir, l), 0.0, 1.0), 22.0);
+  float galAng = uTime * (6.2831853 / 1500.0);
+  float cg = cos(galAng), sg = sin(galAng);
+  vec3 reflGDir = vec3(reflDir.x * cg - reflDir.z * sg, reflDir.y, reflDir.x * sg + reflDir.z * cg);
+  vec4 envNebSample = texture(tNebulaCube, reflGDir);
+  vec3 nebA, nebB;
+  nebulaDualPalette(uStarHeat, uSlopeBias, nebA, nebB);
+  vec3 rimTint = mix(nebB, starCorePalette(uStarHeat), 0.40);
+  vec3 envNeb = nebA * envNebSample.r * (1.0 - 0.85 * envNebSample.a)
+              + nebB * envNebSample.b
+              + rimTint * envNebSample.g * 0.42;
+
+  float rawSunSpec = sunReflBroad * (0.24 + 0.44 * fresnel) + sunReflTight * 1.45;
+  float compressedSunSpec = rawSunSpec / (1.0 + 0.68 * rawSunSpec);
+  vec3 deckCol = vec3(0.007, 0.010, 0.016)
+               + envNeb * (0.14 + 0.36 * fresnel)
+               + uStarColor * compressedSunSpec * 0.72;
+
+  float absU = abs(vUv.x);
+  float isNeonRail = smoothstep(0.73, 0.76, absU) * (1.0 - smoothstep(0.83, 0.86, absU));
+  float railFade = pow(1.0 - smoothstep(700.0, 1950.0, dist), 2.0);
+  vec3 railCol = mix(uAccentColor, starHotPalette(uStarHeat), 0.35) * (0.92 + 0.32 * vSpineFactor) * railFade;
+  vec3 col = mix(deckCol, railCol, isNeonRail);
+  float baseAlpha = mix(clamp(0.56 + 0.34 * fresnel, 0.0, 0.94), 1.0, isNeonRail);
+  gl_FragColor = vec4(col, baseAlpha * horizonAlpha);
+}
+`;
+
+export const FAR_RING_VERT = /* glsl */ `
+attribute vec2 aRingMeta;
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec2 vRingMeta;
+varying vec3 vRingAxis;
+
+void main() {
+  vRingMeta = aRingMeta;
+  vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
+  vWorldNormal = normalize(mat3(modelMatrix) * (mat3(instanceMatrix) * normal));
+  vRingAxis = normalize(mat3(modelMatrix) * (mat3(instanceMatrix) * vec3(0.0, 0.0, 1.0)));
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+export const FAR_RING_FRAG = /* glsl */ `
+precision highp float;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
+
+uniform vec3 uCamPos;
+uniform vec3 uStarDir;
+uniform vec3 uStarColor;
+uniform vec3 uAccentColor;
+uniform vec2 uHandoverRange;
+uniform vec2 uFarFadeRange;
+uniform float uIntroReveal;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec2 vRingMeta;
+varying vec3 vRingAxis;
+
+void main() {
+  if (uIntroReveal <= 0.001) discard;
+  if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
+  float dist = length(vWorldPos - uCamPos);
+  float handCut = smoothstep(uHandoverRange.x, uHandoverRange.y, dist);
+  if (ign(gl_FragCoord.xy) >= handCut) discard;
+  float farCut = smoothstep(uFarFadeRange.x, uFarFadeRange.y, dist);
+  if (farCut > 0.001 && ign(gl_FragCoord.xy) < farCut) discard;
+
+  vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+
+  // Attenuate edge-on distant rings (> 720 m) along approaching curves to prevent coiled-spring silhouettes.
+  vec3 ringAxis = safeNormalize(vRingAxis, vec3(0.0, 0.0, 1.0));
+  float faceAlign = abs(dot(ringAxis, v));
+  float profileVis = mix(1.0, smoothstep(0.16, 0.55, faceAlign), smoothstep(720.0, 1080.0, dist));
+  if (profileVis < 0.12 && ign(gl_FragCoord.xy) > profileVis * 8.33) discard;
+
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  float fresnel = pow(max(1.0 - clamp(dot(n, v), 0.0, 1.0), 0.0), 2.8);
+  float farGlow = mix(0.32, 0.12, smoothstep(660.0, 1600.0, dist));
+  float farRim = mix(0.60, 0.32, smoothstep(660.0, 1600.0, dist));
+  vec3 col = (vec3(0.018, 0.022, 0.032) * (0.42 + 0.75 * ndotl)
+           + uStarColor * (fresnel * 0.30 + ndotl * 0.16) * farRim
+           + uAccentColor * (0.20 + 0.38 * vRingMeta.x) * farGlow) * profileVis;
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+export const FAR_SPIRE_VERT = /* glsl */ `
+attribute vec2 aSpireMeta;
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec3 vLocalPos;
+
+void main() {
+  vLocalPos = position;
+  vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
+  mat3 normalMat = transpose(inverse(mat3(instanceMatrix)));
+  vWorldNormal = normalize(mat3(modelMatrix) * (normalMat * normal));
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+export const FAR_SPIRE_FRAG = /* glsl */ `
+precision highp float;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
+
+uniform vec3 uCamPos;
+uniform vec3 uStarDir;
+uniform vec3 uStarColor;
+uniform vec2 uHandoverRange;
+uniform vec2 uFarFadeRange;
+uniform float uIntroReveal;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec3 vLocalPos;
+
+void main() {
+  if (uIntroReveal <= 0.001) discard;
+  if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
+  float endFade = smoothstep(0.50, 0.34, abs(vLocalPos.y));
+  if (endFade < 0.02) discard;
+  float dist = length(vWorldPos - uCamPos);
+  float handCut = smoothstep(uHandoverRange.x, uHandoverRange.y, dist);
+  if (ign(gl_FragCoord.xy) >= handCut) discard;
+  float farCut = smoothstep(uFarFadeRange.x, uFarFadeRange.y, dist);
+  if (farCut > 0.001 && ign(gl_FragCoord.xy) < farCut) discard;
+
+  vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  float rim = pow(max(1.0 - clamp(dot(n, v), 0.0, 1.0), 0.0), 4.0);
+  float flute = 0.88 + 0.12 * sin(atan(vLocalPos.z, vLocalPos.x) * 8.0);
+  vec3 col = vec3(0.010, 0.013, 0.018) * flute * (0.25 + 0.75 * ndotl) + uStarColor * rim * 0.46;
+  gl_FragColor = vec4(col, endFade);
+}
+`;
+
+export const FAR_ASTEROID_VERT = /* glsl */ `
+attribute vec4 aSpin;
+attribute vec4 aAstMeta;
+uniform float uTime;
+uniform vec3 uCamPos;
+uniform vec2 uAstFarRange;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec4 vAstMeta;
+
+vec3 rotateAxis(vec3 p, vec3 axis, float angle) {
+  float c = cos(angle);
+  float s = sin(angle);
+  return p * c + cross(axis, p) * s + axis * dot(axis, p) * (1.0 - c);
+}
+
+void main() {
+  float angle = aSpin.w * uTime;
+  vec3 axis = normalize(aSpin.xyz);
+  vec3 rp = rotateAxis(position, axis, angle);
+  vec3 rn = rotateAxis(normal, axis, angle);
+  vAstMeta = aAstMeta;
+
+  // Gentle scale emergence across outer spawn band (1.0 well before near/far handover for zero jump).
+  vec3 centerWorld = (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
+  float centerDist = length(centerWorld - uCamPos);
+  float spawnScale = mix(0.45, 1.0, smoothstep(uAstFarRange.y, uAstFarRange.x + 60.0, centerDist));
+
+  vec4 wp = modelMatrix * instanceMatrix * vec4(rp * spawnScale, 1.0);
+  vWorldPos = wp.xyz;
+  mat3 normalMat = transpose(inverse(mat3(instanceMatrix)));
+  vWorldNormal = normalize(mat3(modelMatrix) * (normalMat * rn));
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+export const FAR_ASTEROID_FRAG = /* glsl */ `
+precision highp float;
+${IGN_GLSL}
+${SAFE_MATH_GLSL}
+
+uniform vec3 uCamPos;
+uniform vec3 uStarDir;
+uniform vec3 uStarColor;
+uniform float uStarHeat;
+uniform vec2 uHandoverRange;
+uniform vec2 uAstFarRange;
+uniform float uIntroReveal;
+
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec4 vAstMeta;
+
+void main() {
+  vec3 baseN = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  // Evaluate facet derivative BEFORE any discard branch to keep 2x2 helper pixels valid.
+  vec3 rawFacet = cross(dFdx(vWorldPos), dFdy(vWorldPos));
+  vec3 facetN = dot(rawFacet, rawFacet) > 1e-10 ? normalize(rawFacet) : baseN;
+  if (dot(facetN, baseN) < 0.0) facetN = -facetN;
+
+  if (uIntroReveal <= 0.001) discard;
+  if (uIntroReveal < 0.999 && ign(gl_FragCoord.xy) > uIntroReveal) discard;
+
+  float dist = length(vWorldPos - uCamPos);
+  if (dist >= uAstFarRange.y) discard;
+  float handCut = smoothstep(uHandoverRange.x, uHandoverRange.y, dist);
+  if (ign(gl_FragCoord.xy) >= handCut) discard;
+
+  // Silky smooth alpha spawn fade-in across the shortened far horizon band (1040 -> 720 m).
+  float spawnAlpha = smoothstep(uAstFarRange.y, uAstFarRange.x, dist);
+  if (spawnAlpha < 0.004) discard;
+
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  float ndotl = clamp(dot(baseN, l), 0.0, 1.0);
+  float rim = pow(max(1.0 - clamp(dot(baseN, v), 0.0, 1.0), 0.0), 3.4);
+  float geoSunGate = smoothstep(-0.10, 0.22, dot(baseN, l));
+  float sunRimWeight = smoothstep(-0.25, 0.45, dot(baseN, l));
+
+  float fireMix = smoothstep(0.46, 0.64, uStarHeat);
+  float iceMix = 1.0 - smoothstep(0.28, 0.44, uStarHeat);
+  float isLava = step(0.52, vAstMeta.y) * fireMix;
+  float isIce = (1.0 - step(0.48, vAstMeta.y)) * iceMix;
+
+  vec3 mineral = vec3(0.012, 0.012, 0.015) * (0.25 + 0.85 * ndotl) + uStarColor * (0.12 * ndotl + rim * 0.65 * sunRimWeight);
+
+  // Far-field dark matte charred fire rock + sparse bright fissures matching near/LOD tones.
+  float sunRimFire = smoothstep(-0.10, 0.40, dot(baseN, l)) * geoSunGate;
+  vec3 charredFar = vec3(0.004, 0.004, 0.005) * (0.20 + 0.75 * ndotl)
+                  + uStarColor * (0.032 * ndotl + rim * 0.18 * sunRimFire);
+  vec3 lavaFar = charredFar + vec3(2.8, 0.72, 0.06) * smoothstep(0.55, 0.95, vAstMeta.x);
+  vec3 col = mix(mineral, lavaFar, isLava);
+
+  // Far-field sunlit ice with smooth shading, dark shadows & geometrically gated specular/rim.
+  vec3 nIce = safeNormalize(mix(baseN, facetN, 0.14), baseN);
+  float ndotlIce = clamp(dot(nIce, l), 0.0, 1.0);
+  float ndotvIce = clamp(dot(nIce, v), 0.0, 1.0);
+  float sunRimMask = smoothstep(-0.08, 0.35, dot(nIce, l)) * geoSunGate;
+  vec3 hIce = safeNormalize(l + v, nIce);
+  float iceSpec = pow(clamp(dot(nIce, hIce), 0.0, 1.0), 22.0) * smoothstep(0.0, 0.16, ndotlIce) * geoSunGate;
+  float iceFresnel = pow(max(1.0 - ndotvIce, 0.0), 3.2) * sunRimMask;
+  vec3 starTint = mix(vec3(0.78, 0.91, 1.0), uStarColor, 0.65);
+  vec3 iceAlbedo = vec3(0.46, 0.68, 0.84);
+  vec3 iceCol = iceAlbedo * vec3(0.014, 0.030, 0.056)
+              + iceAlbedo * starTint * (0.72 * ndotlIce)
+              + starTint * (iceSpec * 0.72 + iceFresnel * 0.24);
+  col = mix(col, iceCol, isIce);
+  gl_FragColor = vec4(col, spawnAlpha);
 }
 `;
 
@@ -1410,7 +2209,7 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// G6 — Natural 4-Part 3D Volumetric Ionic Comet (Sculpted Nucleus + Parabolic Coma + Ion & Dust Tails + Debris)
+// G6 — Pre-Bloom Dual-Mode 3D Meteor (Ice Meteor <-> Blazing Fireball in worldScene)
 // ---------------------------------------------------------------------------
 export const COMET_CORE_VERT = /* glsl */ `
 varying vec3 vWorldPos;
@@ -1429,12 +2228,14 @@ void main() {
 export const COMET_CORE_FRAG = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
+${SAFE_MATH_GLSL}
 
 uniform sampler3D tNoise;
 uniform vec3 uCamPos;
 uniform vec3 uStarDir;
-uniform vec3 uStarColor;
-uniform vec3 uAccentColor;
+uniform vec3 uTailDir;
+uniform float uStarHeat;
+uniform float uTime;
 uniform float uVisibility;
 
 varying vec3 vWorldPos;
@@ -1443,157 +2244,141 @@ varying vec3 vObjPos;
 
 void main() {
   if (uVisibility < 0.01) discard;
-  vec3 nBase = normalize(vWorldNormal);
-  vec3 bumpTex = texture(tNoise, normalize(vObjPos) * 2.2).rgb - 0.5;
-  vec3 n = normalize(nBase + bumpTex * 0.48);
-  vec3 v = normalize(uCamPos - vWorldPos);
-  vec3 l = normalize(uStarDir);
-  float ndotl = max(dot(n, l), 0.0);
-  float rim = pow(1.0 - max(dot(n, v), 0.0), 2.8);
-  float crust = texture(tNoise, normalize(vObjPos) * 2.6).g;
-  float ventMask = smoothstep(0.68, 0.90, crust) * (0.35 + 0.65 * ndotl);
+  vec3 nBase = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
+  vec3 objN = safeNormalize(vObjPos, vec3(0.0, 1.0, 0.0));
+  vec3 nTex = texture(tNoise, objN * 2.1 + vec3(0.0, uTime * 0.04, 0.0)).rgb - 0.5;
+  vec3 n = safeNormalize(nBase + nTex * 0.45, nBase);
+  vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  vec3 bowDir = -safeNormalize(uTailDir, vec3(1.0, 0.0, 0.0));
 
-  // Dark craggy rocky-icy nucleus with crisp day/night relief & capped <= 1.65 HDR sublimation vents.
-  vec3 nightCrust = vec3(0.025, 0.032, 0.048);
-  vec3 dayRock = mix(vec3(0.18, 0.22, 0.28), vec3(0.55, 0.72, 0.88), crust) * (uStarColor * 0.5 + vec3(0.5));
-  vec3 ventGlow = vec3(0.45, 0.92, 1.0) * ventMask * 1.45;
-  vec3 col = nightCrust + dayRock * ndotl * 0.95 + ventGlow + mix(uAccentColor, vec3(0.55, 0.90, 1.0), 0.6) * rim * 0.42;
-  col = min(col, vec3(1.65));
-  gl_FragColor = vec4(col * uVisibility, uVisibility);
+  float bow = smoothstep(-0.25, 0.80, dot(n, bowDir));
+  float ndotl = clamp(dot(n, l), 0.0, 1.0);
+  float ndotv = clamp(dot(n, v), 0.0, 1.0);
+  float rim = pow(max(1.0 - ndotv, 0.0), 2.4);
+  float ridge = texture(tNoise, objN * 3.1).g;
+  float fireMix = smoothstep(0.36, 0.64, uStarHeat);
+
+  // Cool Ice Meteor nucleus: frosted luminous blue-white glacial rock + bright cyan bow shock.
+  vec3 iceRock = mix(vec3(0.28, 0.48, 0.72), vec3(0.86, 0.96, 1.0), ridge) * (0.45 + 0.55 * ndotl);
+  vec3 iceBow = vec3(1.65, 2.25, 2.85) * (bow * 0.95 + rim * 0.55);
+  vec3 iceCol = iceRock + iceBow;
+
+  // Hot Blazing Fireball nucleus: boiling magma crust + white-yellow incandescent bow shock.
+  vec3 magmaCrack = vec3(2.4, 0.72, 0.08) * smoothstep(0.42, 0.82, ridge);
+  vec3 fireCrust = vec3(0.18, 0.05, 0.02) + magmaCrack;
+  vec3 fireBow = vec3(3.35, 2.65, 1.15) * (bow * 1.05 + rim * 0.65);
+  vec3 fireCol = fireCrust + fireBow;
+
+  vec3 col = mix(iceCol, fireCol, fireMix) * uVisibility;
+  gl_FragColor = vec4(col, 1.0);
 }
 `;
 
-export const COMET_VOL_VERT = /* glsl */ `
-varying vec3 vWorldPos;
+export const COMET_HALO_VERT = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+export const COMET_HALO_FRAG = /* glsl */ `
+precision highp float;
+uniform float uStarHeat;
+uniform float uTailGlow;
+uniform float uVisibility;
+
+varying vec2 vUv;
 
 void main() {
+  if (uVisibility < 0.01) discard;
+  vec2 p = vUv * 2.0 - 1.0;
+  float r = length(p);
+  if (r > 1.0) discard;
+
+  float core = exp(-r * r * 10.0);
+  float coma = exp(-r * 3.4) * smoothstep(1.0, 0.25, r);
+  float fireMix = smoothstep(0.36, 0.64, uStarHeat);
+
+  vec3 iceCol = mix(vec3(0.28, 0.78, 1.45), vec3(2.35, 2.75, 3.15), core);
+  vec3 fireCol = mix(vec3(2.10, 0.55, 0.08), vec3(3.30, 2.75, 1.35), core);
+  vec3 col = mix(iceCol, fireCol, fireMix) * (coma * 0.85 + core * 0.95) * (0.85 + 0.45 * uTailGlow) * uVisibility;
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+export const COMET_TAIL_VERT = /* glsl */ `
+attribute float aShellLayer;
+varying vec3 vWorldPos;
+varying vec3 vWorldNormal;
+varying vec2 vUv;
+varying float vShellLayer;
+
+void main() {
+  vUv = uv;
+  vShellLayer = aShellLayer;
   vec4 wp = modelMatrix * vec4(position, 1.0);
   vWorldPos = wp.xyz;
+  vWorldNormal = normalize(mat3(modelMatrix) * normal);
   gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
 
-export const COMET_VOL_FRAG = /* glsl */ `
+export const COMET_TAIL_FRAG = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
-${IGN_GLSL}
 
 uniform sampler3D tNoise;
-uniform sampler2D tDepth;
-uniform vec2 uInvRes;
-uniform vec2 uSceneTexel;
-uniform float uCamNear;
-uniform float uCamFar;
 uniform vec3 uCamPos;
-uniform vec3 uCamFwd;
-uniform vec3 uCometPos;
-uniform vec3 uIonDir;
-uniform vec3 uDustCurve;
-uniform vec3 uBoxHalfExtents;
-uniform float uTime;
+uniform float uStarHeat;
 uniform float uTailGlow;
+uniform float uTime;
 uniform float uVisibility;
 
 varying vec3 vWorldPos;
-
-float linearViewZ(float depth, float n, float f) {
-  float z = depth * 2.0 - 1.0;
-  return (2.0 * n * f) / max(f + n - z * (f - n), 1e-4);
-}
+varying vec3 vWorldNormal;
+varying vec2 vUv;
+varying float vShellLayer;
 
 void main() {
   if (uVisibility < 0.01) discard;
+  vec3 n = normalize(vWorldNormal);
+  vec3 v = normalize(uCamPos - vWorldPos);
 
-  vec3 toBack = vWorldPos - uCamPos;
-  float distToBack = length(toBack);
-  if (distToBack < 1.0) discard;
-  vec3 rayDir = toBack / distToBack;
+  // Fresnel edge softening prevents hard cone silhouettes from any viewing angle or 360° roll.
+  float ndotv = clamp(abs(dot(n, v)), 0.0, 1.0);
+  float fresnelSoft = pow(ndotv, 1.65);
 
-  // Ray-box intersection in world axis-aligned bounding box around comet + dual tails.
-  vec3 boxMin = uCometPos - uBoxHalfExtents;
-  vec3 boxMax = uCometPos + uBoxHalfExtents;
-  vec3 invDir = 1.0 / (rayDir + sign(rayDir) * 1e-6);
-  vec3 tA = (boxMin - uCamPos) * invDir;
-  vec3 tB = (boxMax - uCamPos) * invDir;
-  vec3 tMinV = min(tA, tB);
-  vec3 tMaxV = max(tA, tB);
-  float tEnter = max(max(tMinV.x, tMinV.y), max(tMinV.z, 1.0));
-  float tExit = min(min(tMaxV.x, tMaxV.y), tMaxV.z);
-  if (tExit <= tEnter + 1.0) discard;
+  // Animated 3D turbulent filaments streaming backward along vUv.y (0 = head, 1 = tail tip).
+  float flow = vUv.y * 2.2 - uTime * (0.45 + 0.35 * vShellLayer);
+  vec3 noiseCoord = vec3(cos(vUv.x * 6.28318) * 0.85, sin(vUv.x * 6.28318) * 0.85, flow);
+  vec4 n1 = texture(tNoise, noiseCoord * (1.2 + vShellLayer * 0.8));
+  vec4 n2 = texture(tNoise, noiseCoord * 2.6 + vec3(0.17, 0.31, -uTime * 0.25));
+  float filaments = smoothstep(0.22, 0.82, n1.g * 0.62 + n2.b * 0.38);
 
-  // Clamp ray exit against opaque scene DepthTexture so comet cleanly passes behind rings/pillars/track.
-  vec2 screenUv = clamp(gl_FragCoord.xy * uInvRes, vec2(0.001), vec2(0.999));
-  vec2 ho = uSceneTexel * 0.5;
-  float d0 = textureLod(tDepth, clamp(screenUv + vec2(-ho.x, -ho.y), vec2(0.001), vec2(0.999)), 0.0).r;
-  float d1 = textureLod(tDepth, clamp(screenUv + vec2( ho.x, -ho.y), vec2(0.001), vec2(0.999)), 0.0).r;
-  float d2 = textureLod(tDepth, clamp(screenUv + vec2(-ho.x,  ho.y), vec2(0.001), vec2(0.999)), 0.0).r;
-  float d3 = textureLod(tDepth, clamp(screenUv + vec2( ho.x,  ho.y), vec2(0.001), vec2(0.999)), 0.0).r;
-  float rawDepth = min(min(d0, d1), min(d2, d3));
-  float cosView = max(dot(rayDir, uCamFwd), 0.05);
-  float sceneDist = rawDepth >= 0.99995 ? 1e5 : (linearViewZ(rawDepth, uCamNear, uCamFar) / cosView);
-  float tEnd = min(tExit, sceneDist);
-  if (tEnd <= tEnter + 1.0) discard;
+  float axialFade = smoothstep(0.0, 0.06, vUv.y) * exp(-vUv.y * (1.55 + 0.85 * vShellLayer)) * smoothstep(1.0, 0.65, vUv.y);
+  float layerWeight = vShellLayer < 0.25 ? 1.15 : vShellLayer < 0.75 ? 0.78 : 0.46;
+  float intensity = fresnelSoft * axialFade * (0.35 + 0.85 * filaments) * layerWeight * (0.85 + 0.55 * uTailGlow) * uVisibility;
+  if (intensity < 0.004) discard;
 
-  vec3 ionDir = normalize(uIonDir);
-  vec3 dustDir = normalize(uDustCurve);
+  float fireMix = smoothstep(0.36, 0.64, uStarHeat);
+  vec3 iceCore = vec3(2.60, 2.80, 3.20);
+  vec3 iceMid  = vec3(0.22, 0.80, 1.45);
+  vec3 iceOut  = vec3(0.38, 0.36, 0.95);
+  vec3 icePal  = vShellLayer < 0.5
+    ? mix(iceCore, iceMid, vShellLayer * 2.0)
+    : mix(iceMid, iceOut, (vShellLayer - 0.5) * 2.0);
 
-  const int STEPS = 10;
-  float marchLen = min(tEnd - tEnter, 1600.0);
-  float stepLen = marchLen / float(STEPS);
-  float jitter = ign(gl_FragCoord.xy);
+  vec3 fireCore = vec3(3.40, 2.90, 1.50);
+  vec3 fireMid  = vec3(2.10, 0.55, 0.08);
+  vec3 fireOut  = vec3(1.15, 0.12, 0.05);
+  vec3 firePal  = vShellLayer < 0.5
+    ? mix(fireCore, fireMid, vShellLayer * 2.0)
+    : mix(fireMid, fireOut, (vShellLayer - 0.5) * 2.0);
 
-  vec3 accum = vec3(0.0);
-  float T = 1.0;
-
-  for (int i = 0; i < STEPS; i++) {
-    float t = tEnter + (float(i) + jitter) * stepLen;
-    vec3 rel = (uCamPos + rayDir * t) - uCometPos;
-    float s = dot(rel, ionDir);
-    vec3 perp = rel - ionDir * s;
-    float rPerp = length(perp);
-
-    // 1) Parabolic solar-wind bow-shock coma around nucleus.
-    float bowShift = s + 28.0 - 0.0045 * rPerp * rPerp;
-    float comaR = length(vec3(perp, max(0.0, -s * 0.75)));
-    float coma = exp(-comaR * 0.022) * smoothstep(-55.0, 12.0, bowShift);
-
-    // 2) Straight filamentous cyan plasma ion tail (strictly anti-solar).
-    float ionSpread = 16.0 + max(s, 0.0) * 0.042;
-    float ionEnv = smoothstep(-8.0, 28.0, s) * exp(-max(s, 0.0) / 860.0)
-                 * exp(-(rPerp * rPerp) / (ionSpread * ionSpread));
-    vec4 nIon = textureLod(tNoise, vec3(s * 0.0018 - uTime * 0.08, perp.x * 0.006, perp.y * 0.006), 0.0);
-    float ionFil = smoothstep(0.24, 0.82, nIon.g * 0.65 + nIon.b * 0.35);
-    float ionDensity = ionEnv * (0.42 + 0.85 * ionFil);
-
-    // 3) Gently curved translucent silver-violet dust tail sweeping orthogonally.
-    float dustS = clamp(s / 980.0, 0.0, 1.4);
-    vec3 dustCenter = dustDir * (dustS * dustS * 210.0);
-    float dustRad = length(perp - dustCenter);
-    float dustSpread = 24.0 + max(s, 0.0) * 0.085;
-    float dustEnv = smoothstep(-5.0, 45.0, s) * exp(-max(s, 0.0) / 680.0)
-                  * exp(-(dustRad * dustRad) / (dustSpread * dustSpread));
-    vec4 nDust = textureLod(tNoise, vec3(s * 0.0014 - uTime * 0.04, dustRad * 0.004, 0.37), 0.0);
-    float dustDensity = dustEnv * (0.35 + 0.65 * nDust.r);
-
-    float totalD = (coma * 0.95 + ionDensity * 0.62 + dustDensity * 0.38) * (0.85 + 0.55 * uTailGlow) * uVisibility;
-    if (totalD < 0.003) continue;
-
-    vec3 cComa = vec3(0.75, 0.96, 1.00);
-    vec3 cIon = vec3(0.18, 0.85, 1.00);
-    vec3 cDust = vec3(0.72, 0.64, 0.92);
-    vec3 emit = (cComa * coma * 1.15 + cIon * ionDensity * 0.92 + cDust * dustDensity * 0.52)
-              * (0.85 + 0.55 * uTailGlow) * uVisibility;
-
-    float stepAlpha = 1.0 - exp(-totalD * stepLen * 0.0042);
-    accum += T * emit * stepAlpha * 1.35;
-    // Keep transmittance >= 0.45 so background stars stay visible through the tail!
-    T *= mix(1.0, 1.0 - stepAlpha * 0.55, 0.65);
-    if (T < 0.25) break;
-  }
-
-  float alpha = clamp(1.0 - T, 0.0, 0.72) * uVisibility;
-  if (alpha < 0.004) discard;
-  gl_FragColor = vec4(accum, alpha);
+  vec3 col = mix(icePal, firePal, fireMix) * intensity;
+  gl_FragColor = vec4(col, 1.0);
 }
 `;
 
@@ -1607,22 +2392,27 @@ varying float vAlpha;
 varying float vTwinkle;
 
 void main() {
-  vec3 drift = position + vec3(
-    sin(uTime * 0.6 + aSeed.x * 6.2831) * 4.5,
-    cos(uTime * 0.5 + aSeed.y * 6.2831) * 4.5,
-    sin(uTime * 0.4 + aSeed.x * 12.0) * 4.5
+  // Stateless streaming along the trailing cone (position.z in [0, 1] normalized tail progress).
+  float prog = fract(aSeed.x + uTime * (0.18 + 0.16 * aSeed.y));
+  float spread = 12.0 + prog * 72.0;
+  float ang = aSeed.x * 62.83185 + aSeed.y * 12.566;
+  vec3 localP = vec3(
+    cos(ang) * spread * (0.35 + 0.65 * aSeed.y),
+    sin(ang) * spread * (0.35 + 0.65 * aSeed.y),
+    prog * 480.0
   );
-  vec4 mv = modelViewMatrix * vec4(drift, 1.0);
+  vec4 mv = modelViewMatrix * vec4(localP, 1.0);
   float dist = max(-mv.z, 10.0);
-  gl_PointSize = clamp((2.6 + 2.8 * aSeed.y) * uProjScale / dist, 1.5, 6.0);
-  vTwinkle = 0.55 + 0.45 * sin(uTime * (2.5 + aSeed.x * 3.0) + aSeed.y * 19.0);
-  vAlpha = uVisibility * vTwinkle;
+  gl_PointSize = clamp((2.8 + 3.2 * aSeed.y) * uProjScale / dist, 1.5, 6.5);
+  vTwinkle = 0.55 + 0.45 * sin(uTime * (3.0 + aSeed.x * 4.0) + aSeed.y * 19.0);
+  vAlpha = uVisibility * vTwinkle * (1.0 - prog) * smoothstep(0.0, 0.08, prog);
   gl_Position = projectionMatrix * mv;
 }
 `;
 
 export const COMET_DEBRIS_FRAG = /* glsl */ `
 precision highp float;
+uniform float uStarHeat;
 varying float vAlpha;
 varying float vTwinkle;
 
@@ -1631,24 +2421,39 @@ void main() {
   float r = length(p);
   if (r > 1.0) discard;
   float core = exp(-r * r * 5.0);
-  vec3 col = mix(vec3(0.45, 0.88, 1.0), vec3(0.95, 0.98, 1.0), vTwinkle);
-  gl_FragColor = vec4(col * core * vAlpha * 1.1, core * vAlpha * 0.85);
+  float fireMix = smoothstep(0.36, 0.64, uStarHeat);
+  vec3 iceCol = mix(vec3(0.45, 0.90, 1.25), vec3(1.45, 1.65, 1.85), vTwinkle);
+  vec3 fireCol = mix(vec3(1.85, 0.45, 0.06), vec3(2.55, 1.45, 0.45), vTwinkle);
+  vec3 col = mix(iceCol, fireCol, fireMix) * core * vAlpha;
+  gl_FragColor = vec4(col, 1.0);
 }
 `;
 
 // ---------------------------------------------------------------------------
-// G7 — Foreground Stardust & Crisp Faceted Crystal Flecks (Refs 1, 2, 6, 7)
-// Top 15% of particles render rotated polygon/crystal SDF inside gl_PointCoord (0 extra draws!).
+// G7 — Unified World-Space Stardust, Cool Faceted Crystals & Physical Motion-Blur Streaks
+// Single InstancedBufferGeometry mesh (2,048 world-space quads, depth-tested, 1 draw call).
+// At calm/cruise speeds particles render as crisp stardust motes & cool faceted ice crystals;
+// at high speeds (> 135 km/h) each 3D particle elongates smoothly along true camera velocity
+// via an analytical screen-space capsule SDF with photographic energy conservation.
 // ---------------------------------------------------------------------------
 export const DUST_VERT = /* glsl */ `
+attribute vec3 aBasePos;
 attribute vec2 aSeed;
 
 uniform float uTime;
 uniform vec3 uCamPos;
+uniform vec3 uCamVel;
+uniform float uShutterS;
+uniform vec3 uStarDir;
 uniform float uProjScale;
+uniform vec2 uResolution;
 uniform float uDustSparkle;
 uniform float uStarHeat;
 
+varying vec2 vLocalPx;
+varying float vHalfLenPx;
+varying float vCoreRadPx;
+varying float vBaseRadPx;
 varying float vAlpha;
 varying float vSpark;
 varying float vSeed;
@@ -1661,28 +2466,100 @@ void main() {
     sin(uTime * 0.09 + (aSeed.x + aSeed.y) * 5.0) * 1.4
   );
 
-  vec3 rel = mod(position + drift - uCamPos + 40.0, 80.0) - 40.0;
-  vec3 worldPos = uCamPos + rel;
-  vec4 mvPosition = viewMatrix * vec4(worldPos, 1.0);
+  // Modular 80 m world-space wrap centered on camera (stateless & free-look invariant).
+  vec3 rel = mod(aBasePos + drift - uCamPos + 40.0, 80.0) - 40.0;
   float dist = length(rel);
-  float depth = max(0.25, -mvPosition.z);
+  if (dist > 38.5 || dist < 1.5) {
+    vAlpha = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
 
+  // Head = particle position now (t); Tail = apparent position shutterS seconds earlier.
+  // Because the camera advances by +uCamVel * dt, the particle was at headWorld + uCamVel * shutterS relative to camera.
+  vec3 headWorld = uCamPos + rel;
+  float shutterEff = uShutterS * mix(0.72, 1.22, aSeed.y);
+  vec3 tailWorld = headWorld + uCamVel * shutterEff;
+
+  vec4 viewHead = viewMatrix * vec4(headWorld, 1.0);
+  vec4 viewTail = viewMatrix * vec4(tailWorld, 1.0);
+  if (-viewHead.z < 0.7 || -viewTail.z < 0.7) {
+    vAlpha = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  vec4 clipH = projectionMatrix * viewHead;
+  vec4 clipT = projectionMatrix * viewTail;
+  vec4 clipM = projectionMatrix * (0.5 * (viewHead + viewTail));
+
+  vec2 ndcH = clipH.xy / clipH.w;
+  vec2 ndcT = clipT.xy / clipT.w;
+  vec2 halfRes = 0.5 * max(uResolution, vec2(1.0));
+
+  vec2 deltaPx = (ndcH - ndcT) * halfRes;
+  float rawStretchPx = length(deltaPx);
+  float maxStretchPx = max(24.0, 0.068 * uResolution.y);
+  float stretchPx = min(rawStretchPx, maxStretchPx);
+
+  vec2 dirPx = rawStretchPx > 1e-4 ? (deltaPx / rawStretchPx) : vec2(1.0, 0.0);
+  vec2 perpPx = vec2(-dirPx.y, dirPx.x);
+  vec2 centerPx = ndcH * halfRes - dirPx * (0.5 * stretchPx);
+  vec2 centerNdc = centerPx / halfRes;
+  if (abs(centerNdc.x) > 1.35 || abs(centerNdc.y) > 1.35) {
+    vAlpha = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  float depth = max(0.7, -viewHead.z);
   float coolFactor = 1.0 - smoothstep(0.28, 0.48, uStarHeat);
   float crystalThresh = mix(0.99, 0.72, coolFactor);
   bool isCrystal = aSeed.x > crystalThresh;
-  float physSize = (isCrystal ? mix(0.18, 0.36, aSeed.y) : mix(0.06, 0.16, aSeed.y)) * (0.9 + 0.30 * uDustSparkle);
-  float ptSize = physSize * uProjScale / depth;
-  gl_PointSize = clamp(ptSize, 1.0, isCrystal ? 18.0 : 10.0);
+  float physSize = (isCrystal ? mix(0.09, 0.19, aSeed.y) : mix(0.06, 0.16, aSeed.y)) * (0.9 + 0.30 * uDustSparkle);
+  float ptDiam = physSize * uProjScale / depth;
 
-  float nearFade = smoothstep(2.0, 4.5, dist);
-  float farFade = smoothstep(38.0, 26.0, dist);
-  float subPxFade = smoothstep(0.6, 1.8, ptSize);
-  vAlpha = nearFade * farFade * subPxFade;
+  float stretchMix = smoothstep(0.6, 5.0, stretchPx);
+  float minRadPx = max(0.85, 0.0009 * uResolution.y);
+  float baseRadPx = clamp(0.5 * ptDiam, minRadPx, isCrystal ? 4.5 : 5.0);
+  // Gently slenderize cross-section while stretching so fast trails stay delicate & anti-aliased.
+  float coreRadPx = max(minRadPx, baseRadPx * mix(1.0, 0.68, smoothstep(2.0, 22.0, stretchPx)));
+  float padPx = max(max(coreRadPx * 1.85, baseRadPx * 1.15), 2.4);
+  float halfLenPx = 0.5 * stretchPx;
+
+  // Soft distance fades (slightly wider near clearance when stretched) + subtle protection over solar photosphere.
+  float nearFade = smoothstep(mix(2.0, 3.6, stretchMix), mix(4.5, 7.2, stretchMix), dist);
+  float farFade = smoothstep(38.0, 25.5, dist);
+  float subPxFade = smoothstep(0.38, 1.5, ptDiam + stretchPx * 0.22);
+  vec3 pDir = rel / max(dist, 0.001);
+  float sunCos = dot(pDir, normalize(uStarDir));
+  float sunMask = mix(1.0, 1.0 - 0.72 * smoothstep(0.90, 0.985, sunCos), stretchMix);
+
+  float alpha = nearFade * farFade * subPxFade * sunMask;
+  if (alpha < 0.004) {
+    vAlpha = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  vec2 localPx = vec2(
+    position.x * (halfLenPx + padPx),
+    position.y * padPx
+  );
+  vec2 screenPx = centerPx + dirPx * localPx.x + perpPx * localPx.y;
+  vec2 cornerNdc = screenPx / halfRes;
+
+  vLocalPx = localPx;
+  vHalfLenPx = halfLenPx;
+  vCoreRadPx = coreRadPx;
+  vBaseRadPx = baseRadPx;
+  vAlpha = alpha;
   vSpark = 0.5 + 0.5 * sin(uTime * (2.2 + 4.0 * aSeed.x) + aSeed.y * 37.0);
   vSeed = aSeed.x;
   vRot = aSeed.y * 6.28318 + uTime * (0.4 + 0.6 * aSeed.y);
 
-  gl_Position = projectionMatrix * mvPosition;
+  // Constant clipM.w across all 4 quad corners ensures linear pixel-exact varying interpolation for capsule SDF.
+  gl_Position = vec4(cornerNdc * clipM.w, clipM.z, clipM.w);
 }
 `;
 
@@ -1693,102 +2570,81 @@ uniform vec3 uAccentColor;
 uniform float uDustSparkle;
 uniform float uStarHeat;
 
+varying vec2 vLocalPx;
+varying float vHalfLenPx;
+varying float vCoreRadPx;
+varying float vBaseRadPx;
 varying float vAlpha;
 varying float vSpark;
 varying float vSeed;
 varying float vRot;
 
 void main() {
-  if (vAlpha < 0.005) discard;
-  vec2 c = gl_PointCoord - 0.5;
+  if (vAlpha < 0.004) discard;
   float coolFactor = 1.0 - smoothstep(0.28, 0.48, uStarHeat);
   float crystalThresh = mix(0.99, 0.72, coolFactor);
+  float stretchPx = 2.0 * vHalfLenPx;
+  float stretchMix = smoothstep(0.6, 5.0, stretchPx);
 
-  if (vSeed > crystalThresh && coolFactor > 0.05) {
-    // Crisp rotated faceted ice diamond/crystal shard SDF exclusive to cool/calm passages.
+  // Crisp rotated faceted ice diamond/crystal shard SDF in cool calm/cruise passages,
+  // smoothly handing off into its motion-blurred streak at high speed without any center cutout.
+  bool isCrystal = vSeed > crystalThresh && coolFactor > 0.05;
+  vec3 crystalRgb = vec3(0.0);
+  float crystalA = 0.0;
+  if (isCrystal && stretchMix < 0.98) {
+    vec2 c = (vLocalPx - vec2(vHalfLenPx, 0.0)) / max(2.0 * vBaseRadPx, 1.0);
     float cr = cos(vRot), sr = sin(vRot);
     vec2 p = vec2(c.x * cr - c.y * sr, c.x * sr + c.y * cr);
     float d = abs(p.x) * 1.45 + abs(p.y) * 1.10;
-    if (d > 0.46) discard;
-    float edge = smoothstep(0.46, 0.32, d);
-    float facet = 0.55 + 0.45 * step(0.0, p.x * 0.7 + p.y * 0.5);
-    float glint = smoothstep(0.24, 0.04, d) * (0.7 + 0.8 * vSpark * uDustSparkle);
-    vec3 col = mix(vec3(0.72, 0.90, 1.0), vec3(1.0), 0.45 * facet) * (0.85 + glint)
-             + uStarColor * 0.28 * facet;
-    gl_FragColor = vec4(col, clamp(edge * vAlpha * coolFactor * (0.65 + 0.30 * uDustSparkle), 0.0, 0.95));
-    return;
+    if (d <= 0.46) {
+      float edge = smoothstep(0.46, 0.14, d);
+      float pinpoint = exp(-d * d * 24.0);
+      float facet = 0.62 + 0.38 * step(0.0, p.x * 0.7 + p.y * 0.5);
+      float glint = (pinpoint * 1.15 + smoothstep(0.22, 0.02, d) * 0.55) * (0.65 + 0.75 * vSpark * uDustSparkle);
+      crystalRgb = mix(vec3(0.68, 0.88, 1.0), vec3(1.0), 0.40 * facet + 0.45 * pinpoint) * (0.55 + glint)
+                 + uStarColor * 0.24 * facet;
+      crystalA = clamp(edge * vAlpha * (1.0 - stretchMix) * coolFactor * (0.52 + 0.30 * uDustSparkle), 0.0, 0.90);
+    }
+    if (stretchMix <= 0.001) {
+      if (crystalA < 0.003) discard;
+      gl_FragColor = vec4(crystalRgb, crystalA);
+      return;
+    }
   }
 
-  float r2 = dot(c, c);
-  if (r2 > 0.25) discard;
-  float halo = exp(-r2 * 20.0);
-  float core = smoothstep(0.06, 0.005, r2);
-  vec3 baseCool = vec3(0.76, 0.90, 1.0);
-  vec3 baseWarm = vec3(1.0, 0.80, 0.44);
-  vec3 tint = mix(mix(baseWarm, baseCool, coolFactor), mix(uStarColor, uAccentColor, vSeed), 0.48);
-  float twinkle = 0.55 + 0.95 * vSpark * uDustSparkle;
-  vec3 col = tint * (halo * 0.70 + core * 1.50) * twinkle;
-  float a = clamp(halo * vAlpha * (0.45 + 0.45 * uDustSparkle), 0.0, 0.95);
-  gl_FragColor = vec4(col, a);
-}
-`;
+  // Analytical capsule SDF along [-vHalfLenPx, +vHalfLenPx] (+X = moving head, -X = trailing wake).
+  float clampedX = clamp(vLocalPx.x, -vHalfLenPx, vHalfLenPx);
+  float along = vHalfLenPx > 0.15 ? clamp((clampedX + vHalfLenPx) / max(stretchPx, 0.001), 0.0, 1.0) : 1.0;
+  float localRadPx = vCoreRadPx * mix(1.0, mix(0.58, 1.0, along), stretchMix);
+  vec2 diff = vec2(vLocalPx.x - clampedX, vLocalPx.y);
+  float normR = length(diff) / max(localRadPx, 0.75);
 
-// ---------------------------------------------------------------------------
-// G7b — Peripheral Kinetic Climax Speed Streaks (> 170 km/h, Ref 5 — 1 LineSegments draw!)
-// ---------------------------------------------------------------------------
-export const STREAK_VERT = /* glsl */ `
-attribute vec3 aStreakMeta; // (angleRad, radialDist, zPhase0..1)
-attribute float aEnd;       // 0 = head, 1 = tail
+  float streakA = 0.0;
+  vec3 streakCol = vec3(0.0);
+  if (normR <= 1.85) {
+    float halo = exp(-normR * normR * mix(5.0, 3.5, stretchMix));
+    float core = smoothstep(0.24, 0.02, normR * normR) * mix(1.0, 0.42, stretchMix);
 
-uniform float uTime;
-uniform float uWarpIntensity;
-uniform vec3 uCamPos;
-uniform vec3 uCamRight;
-uniform vec3 uCamUp;
-uniform vec3 uCamFwd;
+    // Photographic energy conservation & smooth wake taper (bright leading grain -> wispy translucent tail).
+    float energyConserv = 1.0 / pow(1.0 + stretchPx / max(vCoreRadPx * 2.4, 2.0), 0.56);
+    float wakeTaper = mix(1.0, 0.12 + 0.88 * smoothstep(0.0, 0.88, along), stretchMix);
 
-varying float vEnd;
-varying float vAlpha;
+    vec3 baseCool = vec3(0.76, 0.90, 1.0);
+    vec3 baseWarm = vec3(1.0, 0.80, 0.44);
+    vec3 tint = mix(mix(baseWarm, baseCool, coolFactor), mix(uStarColor, uAccentColor, vSeed), 0.48);
+    // Subtle thermal warming/cooling along motion wake so trails blend organically into star/nebula atmosphere.
+    vec3 wakeTint = mix(mix(uStarColor, tint, 0.55), tint, along);
+    vec3 finalTint = mix(tint, wakeTint, stretchMix);
 
-void main() {
-  vEnd = aEnd;
-  if (uWarpIntensity < 0.01) {
-    vAlpha = 0.0;
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
+    float twinkle = 0.55 + 0.95 * vSpark * uDustSparkle;
+    streakCol = finalTint * (halo * 0.70 + core * 1.50) * twinkle * mix(1.0, 0.82, stretchMix);
+    float streakWeight = isCrystal ? stretchMix : 1.0;
+    streakA = clamp(halo * vAlpha * wakeTaper * energyConserv * streakWeight * (0.45 + 0.45 * uDustSparkle), 0.0, 0.95);
   }
 
-  float ang = aStreakMeta.x;
-  float rad = aStreakMeta.y;
-  // Continuous modular forward rush purely from trackTime (stateless!).
-  float zNorm = fract(aStreakMeta.z - uTime * (1.6 + 1.8 * uWarpIntensity));
-  float zDist = 8.0 + zNorm * 78.0;
-  float streakLen = (2.5 + 15.0 * uWarpIntensity) * aEnd;
-
-  vec3 radial = uCamRight * cos(ang) + uCamUp * sin(ang);
-  // Expand radial shell proportionally with forward depth so speed streaks stay strictly PERIPHERAL (never over road/sun!).
-  float coneRad = rad * (0.55 + zDist * 0.030);
-  vec3 wp = uCamPos + radial * coneRad + uCamFwd * (zDist + streakLen);
-
-  vec4 clipPos = projectionMatrix * viewMatrix * vec4(wp, 1.0);
-  vec2 ndc = clipPos.xy / max(abs(clipPos.w), 0.001);
-  // Clean central view-cone exclusion (NDC radius < 0.48 fades completely to zero!).
-  float edgeOnly = smoothstep(0.46, 0.82, length(ndc));
-  float zFade = smoothstep(0.0, 0.14, zNorm) * smoothstep(1.0, 0.72, zNorm);
-  vAlpha = zFade * edgeOnly * uWarpIntensity * (1.0 - 0.65 * aEnd);
-  gl_Position = clipPos;
-}
-`;
-
-export const STREAK_FRAG = /* glsl */ `
-precision highp float;
-uniform vec3 uStarColor;
-varying float vEnd;
-varying float vAlpha;
-
-void main() {
-  if (vAlpha < 0.005) discard;
-  vec3 col = mix(vec3(0.95, 0.97, 1.0), uStarColor, 0.45 * vEnd);
-  gl_FragColor = vec4(col * 1.45, vAlpha * 0.75);
+  float outA = clamp(crystalA + streakA, 0.0, 0.95);
+  if (outA < 0.003) discard;
+  vec3 outCol = (crystalRgb * crystalA + streakCol * streakA) / max(outA, 1e-4);
+  gl_FragColor = vec4(outCol, outA);
 }
 `;
