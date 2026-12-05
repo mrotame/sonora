@@ -27,8 +27,8 @@ export const SOLAR_LOOM_STAR_REF_ASPECT = 1.58;
 export const SOLAR_LOOM_STAR_NDC_LIMIT = 0.96;
 export const SOLAR_LOOM_STAR_MIN_NDC_Y = -0.05;
 export const STAR_FOV_REF_DEG = 72.0;
-export const STAR_FOV_COMPENSATION = 0.75;
-export const STAR_MAX_RADIUS_DEG = 26.0;
+export const STAR_FOV_COMPENSATION = 0.70;
+export const STAR_MAX_RADIUS_DEG = 22.5;
 export const STAR_QUAD_MAX_HALF_ANGLE_DEG = 76.0;
 
 const PATH_RATE_HZ = 50;
