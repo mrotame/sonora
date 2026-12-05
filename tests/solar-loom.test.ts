@@ -1819,6 +1819,20 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
     const radiusBinds = sceneSrc.match(/uStarRadiusRad:\s*this\.uStarRadiusRad/g) ?? [];
     assert.equal(radiusBinds.length, 3, `scene.ts must share this.uStarRadiusRad across starMat, spireMat, farSpireMat (found ${radiusBinds.length})`);
   });
+
+  test('US3 (v10): seamless 360°-periodic mega-ring plasma, shoulder roll-off compression & restrained cool metallic reflections', () => {
+    assert.equal(RING_FRAG.includes('noise1D(ang * 8.5)'), false, 'RING_FRAG must remove non-periodic noise1D(ang * 8.5) seam');
+    assert.equal(RING_FRAG.includes('noise1D('), false, 'RING_FRAG must not rely on non-periodic noise1D');
+    assert.ok(
+      RING_FRAG.includes('vec2 ringUnit = vec2(cos(ang), sin(ang));') &&
+        RING_FRAG.includes('texture(tNoise, vec3(ringUnit * 1.35') &&
+        RING_FRAG.includes('hotspots * 0.55') &&
+        RING_FRAG.includes('barrelHi / (1.0 + 0.55 * barrelHi)') &&
+        RING_FRAG.includes('neonRaw / (1.0 + 0.55 * neonRaw)') &&
+        RING_FRAG.includes('envNeb * (0.16 + 0.35 * fresnel)'),
+      'RING_FRAG must evaluate 360°-periodic circle plasma in tNoise, apply 0.55 shoulder compression, lower hotspots, and restrain cool envNeb barrel weight',
+    );
+  });
 });
 
 describe('Solar Loom v10 — Bit-Exact v10 Determinism & Stateless Reconstruction', () => {
