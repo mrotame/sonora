@@ -822,6 +822,7 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly uAstHandoverRange = { value: new THREE.Vector2(AST_HANDOVER_NEAR, AST_HANDOVER_FAR) };
   private readonly uAstFarRange = { value: new THREE.Vector2(AST_FAR_FADE_IN, AST_FAR_FADE_OUT) };
   private readonly uIntroReveal = { value: 0 };
+  private readonly uStarRadiusRad = { value: 4.2 * DEG };
 
   // G8 Deep Velvet Cosmic Dome + One-Time Baked Physical-Channel Nebula Cubemap + G8c Dynamic Galaxies
   private readonly skyGeo: THREE.SphereGeometry;
@@ -1079,7 +1080,7 @@ export class SolarLoomScene implements ScenarioScene {
         uStarDir: this.uStarDirCelestial,
         uStarRight: this.uStarRight,
         uStarUp: this.uStarUp,
-        uStarRadiusRad: { value: 4.2 * DEG },
+        uStarRadiusRad: this.uStarRadiusRad,
         uStarHeat: this.uStarHeat,
         uCoronaPulse: { value: 0 },
         uProminenceWave: { value: 0.12 },
@@ -1275,6 +1276,7 @@ export class SolarLoomScene implements ScenarioScene {
         uCamPos: this.uCamPos,
         uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
+        uStarRadiusRad: this.uStarRadiusRad,
         uHandoverRange: this.uHandoverRange,
         uIntroReveal: this.uIntroReveal,
       },
@@ -1442,6 +1444,7 @@ export class SolarLoomScene implements ScenarioScene {
         uCamPos: this.uCamPos,
         uStarDir: this.uStarDirWorld,
         uStarColor: this.uStarColor,
+        uStarRadiusRad: this.uStarRadiusRad,
         uHandoverRange: this.uHandoverRange,
         uFarFadeRange: this.uFarFadeRange,
         uIntroReveal: this.uIntroReveal,
@@ -2412,7 +2415,7 @@ export class SolarLoomScene implements ScenarioScene {
     const starQuadHalf =
       STAR_DISTANCE * Math.tan(Math.min(STAR_QUAD_MAX_HALF_ANGLE_DEG * DEG, starRadiusRad * 2.34));
     this.starMesh.scale.setScalar(starQuadHalf * 2.0);
-    this.starMat.uniforms.uStarRadiusRad!.value = starRadiusRad;
+    this.uStarRadiusRad.value = starRadiusRad;
   }
 
   /** Aligns celestial camera and renders via SolarPost HDR pipeline. */
