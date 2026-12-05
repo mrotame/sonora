@@ -2177,7 +2177,6 @@ export class SolarLoomScene implements ScenarioScene {
     let buildup = 0;
     let fluxEnv = 0;
     let climaxW = 0;
-    let canyonW = 0;
     let slopeBias = 0;
 
     const a = this.analysis;
@@ -2194,7 +2193,6 @@ export class SolarLoomScene implements ScenarioScene {
       buildup = sampleCurve(a.buildup, a.rate, trackTime);
       fluxEnv = sampleCurve(a.fluxEnvelope, a.rate, trackTime);
       climaxW = sampleCurve(a.climaxWeight, a.rate, trackTime);
-      canyonW = sampleCurve(a.canyonWeight, a.rate, trackTime);
       const slope = this.path ? this.path.slopeAt(trackTime) : 0;
       slopeBias = Math.max(-0.25, Math.min(0.25, -slope * 1.4));
     }
@@ -2220,10 +2218,10 @@ export class SolarLoomScene implements ScenarioScene {
     this.starMat.uniforms.uCoronaPulse!.value = p.starCoronaPulse;
     this.starMat.uniforms.uProminenceWave!.value = p.starProminenceWave * (0.55 + 0.45 * section);
 
-    // Subtle horizontal anamorphic solar flare strongest in calm blue & canyon stretches (Refs 3, 6).
+    // FR-013 (v10): Heat-responsive horizontal anamorphic lens streak (delicate in calm passages, dramatic at climaxes).
     this.postFrame.flareStrength = a?.isSilent
-      ? 0.48
-      : Math.max(0.18, 0.58 * (1 - smoothstep(0.28, 0.60, starHeat)) + 0.42 * canyonW);
+      ? 0.10
+      : 0.58 * (0.15 + 0.85 * smoothstep(0.25, 0.85, starHeat));
 
     // G2 — Continuous Reflective Track live filament & rail accents.
     this.ribbonMat.uniforms.uFilamentWave!.value = p.ribbonFilamentWave * (0.5 + 0.5 * section);
