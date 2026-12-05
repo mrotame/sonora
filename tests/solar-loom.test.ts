@@ -1975,6 +1975,41 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
       'SOLAR_PALETTE_GLSL must include luminous aqua-turquoise and champagne-amber intermediate stops across all four palettes',
     );
   });
+
+  test('US6 (v10): continuous-transparency FAR_RING_FRAG (380-1350m), pre-discard tangent & earlier dissolve in FAR_RIBBON_FRAG, and axial anisotropic RIBBON_FRAG specular', () => {
+    assert.ok(
+      FAR_RING_FRAG.includes('smoothstep(380.0, 820.0, dist)') &&
+        FAR_RING_FRAG.includes('smoothstep(1350.0, 850.0, dist)') &&
+        FAR_RING_FRAG.includes('float alpha = profileVis * farAlpha;') &&
+        FAR_RING_FRAG.includes('gl_FragColor = vec4(col, alpha);'),
+      'FAR_RING_FRAG must attenuate profile over 380-820 m and smoothly dissolve alpha over 850-1350 m',
+    );
+    const farDiscIdx = FAR_RIBBON_FRAG.indexOf('discard;');
+    const farDerivIdx = FAR_RIBBON_FRAG.indexOf('dFdx(vWorldPos)');
+    assert.ok(farDerivIdx > 0 && farDerivIdx < farDiscIdx, 'FAR_RIBBON_FRAG must evaluate dFdx/dFdy tangent strictly before discard');
+    assert.ok(
+      FAR_RIBBON_FRAG.includes('smoothstep(480.0, 1200.0, dist)') &&
+        FAR_RIBBON_FRAG.includes('smoothstep(mix(1650.0, 1200.0, sideView), mix(950.0, 720.0, sideView), dist)'),
+      'FAR_RIBBON_FRAG must fade rails over 480-1200 m and dissolve horizon over 950-1650 m accelerated on side curves',
+    );
+    const nearDiscIdx = RIBBON_FRAG.indexOf('discard;');
+    const nearDerivIdx = RIBBON_FRAG.indexOf('dFdx(vWorldPos)');
+    assert.ok(nearDerivIdx > 0 && nearDerivIdx < nearDiscIdx, 'RIBBON_FRAG must evaluate dFdx/dFdy tangent strictly before discard');
+    assert.ok(
+      RIBBON_FRAG.includes('anisoAlign') && RIBBON_FRAG.includes('pow(clamp(anisoAlign, 0.0, 1.0), 44.0)'),
+      'RIBBON_FRAG must tighten broad solar reflection into a longitudinally anisotropic pow(..., 44.0) axial streak',
+    );
+    const sceneSrc = readFileSync(resolve(process.cwd(), 'src/scenarios/solar-loom/scene.ts'), 'utf8');
+    const farRingIdx = sceneSrc.indexOf('this.farRingMat = new THREE.ShaderMaterial(');
+    assert.ok(farRingIdx >= 0);
+    const farRingBlock = sceneSrc.slice(farRingIdx, farRingIdx + 480);
+    assert.ok(
+      farRingBlock.includes('transparent: true') &&
+        farRingBlock.includes('THREE.NormalBlending') &&
+        farRingBlock.includes('depthWrite: false'),
+      'farRingMat must enable smooth NormalBlending transparency with depthWrite: false',
+    );
+  });
 });
 
 describe('Solar Loom v10 — Bit-Exact v10 Determinism & Stateless Reconstruction', () => {
@@ -3109,9 +3144,9 @@ describe('Solar Loom v6 — INV-09..INV-13: Free Orbital Highway, Beat-Synced Fl
     assert.ok(
       FAR_RIBBON_FRAG.includes('uniform samplerCube tNebulaCube;') &&
         FAR_RIBBON_FRAG.includes('vec3(0.007, 0.010, 0.016)') &&
-        FAR_RIBBON_FRAG.includes('smoothstep(2100.0, 1500.0, dist)') &&
+        FAR_RIBBON_FRAG.includes('smoothstep(mix(1650.0, 1200.0, sideView), mix(950.0, 720.0, sideView), dist)') &&
         FAR_RIBBON_FRAG.includes('railFade'),
-      'FAR_RIBBON_FRAG must luminance-match RIBBON_FRAG with tNebulaCube reflections and smooth [1500, 2100 m] horizon fade',
+      'FAR_RIBBON_FRAG must luminance-match RIBBON_FRAG with tNebulaCube reflections and smooth side-aware horizon fade',
     );
     const farCubeBinds = sceneSrc.match(/tNebulaCube:\s*\{\s*value:\s*this\.nebulaCubeTarget\.texture\s*\}/g) ?? [];
     assert.equal(farCubeBinds.length, 3, `scene.ts must bind tNebulaCube on skyMat, ribbonMat, and farRibbonMat (found ${farCubeBinds.length})`);
