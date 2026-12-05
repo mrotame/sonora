@@ -28,7 +28,7 @@ export const SOLAR_PALETTE_GLSL = /* glsl */ `
 vec3 starCorePalette(float heat) {
   vec3 blueCore = vec3(0.55, 0.86, 1.00);
   vec3 goldCore = vec3(1.00, 0.72, 0.18);
-  vec3 redCore  = vec3(0.95, 0.09, 0.12);
+  vec3 redCore  = vec3(0.98, 0.22, 0.02);
   float t1 = smoothstep(0.18, 0.48, heat);
   float t2 = smoothstep(0.62, 0.88, heat);
   return mix(mix(blueCore, goldCore, t1), redCore, t2);
@@ -37,7 +37,7 @@ vec3 starCorePalette(float heat) {
 vec3 starHotPalette(float heat) {
   vec3 blueHot = vec3(0.88, 0.96, 1.00);
   vec3 goldHot = vec3(1.00, 0.90, 0.52);
-  vec3 redHot  = vec3(1.00, 0.46, 0.10);
+  vec3 redHot  = vec3(1.00, 0.68, 0.18);
   float t1 = smoothstep(0.18, 0.48, heat);
   float t2 = smoothstep(0.62, 0.88, heat);
   return mix(mix(blueHot, goldHot, t1), redHot, t2);
@@ -46,7 +46,7 @@ vec3 starHotPalette(float heat) {
 vec3 starPorePalette(float heat) {
   vec3 bluePore = vec3(0.16, 0.42, 0.88);
   vec3 goldPore = vec3(0.58, 0.18, 0.02);
-  vec3 redPore  = vec3(0.28, 0.012, 0.038);
+  vec3 redPore  = vec3(0.22, 0.012, 0.004);
   float t1 = smoothstep(0.18, 0.48, heat);
   float t2 = smoothstep(0.62, 0.88, heat);
   return mix(mix(bluePore, goldPore, t1), redPore, t2);
@@ -55,7 +55,7 @@ vec3 starPorePalette(float heat) {
 vec3 starRimPalette(float heat) {
   vec3 blueRim = vec3(0.22, 0.62, 1.00);
   vec3 goldRim = vec3(1.00, 0.48, 0.08);
-  vec3 redRim  = vec3(1.00, 0.22, 0.06);
+  vec3 redRim  = vec3(0.96, 0.18, 0.015);
   float t1 = smoothstep(0.18, 0.48, heat);
   float t2 = smoothstep(0.62, 0.88, heat);
   return mix(mix(blueRim, goldRim, t1), redRim, t2);
@@ -566,16 +566,16 @@ void main() {
     float activeFissure = smoothstep(0.60, 0.92, c2.b * 0.55 + cells * 0.45);
     float hotSpot = smoothstep(0.76, 0.96, c1.r * 0.5 + c2.g * 0.5);
 
-    float limb = pow(clamp(ndotv, 0.0, 1.0), 0.92);
-    vec3 surface = mix(poreCol * 0.78, coreCol, 0.22 + 0.78 * limb);
+    float limb = pow(clamp(ndotv, 0.0, 1.0), 1.08);
+    vec3 surface = mix(poreCol * 0.55, coreCol, 0.18 + 0.82 * limb);
     surface = mix(surface, poreCol * 0.22, pore * 0.90);
-    surface = mix(surface, hotCol, activeFissure * (0.44 + 0.36 * limb) + hotSpot * 0.38);
+    surface = mix(surface, hotCol, (activeFissure * (0.48 + 0.42 * limb) + hotSpot * 0.42) * (0.35 + 0.65 * limb));
 
-    float outerRim = pow(max(1.0 - clamp(ndotv, 0.0, 1.0), 0.0), 4.2);
-    vec3 rimGlow = mix(rimCol, hotCol, 0.25) * outerRim * (0.95 + 0.20 * uCoronaPulse);
+    float outerRim = pow(max(1.0 - clamp(ndotv, 0.0, 1.0), 0.0), 4.6);
+    vec3 rimGlow = mix(rimCol, hotCol, 0.18) * outerRim * (0.42 + 0.14 * uCoronaPulse);
 
-    float baseGain = mix(0.68, 0.84, smoothstep(0.15, 0.75, effHeat));
-    photosphere = surface * baseGain + hotCol * (hotSpot * 0.62 + activeFissure * 0.38) + rimGlow;
+    float baseGain = mix(0.68, 0.86, smoothstep(0.15, 0.75, effHeat));
+    photosphere = surface * baseGain + hotCol * (hotSpot * 0.62 + activeFissure * 0.38) * (0.35 + 0.65 * limb) + rimGlow;
   }
 
   // 2) 360° Celestial-Anchored Solar Prominences & Corona Plumes locked strictly to rNorm = 1.0!
@@ -599,8 +599,8 @@ void main() {
     float plumeShape = smoothstep(flareReach * (0.45 + 0.75 * n1.g), 0.0, edgeDist);
     float arches = smoothstep(0.48, 0.86, n1.g * 0.60 + n2.b * 0.40) * plumeShape * warmPhase;
 
-    // Chromosphere edge sits strictly along the mathematical sphere boundary rNorm = 1.0 (never detached!).
-    float softRim = exp(-edgeDist * mix(18.0, 12.0, uStarHeat)) * smoothstep(0.94, 1.015, rNorm);
+    // Chromosphere edge blends smoothly across rNorm = 1.0 without a detached double-shell rim.
+    float softRim = exp(-edgeDist * mix(15.0, 10.5, uStarHeat)) * smoothstep(0.96, 1.04, rNorm);
     float outerHalo = exp(-edgeDist * 5.6 / coronaElastic) * (0.18 + 0.35 * n1.r) * smoothstep(2.26, 1.45, rNorm);
     float blueCorona = (1.0 - warmPhase) * exp(-edgeDist * 7.2) * (0.28 + 0.38 * n1.r);
 
