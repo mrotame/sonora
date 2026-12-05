@@ -35,7 +35,7 @@ description: "Actionable, dependency-ordered task list for The Solar Loom v10 Ci
 **⚠️ CRITICAL**: Complete before User Story verification so all `v10` invariant tests execute against version `10`.
 
 - [X] T002 Increment `solarLoomLogic.version` from `9` to `10` while keeping `solarLoomLogic.id` and `solarLoomLogic.stableSongSeed` unchanged in `src/scenarios/solar-loom/logic.ts` (see `data-model.md` §1: `ScenarioIdentity.id`, `ScenarioIdentity.version`, `ScenarioIdentity.stableSongSeed`)
-- [ ] T003 Update version assertion (`version === 10`) and extend ADR 0013 cross-version `Seed` parity check (`v8 === v9 === v10`) in `tests/solar-loom.test.ts`
+- [X] T003 Update version assertion (`version === 10`) and extend ADR 0013 cross-version `Seed` parity check (`v8 === v9 === v10`) in `tests/solar-loom.test.ts`
 
 **Checkpoint**: Foundation ready — `solarLoomLogic` is at `v10` with stable per-song seed identity verified.
 

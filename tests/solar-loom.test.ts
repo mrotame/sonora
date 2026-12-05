@@ -268,29 +268,30 @@ function genSeg(timeline: Timeline, worldSeed: Seed, index: number) {
 }
 
 describe('Solar Loom v7 — Determinism, Noise Volume, 3D Orbital Spline, Wave FOV, Vestibular Comfort & Star Anchor', () => {
-  test('version is bumped to 9 with stableSongSeed enabled and 3D cosmic noise volume is bit-exact deterministic', () => {
-    assert.equal(solarLoomLogic.version, 9);
+  test('version is bumped to 10 with stableSongSeed enabled and 3D cosmic noise volume is bit-exact deterministic', () => {
+    assert.equal(solarLoomLogic.version, 10);
     assert.equal(solarLoomLogic.stableSongSeed, true);
     // ADR 0013: cross-version stableSongSeed identity remains bit-identical across v8 -> v9 -> v10.
     const sigV8 = createScenarioSeed(
-      { audioIdentity: 'v9-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 8 },
+      { audioIdentity: 'v10-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 8 },
       { stableSongSeed: solarLoomLogic.stableSongSeed },
     );
     const sigV9 = createScenarioSeed(
-      { audioIdentity: 'v9-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 9 },
+      { audioIdentity: 'v10-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 9 },
       { stableSongSeed: solarLoomLogic.stableSongSeed },
     );
     const sigV10 = createScenarioSeed(
-      { audioIdentity: 'v9-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 10 },
+      { audioIdentity: 'v10-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 10 },
       { stableSongSeed: solarLoomLogic.stableSongSeed },
     );
     assert.deepEqual(sigV8, sigV9);
     assert.deepEqual(sigV9, sigV10);
     assert.deepEqual(starDirectionAt(sigV8), starDirectionAt(sigV9));
+    assert.deepEqual(starDirectionAt(sigV9), starDirectionAt(sigV10));
     const foundationTl = dynamicTrack(0.36, false);
     assert.deepEqual(
       analyzeSolarLoom(foundationTl, sigV8, { devBothLandmarks: false }).macroEvents,
-      analyzeSolarLoom(foundationTl, sigV9, { devBothLandmarks: false }).macroEvents,
+      analyzeSolarLoom(foundationTl, sigV10, { devBothLandmarks: false }).macroEvents,
     );
     assert.equal(NOISE_VOLUME_SIZE, 64);
     const v1 = buildCosmicNoiseVolume(16);
@@ -1713,13 +1714,13 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
   });
 });
 
-describe('Solar Loom v9 — US5: Bit-Exact v9 Determinism & Stateless Reconstruction', () => {
-  test('INV-08 & INV-13: version === 9, byte-exact reproducibility, out-of-order reconstruction (t = 120 -> 15 -> 120), isolation & strict interpret()', () => {
-    assert.equal(solarLoomLogic.version, 9);
+describe('Solar Loom v10 — Bit-Exact v10 Determinism & Stateless Reconstruction', () => {
+  test('INV-08 & INV-13: version === 10, byte-exact reproducibility, out-of-order reconstruction (t = 120 -> 15 -> 120), isolation & strict interpret()', () => {
+    assert.equal(solarLoomLogic.version, 10);
     assert.equal(solarLoomLogic.stableSongSeed, true);
     const tl = dynamicTrack(0.36);
-    const seedA = createWorldSeed({ audioIdentity: 'v9-repro-a', scenarioId: 'solar-loom', scenarioVersion: 9 });
-    const seedB = createWorldSeed({ audioIdentity: 'v9-repro-a', scenarioId: 'solar-loom', scenarioVersion: 9 });
+    const seedA = createWorldSeed({ audioIdentity: 'v10-repro-a', scenarioId: 'solar-loom', scenarioVersion: 10 });
+    const seedB = createWorldSeed({ audioIdentity: 'v10-repro-a', scenarioId: 'solar-loom', scenarioVersion: 10 });
     const a1 = analyzeSolarLoom(tl, seedA);
     const a2 = analyzeSolarLoom(tl, seedB);
 
