@@ -2266,7 +2266,7 @@ export class SolarLoomScene implements ScenarioScene {
           this.tmpMat4,
           this.tmpVecA,
         );
-        this.bhMesh.scale.setScalar(this.bhFlyby.outerDiskRadiusM * 2.15);
+        this.bhMesh.scale.setScalar(this.bhFlyby.outerDiskRadiusM * 2.85);
         this.bhMat.uniforms.uBhShadowRad!.value = this.bhShadowRad;
         this.bhMat.uniforms.uVisibility!.value = vis;
         this.bhMat.uniforms.uDiskEnergy!.value = p.blackHoleDiskEnergy;
