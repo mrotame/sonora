@@ -46,7 +46,8 @@ export const COLLAR_INNER_RADIUS = 6.5;
 export const ASTEROID_MAX_DIAMETER = 32.0;
 export const ASTEROID_MIN_SURFACE_CLEARANCE = 10.0;
 export const ASTEROID_SLOT_SPACING = 6.0;
-export const ASTEROID_SPIRE_MIN_LAT_DIST = 135.0;
+export const ASTEROID_OPEN_SPIRE_MIN_LAT_DIST = 180.0;
+export const ASTEROID_SPIRE_MIN_LAT_DIST = ASTEROID_OPEN_SPIRE_MIN_LAT_DIST;
 export const SPIRE_MIN_HEIGHT = 650.0;
 export const SPIRE_MAX_HEIGHT = 1200.0;
 export const SPIRE_STAR_CLEARANCE_DEG = 14.0;
@@ -912,6 +913,7 @@ function emitSpiresForRange(
   const starHx = starDir[0] / starHLen;
   const starHz = starDir[2] / starHLen;
   const starCosLimit = Math.cos(SPIRE_STAR_CLEARANCE_DEG * DEG_RAD);
+  const cometEv = analysis.macroEvents.find((e) => e.kind === 'ionic-comet') ?? null;
 
   for (let slot = firstS; ; slot++) {
     const ds = slot * SPIRE_SLOT_SPACING;
@@ -919,6 +921,8 @@ function emitSpiresForRange(
     if (ds < startDistance) continue;
     const ts = path.timeAt(ds);
     if (ts < analysis.introPhysicalStartS || ts >= analysis.musicEndS - 4.0) continue;
+    // FR-004 (v10): Suppress megastructure conduits completely across the entire active Comet/Meteor window.
+    if (cometEv && ts >= cometEv.startS && ts <= cometEv.endS) continue;
 
     const heat = sampleCurve(analysis.starHeat, analysis.rate, ts);
     const canyon = sampleCurve(analysis.canyonWeight, analysis.rate, ts);
@@ -929,10 +933,9 @@ function emitSpiresForRange(
     const zone = sampleCorridorZone(analysis, ts);
     const inAstZone = zone === CORRIDOR_ZONE.asteroids;
     const inOpenZone = zone === CORRIDOR_ZONE.open;
-    // Inside Dedicated Asteroid Stretches, push spires strictly to distant outer periphery (>= 135 m) & thin density.
-    if (inAstZone && rand(spireSeed, slot * 13 + 10) > 0.45) continue;
-    // Thin open-sky buffer clustering (0.45 retention, >= 95 m lateral clearance) per v9 FR-014.
-    if (inOpenZone && rand(spireSeed, slot * 13 + 11) > 0.45) continue;
+    // FR-004 (v10): Keep conduits very sparse and pushed to >= 180 m outer periphery in both Asteroid & non-comet Open zones.
+    if (inAstZone && rand(spireSeed, slot * 13 + 10) > 0.32) continue;
+    if (inOpenZone && rand(spireSeed, slot * 13 + 11) > 0.28) continue;
 
     const pose = path.poseAt!(ts);
     let hx = -pose.fz;
@@ -949,11 +952,9 @@ function emitSpiresForRange(
     const style = rand(spireSeed, slot * 13 + 4) < 0.55 ? 0.0 : 1.0;
     const radius = 5.5 + rand(spireSeed, slot * 13 + 5) * 8.5;
     const height = SPIRE_MIN_HEIGHT + rand(spireSeed, slot * 13 + 6) * (SPIRE_MAX_HEIGHT - SPIRE_MIN_HEIGHT);
-    const latDist = inAstZone
-      ? ASTEROID_SPIRE_MIN_LAT_DIST + rand(spireSeed, slot * 13 + 2) * 45.0
-      : inOpenZone
-        ? 95.0 + rand(spireSeed, slot * 13 + 2) * 85.0
-        : 60.0 + rand(spireSeed, slot * 13 + 2) * 100.0;
+    const latDist = inAstZone || inOpenZone
+      ? ASTEROID_OPEN_SPIRE_MIN_LAT_DIST + rand(spireSeed, slot * 13 + 2) * 55.0
+      : 60.0 + rand(spireSeed, slot * 13 + 2) * 100.0;
     const vertShift = (rand(spireSeed, slot * 13 + 3) - 0.5) * 80.0;
     const prefSide = rand(spireSeed, slot * 13 + 1) < 0.5 ? -1 : 1;
 
