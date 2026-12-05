@@ -1153,11 +1153,11 @@ describe('Solar Loom v4 — US1: 1:1 Celestial Roll, Portal Breathing Zones & Cl
       }
     }
 
-    // Verify 0 mega-ring portals during peak ionic-comet window if selected.
+    // Verify 0 mega-ring portals during narrowed peak ionic-comet reserve [anchor - 6 s, anchor + 8 s] if selected.
     const cometEv = a.macroEvents.find((e) => e.kind === 'ionic-comet');
     if (cometEv) {
-      const cLo = Math.max(cometEv.startS, cometEv.anchorTimeS - 7.5);
-      const cHi = Math.min(cometEv.endS, cometEv.anchorTimeS + 7.5);
+      const cLo = Math.max(cometEv.startS, cometEv.anchorTimeS - 6.0);
+      const cHi = Math.min(cometEv.endS, cometEv.anchorTimeS + 8.0);
       for (let t = cLo; t <= cHi; t += 0.1) {
         assert.equal(sampleCorridorZone(a, t), CORRIDOR_ZONE.open, `comet peak window must be ZONE_OPEN at t=${t}`);
       }
@@ -2009,6 +2009,62 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
         farRingBlock.includes('depthWrite: false'),
       'farRingMat must enable smooth NormalBlending transparency with depthWrite: false',
     );
+  });
+
+  test('US7 (v10): narrowed [anchor - 6 s, anchor + 8 s] Comet reserve, <= 22 s max non-comet gap, strict alternation & 30-36 s extended final climax coverage', () => {
+    // Synthetic 240 s multi-climax track mirroring a mid-track Comet buildup + 35 s sustained final climax (187..222 s).
+    const longTl = makeTimeline({
+      durationS: 240,
+      peakEnergyRms: 0.36,
+      fn: (t) => {
+        const climax1 = t >= 112 && t <= 140;
+        const climax2 = t >= 187 && t <= 222;
+        const buildup = t >= 96 && t < 112 ? (t - 96) / 16 : 0;
+        const e = climax1 || climax2 ? 0.96 : buildup > 0 ? 0.14 + 0.80 * buildup : t >= 34 && t <= 84 ? 0.42 : 0.12;
+        return {
+          energy: e,
+          bass: (climax1 || climax2 ? 0.32 : 0.22) * e,
+          mid: 0.56 * e,
+          high: (buildup > 0 ? 0.90 : 0.62) * e,
+          flux: (climax1 || climax2 ? 0.55 : 0.25) * e,
+        };
+      },
+    });
+    const seed = seedFor('v10-us7-choreography');
+    const a = analyzeSolarLoom(longTl, seed, { devBothLandmarks: true });
+    const cometEv = a.macroEvents.find((e) => e.kind === 'ionic-comet');
+    assert.ok(cometEv, 'expected ionic-comet in DEV multi-climax choreography test');
+
+    const cLo = Math.max(cometEv.startS, cometEv.anchorTimeS - 6.0);
+    const cHi = Math.min(cometEv.endS, cometEv.anchorTimeS + 8.0);
+    for (let t = cLo + 0.1; t <= cHi - 0.1; t += 0.25) {
+      assert.equal(sampleCorridorZone(a, t), CORRIDOR_ZONE.open, `narrowed Comet reserve must stay open at t=${t.toFixed(2)}s`);
+    }
+
+    assert.ok(a.corridorZoneSpans.length >= 4, `expected >= 4 alternating spans on 240 s track, got ${a.corridorZoneSpans.length}`);
+    for (let i = 1; i < a.corridorZoneSpans.length; i++) {
+      const prev = a.corridorZoneSpans[i - 1]!;
+      const cur = a.corridorZoneSpans[i]!;
+      assert.notEqual(cur.kind, prev.kind, 'strict rings <-> asteroids alternation must hold');
+      const gap = cur.t0 - prev.t1;
+      assert.ok(gap >= 10.5 - 1e-3, `open buffer ${gap.toFixed(2)}s < 10.5 s`);
+      const spansComet = prev.t1 < cHi + 0.5 && cur.t0 > cLo - 0.5;
+      if (!spansComet) {
+        assert.ok(gap <= 22.0 + 1e-2, `unintended non-comet open-sky gap ${gap.toFixed(2)}s > 22.0 s between [${prev.t0.toFixed(1)},${prev.t1.toFixed(1)}] and [${cur.t0.toFixed(1)},${cur.t1.toFixed(1)}]`);
+      }
+    }
+
+    // Energetic Ring & Asteroid variety on multi-climax track.
+    const isEn = (sp: (typeof a.corridorZoneSpans)[number]) =>
+      sp.thermalRegime !== 'cool' || a.climaxSpans.some((cs) => Math.min(sp.t1, cs.t1) - Math.max(sp.t0, cs.t0) >= 1.5);
+    assert.ok(a.corridorZoneSpans.some((sp) => sp.kind === 'rings' && isEn(sp)), 'expected energetic Ring stretch');
+    assert.ok(a.corridorZoneSpans.some((sp) => sp.kind === 'asteroids' && isEn(sp)), 'expected energetic Asteroid stretch');
+
+    // Final sustained ~35 s climax must be covered by an extended (> 30 s, <= 36 s) corridor stretch.
+    const finalSpan = a.corridorZoneSpans.find((sp) => sp.t0 <= 195 && sp.t1 >= 218);
+    assert.ok(finalSpan, 'expected anchored corridor stretch covering the 35 s final climax');
+    const finalDur = finalSpan.t1 - finalSpan.t0;
+    assert.ok(finalDur > 30.0 && finalDur <= 36.05, `expected extended final climax span in (30, 36] s, got ${finalDur.toFixed(2)}s`);
   });
 });
 
