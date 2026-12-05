@@ -49,7 +49,7 @@ description: "Actionable, dependency-ordered task list for The Solar Loom v10 Ci
 
 - [X] T004 [P] [US1] Calibrate `STAR_MAX_RADIUS_DEG` to `22.5` and `STAR_FOV_COMPENSATION` to `0.70` while preserving `SOLAR_LOOM_FOV` and `STAR_FOV_REF_DEG` in `src/scenarios/solar-loom/path.ts` (see `data-model.md` §2: `LivingStarFraming.SOLAR_LOOM_FOV`, `LivingStarFraming.STAR_FOV_REF_DEG`, `LivingStarFraming.STAR_FOV_COMPENSATION`, `LivingStarFraming.STAR_MAX_RADIUS_DEG`)
 - [X] T005 [P] [US1] Recalibrate Red Giant stops in `SOLAR_PALETTE_GLSL` (`redHot`, `redCore`, `redPore`, `redRim` with `R > G > B`) and deepen limb darkening, reduce over-disc `outerRim`, and smooth `softRim` at `rNorm = 1.0` in `STAR_UNIFIED_FRAG` in `src/scenarios/solar-loom/shaders.ts` (see `data-model.md` §6: `ThermalPalette.redStops`)
-- [ ] T006 [US1] Add automated unit tests verifying `STAR_MAX_RADIUS_DEG = 22.5`, `STAR_FOV_COMPENSATION = 0.70`, `<= 76°` proxy quad safety, and ACES-safe Red Giant shader palette constants in `tests/solar-loom.test.ts`
+- [X] T006 [US1] Add automated unit tests verifying `STAR_MAX_RADIUS_DEG = 22.5`, `STAR_FOV_COMPENSATION = 0.70`, `<= 76°` proxy quad safety, and ACES-safe Red Giant shader palette constants in `tests/solar-loom.test.ts`
 
 **Checkpoint**: User Story 1 is independently functional and verifiable (MVP increment).
 

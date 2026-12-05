@@ -610,10 +610,10 @@ describe('Solar Loom v7 — Determinism, Noise Volume, 3D Orbital Spline, Wave F
     }
     assert.ok(maxRateDegPerS <= 34.0, `FOV changed too abruptly: ${maxRateDegPerS.toFixed(2)}°/s`);
 
-    // US3 (SC-003): ~75% optical FOV compensation for Living Star with zero proxy-quad clipping.
+    // US1 v10 (FR-001, FR-002): ~70% optical FOV compensation with commanding 22.5° cap & zero proxy-quad clipping.
     assert.equal(STAR_FOV_REF_DEG, 72.0);
-    assert.equal(STAR_FOV_COMPENSATION, 0.75);
-    assert.equal(STAR_MAX_RADIUS_DEG, 26.0);
+    assert.equal(STAR_FOV_COMPENSATION, 0.70);
+    assert.equal(STAR_MAX_RADIUS_DEG, 22.5);
     assert.equal(STAR_QUAD_MAX_HALF_ANGLE_DEG, 76.0);
     assert.equal(SOLAR_LOOM_STAR_MIN_NDC_Y, -0.05);
 
@@ -629,14 +629,29 @@ describe('Solar Loom v7 — Determinism, Noise Volume, 3D Orbital Spline, Wave F
     const rCruise = computeFovCompensatedStarRadiusRad(0.48, 0, 0, 0.55, 72, false);
     const rClimax134 = computeFovCompensatedStarRadiusRad(0.90, 0, 1.0, 0.95, 134, false);
     const rClimax139 = computeFovCompensatedStarRadiusRad(0.90, 0, 1.0, 0.95, 139, false);
-    assert.ok(rClimax134 > rCruise * 2.2, `expected dramatic climax angular boost (${(rClimax134 / DEG).toFixed(1)}° vs ${(rCruise / DEG).toFixed(1)}°)`);
-    // Apparent visible star + corona (~1.60x disc) spans ~28%-35% of screen height at 130-139° climaxes.
+    assert.ok(rClimax134 > rCruise * 2.0, `expected commanding climax angular boost (${(rClimax134 / DEG).toFixed(1)}° vs ${(rCruise / DEG).toFixed(1)}°)`);
+    assert.ok(rClimax139 <= 22.5 * DEG + 1e-9 && rClimax139 * 2.34 <= 76.0 * DEG);
+    // Apparent visible star + corona (~1.60x disc) keeps commanding screen height at 130-139° climaxes without extreme oval stretch.
     const coronaFrac134 = (1.60 * Math.tan(rClimax134)) / Math.tan(134 * 0.5 * DEG);
     const coronaFrac139 = (1.60 * Math.tan(rClimax139)) / Math.tan(139 * 0.5 * DEG);
-    assert.ok(coronaFrac134 >= 0.28 && coronaFrac134 <= 0.35, `134° climax corona screen height ${(coronaFrac134 * 100).toFixed(1)}% out of [28%, 35%]`);
-    assert.ok(coronaFrac139 >= 0.28 && coronaFrac139 <= 0.35, `139° climax corona screen height ${(coronaFrac139 * 100).toFixed(1)}% out of [28%, 35%]`);
+    assert.ok(coronaFrac134 >= 0.25 && coronaFrac134 <= 0.34, `134° climax corona screen height ${(coronaFrac134 * 100).toFixed(1)}% out of [25%, 34%]`);
+    assert.ok(coronaFrac139 >= 0.23 && coronaFrac139 <= 0.32, `139° climax corona screen height ${(coronaFrac139 * 100).toFixed(1)}% out of [23%, 32%]`);
     const rSilent = computeFovCompensatedStarRadiusRad(0, 0, 0, 0, 70, true);
     assert.ok(Math.abs(rSilent / DEG - 4.0) < 1e-4, `silent star radius ${(rSilent / DEG).toFixed(2)}° != 4.0°`);
+
+    // US1 v10 (FR-001): ACES-safe thermonuclear Red Giant palette (strictly R > G > B) & deepened limb / single smooth rim.
+    for (const sym of ['redCore', 'redHot', 'redPore', 'redRim']) {
+      const m = STAR_UNIFIED_FRAG.match(new RegExp(`vec3\\s+${sym}\\s*=\\s*vec3\\(([0-9.]+),\\s*([0-9.]+),\\s*([0-9.]+)\\)`));
+      assert.ok(m, `missing ${sym} vec3 stop in SOLAR_PALETTE_GLSL`);
+      const [r, g, b] = [Number(m[1]), Number(m[2]), Number(m[3])];
+      assert.ok(r > g && g > b, `${sym} must satisfy R > G > B for ACES-safe Red Giant hue (got ${r}, ${g}, ${b})`);
+    }
+    assert.ok(
+      STAR_UNIFIED_FRAG.includes('pow(clamp(ndotv, 0.0, 1.0), 1.08)') &&
+        STAR_UNIFIED_FRAG.includes('outerRim * (0.42 + 0.14 * uCoronaPulse)') &&
+        STAR_UNIFIED_FRAG.includes('smoothstep(0.96, 1.04, rNorm)'),
+      'STAR_UNIFIED_FRAG must deepen limb darkening, restrain over-disc outerRim, and smooth softRim across rNorm = 1.0',
+    );
   });
 
   test('G8b close nebula generates true 3D orthogonal ellipsoid volumes (zero flat paper cards)', () => {
