@@ -26,6 +26,8 @@ export const SOLAR_LOOM_FOV = {
 export const SOLAR_LOOM_STAR_REF_ASPECT = 1.58;
 export const SOLAR_LOOM_STAR_NDC_LIMIT = 0.96;
 export const SOLAR_LOOM_STAR_MIN_NDC_Y = -0.05;
+export const SOLAR_LOOM_STAR_BANK_MIN_NDC_Y = -0.12;
+export const SOLAR_LOOM_STAR_BANK_ROLL_THRESH_DEG = 25.0;
 export const STAR_FOV_REF_DEG = 72.0;
 export const STAR_FOV_COMPENSATION = 0.70;
 export const STAR_MAX_RADIUS_DEG = 22.5;
@@ -767,15 +769,17 @@ export function createSolarLoomPath(timeline: Timeline, worldSeed: Seed): TrackP
     const tmpFz = new Float64Array(n);
     const adjFlags = new Uint8Array(n);
 
-    // Smooth corkscrew mask: 1 inside [ev.t0, ev.t1], ramping cleanly to 0 outside [ev.t0 - 1.5, ev.t1 + 1.5].
+    // Tightened corkscrew mask (FR-016): 1 inside [ev.t0, ev.t1], ramping cleanly to 0 outside ±0.35 s so pre-climax flight stays >= -0.05.
+    const CORK_MASK_RAMP_S = 0.35;
+    const TWO_PI = Math.PI * 2;
     const corkMask = new Float64Array(n);
     for (const ev of analysis.rollEvents) {
       if (ev.kind !== 'corkscrew-360') continue;
-      const fLo = clamp(Math.floor((ev.t0 - 1.5) * PATH_RATE_HZ), 0, n - 1);
-      const fHi = clamp(Math.ceil((ev.t1 + 1.5) * PATH_RATE_HZ), 0, n - 1);
+      const fLo = clamp(Math.floor((ev.t0 - CORK_MASK_RAMP_S) * PATH_RATE_HZ), 0, n - 1);
+      const fHi = clamp(Math.ceil((ev.t1 + CORK_MASK_RAMP_S) * PATH_RATE_HZ), 0, n - 1);
       for (let i = fLo; i <= fHi; i++) {
         const t = i * dt;
-        const w = smoothstep(ev.t0 - 1.5, ev.t0, t) * smoothstep(ev.t1 + 1.5, ev.t1, t);
+        const w = smoothstep(ev.t0 - CORK_MASK_RAMP_S, ev.t0, t) * smoothstep(ev.t1 + CORK_MASK_RAMP_S, ev.t1, t);
         if (w > corkMask[i]!) corkMask[i] = w;
       }
     }
@@ -809,8 +813,11 @@ export function createSolarLoomPath(timeline: Timeline, worldSeed: Seed): TrackP
             SOLAR_LOOM_STAR_REF_ASPECT,
           );
           const corkW = corkMask[i]!;
-          const minAllowedY = lerp(SOLAR_LOOM_STAR_MIN_NDC_Y, -SOLAR_LOOM_STAR_NDC_LIMIT, corkW);
-          const targetMinY = lerp(pass < 4 ? -0.015 : 0.0, -targetLimit, corkW);
+          const wrappedRollRad = Math.abs(rollArr[i]! - Math.round(rollArr[i]! / TWO_PI) * TWO_PI);
+          const bankW = smoothstep(SOLAR_LOOM_STAR_BANK_ROLL_THRESH_DEG * DEG, 38.0 * DEG, wrappedRollRad);
+          const nonCorkMinY = lerp(SOLAR_LOOM_STAR_MIN_NDC_Y, SOLAR_LOOM_STAR_BANK_MIN_NDC_Y, bankW);
+          const minAllowedY = lerp(nonCorkMinY, -SOLAR_LOOM_STAR_NDC_LIMIT, corkW);
+          const targetMinY = lerp(nonCorkMinY + (pass < 4 ? 0.03 : 0.045), -targetLimit, corkW);
           const violates =
             proj.dotForward <= 0 ||
             Math.abs(proj.ndcX) > SOLAR_LOOM_STAR_NDC_LIMIT ||
