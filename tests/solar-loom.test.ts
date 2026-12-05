@@ -10,6 +10,7 @@ import {
   angularSeparationRad,
   buildGalaxyScheduleForPath,
   COMET_MIN_CLEARANCE_M,
+  COMET_MIN_STAR_SEPARATION_DEG,
   computeBlackHoleFlyby,
   CORKSCREW_BREATHER_MAX_S,
   CORKSCREW_BREATHER_MIN_S,
@@ -95,6 +96,11 @@ import {
   ASTEROID_FRAG,
   ASTEROID_VERT,
   CANYON_PILLAR_FRAG,
+  COMET_CORE_FRAG,
+  COMET_DEBRIS_FRAG,
+  COMET_DEBRIS_VERT,
+  COMET_HALO_FRAG,
+  COMET_TAIL_FRAG,
   CRYSTAL_FRAG,
   DUST_FRAG,
   DUST_VERT,
@@ -124,6 +130,7 @@ import {
   AST_NEAR_FADE_OUT,
   buildBracketGeometry,
   buildCollarHoopGeometry,
+  buildCometTailGeometry,
   buildCraggyAsteroidGeometry,
   buildFarAsteroidGeometry,
   buildFarSpireGeometry,
@@ -1831,6 +1838,108 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
         RING_FRAG.includes('neonRaw / (1.0 + 0.55 * neonRaw)') &&
         RING_FRAG.includes('envNeb * (0.16 + 0.35 * fresnel)'),
       'RING_FRAG must evaluate 360°-periodic circle plasma in tNoise, apply 0.55 shoulder compression, lower hotspots, and restrain cool envNeb barrel weight',
+    );
+  });
+
+  test('US4 (v10): sweeping cross-sky comet (>= 35°), >= 18° solar clearance, >= 240 m highway clearance, slimmed/curved tail geometry & warm white-gold shaders', () => {
+    assert.equal(COMET_MIN_STAR_SEPARATION_DEG, 18.0);
+    const tl = dynamicTrack(0.36, false);
+    const seed = seedFor('v10-us4-comet');
+    const a = analyzeSolarLoom(tl, seed, { devBothLandmarks: true });
+    const path = createSolarLoomPath(tl, seed);
+    const starDir = starDirectionAt(seed);
+    const cometEv = a.macroEvents.find((e) => e.kind === 'ionic-comet');
+    assert.ok(cometEv, 'expected DEV ionic-comet event');
+
+    // Verify visibility bounds, >= 240 m clearance, >= 18° star separation, obliqueSin >= 0.74, and >= 35° cross-sky sweep.
+    const poseAtAnchor = path.poseAt!(cometEv.anchorTimeS);
+    const stAnchor = evaluateCometFlyby(path, cometEv, starDir, cometEv.anchorTimeS, [
+      poseAtAnchor.x,
+      poseAtAnchor.y + SOLAR_LOOM_EYE_HEIGHT,
+      poseAtAnchor.z,
+    ]);
+    assert.ok(stAnchor.visibility >= 0.95, `anchor visibility ${stAnchor.visibility.toFixed(3)} < 0.95`);
+
+    const localDirAt = (t: number): readonly [number, number, number] => {
+      const p = path.poseAt!(t);
+      const cam: readonly [number, number, number] = [p.x, p.y + SOLAR_LOOM_EYE_HEIGHT, p.z];
+      const st = evaluateCometFlyby(path, cometEv, starDir, t, cam);
+      assert.ok(st.camDistanceM >= COMET_MIN_CLEARANCE_M - 1e-4, `comet clearance ${st.camDistanceM.toFixed(1)}m < 240m at t=${t.toFixed(1)}`);
+      assert.ok(st.obliqueSin >= 0.74 - 1e-3, `comet obliqueSin ${st.obliqueSin.toFixed(3)} < 0.74 at t=${t.toFixed(1)}`);
+      const dx = st.wx - cam[0];
+      const dy = st.wy - cam[1];
+      const dz = st.wz - cam[2];
+      const dLen = Math.hypot(dx, dy, dz) || 1;
+      const ux = dx / dLen;
+      const uy = dy / dLen;
+      const uz = dz / dLen;
+      const sepDeg = angularSeparationRad([ux, uy, uz], starDir) / DEG;
+      assert.ok(
+        sepDeg >= COMET_MIN_STAR_SEPARATION_DEG - 1e-3,
+        `comet overlapped star (${sepDeg.toFixed(2)}° < 18.0°) at t=${t.toFixed(2)}s`,
+      );
+      // Express camera->comet direction in roll-free local (H, V, F) frame to measure true cross-sky bearing sweep.
+      let hx = -p.fz;
+      let hz = p.fx;
+      const hl = Math.hypot(hx, hz) || 1;
+      hx /= hl;
+      hz /= hl;
+      const vx = -hz * p.fy;
+      const vy = hz * p.fx - hx * p.fz;
+      const vz = hx * p.fy;
+      const vl = Math.hypot(vx, vy, vz) || 1;
+      return [
+        ux * hx + uz * hz,
+        (ux * vx + uy * vy + uz * vz) / vl,
+        ux * p.fx + uy * p.fy + uz * p.fz,
+      ] as const;
+    };
+
+    const tA = cometEv.startS + 2.0;
+    const tB = cometEv.endS - 2.0;
+    for (let t = cometEv.startS + 0.5; t < cometEv.endS - 0.5; t += 0.5) {
+      localDirAt(t);
+    }
+    const dirA = localDirAt(tA);
+    const dirB = localDirAt(tB);
+    const sweepDeg = angularSeparationRad(dirA, dirB) / DEG;
+    assert.ok(sweepDeg >= 35.0, `comet cross-sky bearing sweep ${sweepDeg.toFixed(1)}° < 35.0°`);
+
+    // buildCometTailGeometry(): slim straighter inner ion core separated cleanly from curved outer dust tail.
+    const tailGeo = buildCometTailGeometry();
+    const posAttr = tailGeo.getAttribute('position');
+    const layerAttr = tailGeo.getAttribute('aShellLayer');
+    assert.ok(posAttr && layerAttr, 'buildCometTailGeometry must provide position and aShellLayer');
+    let ionMaxR = 0;
+    let ionMaxY = -Infinity;
+    let dustMaxR = 0;
+    let dustMaxY = -Infinity;
+    for (let i = 0; i < posAttr.count; i++) {
+      const layer = layerAttr.getX(i);
+      const x = posAttr.getX(i);
+      const y = posAttr.getY(i);
+      if (layer < 0.25) {
+        if (Math.abs(x) > ionMaxR) ionMaxR = Math.abs(x);
+        if (y > ionMaxY) ionMaxY = y;
+      } else if (layer > 0.75) {
+        if (Math.abs(x) > dustMaxR) dustMaxR = Math.abs(x);
+        if (y > dustMaxY) dustMaxY = y;
+      }
+    }
+    tailGeo.dispose();
+    assert.ok(ionMaxR <= 25.0 && dustMaxR >= 100.0, `expected slim ion core (${ionMaxR.toFixed(1)}m) vs wide dust tail (${dustMaxR.toFixed(1)}m)`);
+    assert.ok(dustMaxY - ionMaxY >= 120.0, `expected clean curvature separation between ion (${ionMaxY.toFixed(1)}m) and dust (${dustMaxY.toFixed(1)}m)`);
+
+    // Warm white-gold 3-stop Ice->Fire bridge & moderated core / vivid spark contracts.
+    assert.ok(
+      COMET_CORE_FRAG.includes('midGold') &&
+        COMET_HALO_FRAG.includes('midGold') &&
+        COMET_TAIL_FRAG.includes('goldCore') &&
+        COMET_TAIL_FRAG.includes('1.15 * 0.65') &&
+        COMET_DEBRIS_VERT.includes('2.0, 8.0') &&
+        COMET_DEBRIS_FRAG.includes('midGold') &&
+        COMET_DEBRIS_FRAG.includes('* 1.45'),
+      'Comet shaders must use warm white-gold 3-stop Ice->Fire bridge, moderated inner core, and brighter spark wake',
     );
   });
 });
