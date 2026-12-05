@@ -1445,8 +1445,10 @@ export class SolarLoomScene implements ScenarioScene {
         uFarFadeRange: this.uFarFadeRange,
         uIntroReveal: this.uIntroReveal,
       },
+      transparent: true,
+      blending: THREE.NormalBlending,
       depthTest: true,
-      depthWrite: true,
+      depthWrite: false,
     });
     this.farRingMesh = new THREE.InstancedMesh(this.farRingGeo, this.farRingMat, FAR_RING_CAPACITY);
     this.farRingMesh.count = 0;
