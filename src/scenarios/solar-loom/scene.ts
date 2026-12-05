@@ -654,12 +654,12 @@ function buildCometCoreGeometry(): THREE.BufferGeometry {
   return base;
 }
 
-/** Builds merged 3-shell coaxial parabolic 3D meteor tail geometry along +Z (curving gently toward +Y). */
-function buildCometTailGeometry(): THREE.BufferGeometry {
+/** Builds merged 3-shell coaxial astrophysical meteor tail geometry (slim straighter ion core + curved outer dust tail). */
+export function buildCometTailGeometry(): THREE.BufferGeometry {
   const shells = [
-    { layer: 0.0, baseR: 9.0, spread: 28.0, len: 520.0, curveY: 52.0 },
-    { layer: 0.5, baseR: 16.0, spread: 56.0, len: 560.0, curveY: 70.0 },
-    { layer: 1.0, baseR: 24.0, spread: 92.0, len: 580.0, curveY: 88.0 },
+    { layer: 0.0, baseR: 5.8, spread: 18.0, len: 520.0, curveY: 18.0 },
+    { layer: 0.5, baseR: 13.0, spread: 46.0, len: 560.0, curveY: 64.0 },
+    { layer: 1.0, baseR: 22.0, spread: 86.0, len: 600.0, curveY: 115.0 },
   ];
   const radialSegs = 14;
   const axialSegs = 18;
