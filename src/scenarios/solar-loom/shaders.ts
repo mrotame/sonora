@@ -26,39 +26,67 @@ vec3 safeNormalize(vec3 x, vec3 fb) {
 //   0.68..1.00 Crimson Red Giant + Dark Burgundy / Ember Nebula (Refs 4, 5)
 export const SOLAR_PALETTE_GLSL = /* glsl */ `
 vec3 starCorePalette(float heat) {
-  vec3 blueCore = vec3(0.55, 0.86, 1.00);
-  vec3 goldCore = vec3(1.00, 0.72, 0.18);
-  vec3 redCore  = vec3(0.98, 0.22, 0.02);
-  float t1 = smoothstep(0.18, 0.48, heat);
+  vec3 blueCore  = vec3(0.52, 0.86, 1.00);
+  vec3 aquaCore  = vec3(0.20, 0.98, 0.82);
+  vec3 champCore = vec3(1.00, 0.84, 0.24);
+  vec3 goldCore  = vec3(1.00, 0.72, 0.18);
+  vec3 redCore   = vec3(0.98, 0.22, 0.02);
+  float tA = smoothstep(0.16, 0.30, heat);
+  float tB = smoothstep(0.28, 0.42, heat);
+  float tC = smoothstep(0.40, 0.54, heat);
   float t2 = smoothstep(0.62, 0.88, heat);
-  return mix(mix(blueCore, goldCore, t1), redCore, t2);
+  vec3 c = mix(blueCore, aquaCore, tA);
+  c = mix(c, champCore, tB);
+  c = mix(c, goldCore, tC);
+  return mix(c, redCore, t2);
 }
 
 vec3 starHotPalette(float heat) {
-  vec3 blueHot = vec3(0.88, 0.96, 1.00);
-  vec3 goldHot = vec3(1.00, 0.90, 0.52);
-  vec3 redHot  = vec3(1.00, 0.68, 0.18);
-  float t1 = smoothstep(0.18, 0.48, heat);
+  vec3 blueHot  = vec3(0.84, 0.96, 1.00);
+  vec3 aquaHot  = vec3(0.62, 1.00, 0.92);
+  vec3 champHot = vec3(1.00, 0.94, 0.62);
+  vec3 goldHot  = vec3(1.00, 0.90, 0.52);
+  vec3 redHot   = vec3(1.00, 0.68, 0.18);
+  float tA = smoothstep(0.16, 0.30, heat);
+  float tB = smoothstep(0.28, 0.42, heat);
+  float tC = smoothstep(0.40, 0.54, heat);
   float t2 = smoothstep(0.62, 0.88, heat);
-  return mix(mix(blueHot, goldHot, t1), redHot, t2);
+  vec3 c = mix(blueHot, aquaHot, tA);
+  c = mix(c, champHot, tB);
+  c = mix(c, goldHot, tC);
+  return mix(c, redHot, t2);
 }
 
 vec3 starPorePalette(float heat) {
-  vec3 bluePore = vec3(0.16, 0.42, 0.88);
-  vec3 goldPore = vec3(0.58, 0.18, 0.02);
-  vec3 redPore  = vec3(0.22, 0.012, 0.004);
-  float t1 = smoothstep(0.18, 0.48, heat);
+  vec3 bluePore  = vec3(0.16, 0.42, 0.88);
+  vec3 aquaPore  = vec3(0.05, 0.52, 0.56);
+  vec3 champPore = vec3(0.62, 0.36, 0.06);
+  vec3 goldPore  = vec3(0.58, 0.18, 0.02);
+  vec3 redPore   = vec3(0.22, 0.012, 0.004);
+  float tA = smoothstep(0.16, 0.30, heat);
+  float tB = smoothstep(0.28, 0.42, heat);
+  float tC = smoothstep(0.40, 0.54, heat);
   float t2 = smoothstep(0.62, 0.88, heat);
-  return mix(mix(bluePore, goldPore, t1), redPore, t2);
+  vec3 c = mix(bluePore, aquaPore, tA);
+  c = mix(c, champPore, tB);
+  c = mix(c, goldPore, tC);
+  return mix(c, redPore, t2);
 }
 
 vec3 starRimPalette(float heat) {
-  vec3 blueRim = vec3(0.22, 0.62, 1.00);
-  vec3 goldRim = vec3(1.00, 0.48, 0.08);
-  vec3 redRim  = vec3(0.96, 0.18, 0.015);
-  float t1 = smoothstep(0.18, 0.48, heat);
+  vec3 blueRim  = vec3(0.22, 0.62, 1.00);
+  vec3 aquaRim  = vec3(0.08, 0.92, 0.76);
+  vec3 champRim = vec3(1.00, 0.74, 0.18);
+  vec3 goldRim  = vec3(1.00, 0.48, 0.08);
+  vec3 redRim   = vec3(0.96, 0.18, 0.015);
+  float tA = smoothstep(0.16, 0.30, heat);
+  float tB = smoothstep(0.28, 0.42, heat);
+  float tC = smoothstep(0.40, 0.54, heat);
   float t2 = smoothstep(0.62, 0.88, heat);
-  return mix(mix(blueRim, goldRim, t1), redRim, t2);
+  vec3 c = mix(blueRim, aquaRim, tA);
+  c = mix(c, champRim, tB);
+  c = mix(c, goldRim, tC);
+  return mix(c, redRim, t2);
 }
 
 // Dual complementary nebula colors per thermal regime (Ref 1/3 indigo+violet, Ref 2/6/7 emerald+amber, Ref 4 crimson+ember).

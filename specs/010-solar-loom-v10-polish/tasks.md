@@ -104,7 +104,7 @@ description: "Actionable, dependency-ordered task list for The Solar Loom v10 Ci
 
 **Independent Test**: Run `node --test tests/solar-loom.test.ts` sampling exported `evalStarColors()` across `heat ∈ [0.25..0.42]` to verify HSV chroma stays strictly elevated (`S >= 0.45` accent, `S >= 0.28` core) while preserving Cool Blue, Golden Sun, and Thermonuclear Red Giant endpoints.
 
-- [ ] T017 [P] [US5] Update `starCorePalette`, `starHotPalette`, `starPorePalette`, and `starRimPalette` in `SOLAR_PALETTE_GLSL` in `src/scenarios/solar-loom/shaders.ts` with luminous aqua-turquoise (`heat ~ 0.28`) and bright champagne-amber (`heat ~ 0.40`) intermediate control stops across `0.16..0.54` (see `data-model.md` §6: `ThermalPalette.midStops`)
+- [X] T017 [P] [US5] Update `starCorePalette`, `starHotPalette`, `starPorePalette`, and `starRimPalette` in `SOLAR_PALETTE_GLSL` in `src/scenarios/solar-loom/shaders.ts` with luminous aqua-turquoise (`heat ~ 0.28`) and bright champagne-amber (`heat ~ 0.40`) intermediate control stops across `0.16..0.54` (see `data-model.md` §6: `ThermalPalette.midStops`)
 - [ ] T018 [P] [US5] Export `evalStarColors()` in `src/scenarios/solar-loom/scene.ts` and mirror the chroma-preserving aqua-turquoise / champagne-amber bridge plus ACES-safe Red Giant endpoint (`R > G > B`)
 - [ ] T019 [US5] Add automated chroma/saturation tests on `evalStarColors()` across `heat ∈ [0.25..0.42]` and `heat = 1.0` (`R > G > B`) plus `SOLAR_PALETTE_GLSL` mid-stop assertions in `tests/solar-loom.test.ts`
 
