@@ -2269,7 +2269,10 @@ void main() {
   vec3 fireBow = vec3(3.35, 2.65, 1.15) * (bow * 1.05 + rim * 0.65);
   vec3 fireCol = fireCrust + fireBow;
 
-  vec3 col = mix(iceCol, fireCol, fireMix) * uVisibility;
+  vec3 midGold = mix(vec3(1.15, 0.96, 0.62), vec3(2.15, 1.95, 1.45), clamp(bow + rim * 0.5, 0.0, 1.0));
+  vec3 col = (fireMix < 0.5
+    ? mix(iceCol, midGold, fireMix * 2.0)
+    : mix(midGold, fireCol, (fireMix - 0.5) * 2.0)) * uVisibility;
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -2301,8 +2304,12 @@ void main() {
   float fireMix = smoothstep(0.36, 0.64, uStarHeat);
 
   vec3 iceCol = mix(vec3(0.28, 0.78, 1.45), vec3(2.35, 2.75, 3.15), core);
+  vec3 midGold = mix(vec3(1.45, 1.25, 0.82), vec3(2.45, 2.25, 1.68), core);
   vec3 fireCol = mix(vec3(2.10, 0.55, 0.08), vec3(3.30, 2.75, 1.35), core);
-  vec3 col = mix(iceCol, fireCol, fireMix) * (coma * 0.85 + core * 0.95) * (0.85 + 0.45 * uTailGlow) * uVisibility;
+  vec3 baseCol = fireMix < 0.5
+    ? mix(iceCol, midGold, fireMix * 2.0)
+    : mix(midGold, fireCol, (fireMix - 0.5) * 2.0);
+  vec3 col = baseCol * (coma * 0.85 + core * 0.95) * (0.85 + 0.45 * uTailGlow) * uVisibility;
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -2357,26 +2364,36 @@ void main() {
   float filaments = smoothstep(0.22, 0.82, n1.g * 0.62 + n2.b * 0.38);
 
   float axialFade = smoothstep(0.0, 0.06, vUv.y) * exp(-vUv.y * (1.55 + 0.85 * vShellLayer)) * smoothstep(1.0, 0.65, vUv.y);
-  float layerWeight = vShellLayer < 0.25 ? 1.15 : vShellLayer < 0.75 ? 0.78 : 0.46;
-  float intensity = fresnelSoft * axialFade * (0.35 + 0.85 * filaments) * layerWeight * (0.85 + 0.55 * uTailGlow) * uVisibility;
+  float layerWeight = vShellLayer < 0.25 ? 1.15 * 0.65 : vShellLayer < 0.75 ? 0.74 : 0.48;
+  float intensity = fresnelSoft * axialFade * (0.20 + 0.95 * filaments) * layerWeight * (0.85 + 0.55 * uTailGlow) * uVisibility;
   if (intensity < 0.004) discard;
 
   float fireMix = smoothstep(0.36, 0.64, uStarHeat);
-  vec3 iceCore = vec3(2.60, 2.80, 3.20);
+  vec3 iceCore = vec3(2.30, 2.65, 3.10);
   vec3 iceMid  = vec3(0.22, 0.80, 1.45);
-  vec3 iceOut  = vec3(0.38, 0.36, 0.95);
+  vec3 iceOut  = vec3(0.32, 0.42, 0.95);
   vec3 icePal  = vShellLayer < 0.5
     ? mix(iceCore, iceMid, vShellLayer * 2.0)
     : mix(iceMid, iceOut, (vShellLayer - 0.5) * 2.0);
 
-  vec3 fireCore = vec3(3.40, 2.90, 1.50);
+  vec3 goldCore = vec3(2.15, 1.95, 1.45);
+  vec3 goldMid  = vec3(1.45, 1.25, 0.82);
+  vec3 goldOut  = vec3(0.95, 0.78, 0.44);
+  vec3 goldPal  = vShellLayer < 0.5
+    ? mix(goldCore, goldMid, vShellLayer * 2.0)
+    : mix(goldMid, goldOut, (vShellLayer - 0.5) * 2.0);
+
+  vec3 fireCore = vec3(3.10, 2.55, 1.20);
   vec3 fireMid  = vec3(2.10, 0.55, 0.08);
-  vec3 fireOut  = vec3(1.15, 0.12, 0.05);
+  vec3 fireOut  = vec3(1.15, 0.16, 0.04);
   vec3 firePal  = vShellLayer < 0.5
     ? mix(fireCore, fireMid, vShellLayer * 2.0)
     : mix(fireMid, fireOut, (vShellLayer - 0.5) * 2.0);
 
-  vec3 col = mix(icePal, firePal, fireMix) * intensity;
+  vec3 tailPal = fireMix < 0.5
+    ? mix(icePal, goldPal, fireMix * 2.0)
+    : mix(goldPal, firePal, (fireMix - 0.5) * 2.0);
+  vec3 col = tailPal * intensity;
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -2402,7 +2419,7 @@ void main() {
   );
   vec4 mv = modelViewMatrix * vec4(localP, 1.0);
   float dist = max(-mv.z, 10.0);
-  gl_PointSize = clamp((2.8 + 3.2 * aSeed.y) * uProjScale / dist, 1.5, 6.5);
+  gl_PointSize = clamp((3.4 + 4.0 * aSeed.y) * uProjScale / dist, 2.0, 8.0);
   vTwinkle = 0.55 + 0.45 * sin(uTime * (3.0 + aSeed.x * 4.0) + aSeed.y * 19.0);
   vAlpha = uVisibility * vTwinkle * (1.0 - prog) * smoothstep(0.0, 0.08, prog);
   gl_Position = projectionMatrix * mv;
@@ -2422,8 +2439,12 @@ void main() {
   float core = exp(-r * r * 5.0);
   float fireMix = smoothstep(0.36, 0.64, uStarHeat);
   vec3 iceCol = mix(vec3(0.45, 0.90, 1.25), vec3(1.45, 1.65, 1.85), vTwinkle);
+  vec3 midGold = mix(vec3(1.45, 1.25, 0.82), vec3(2.15, 1.95, 1.45), vTwinkle);
   vec3 fireCol = mix(vec3(1.85, 0.45, 0.06), vec3(2.55, 1.45, 0.45), vTwinkle);
-  vec3 col = mix(iceCol, fireCol, fireMix) * core * vAlpha;
+  vec3 baseCol = fireMix < 0.5
+    ? mix(iceCol, midGold, fireMix * 2.0)
+    : mix(midGold, fireCol, (fireMix - 0.5) * 2.0);
+  vec3 col = baseCol * core * vAlpha * 1.45;
   gl_FragColor = vec4(col, 1.0);
 }
 `;
