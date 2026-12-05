@@ -2233,15 +2233,16 @@ void main() {
     ? mix(warmMid, hotApproach, doppler)
     : mix(warmMid, coolRecede, -doppler);
 
-  // 3) Sweeping tilted equatorial accretion disk crossing IN FRONT of the shadow (pr.y < 0.20).
+  // 3) Sweeping tilted equatorial accretion disk crossing IN FRONT of the shadow (single crisp front band, FR-015).
+  float outerFade = smoothstep(3.55, 2.85, r);
   vec2 eqP = vec2(pr.x, pr.y * 4.4);
   float eqR = length(eqP);
-  float eqBand = smoothstep(0.82, 1.15, eqR) * smoothstep(3.70, 1.40, eqR);
+  float eqBand = smoothstep(0.82, 1.15, eqR) * smoothstep(3.52, 1.38, eqR);
   float eqAng = atan(eqP.y, eqP.x);
   float eqSpiral = eqAng + 3.4 / max(eqR, 0.7) - uTime * 0.95;
   vec4 eqNoise = texture(tNoise, vec3(cos(eqSpiral) * 0.35 * eqR, sin(eqSpiral) * 0.35 * eqR, eqR * 0.45 - uTime * 0.08));
   float eqStreaks = (0.52 + 0.48 * eqNoise.g) * (0.66 + 0.34 * sin(eqR * 13.0 - uTime * 2.2 + eqNoise.b * 3.0));
-  float eqFrontMask = smoothstep(0.24, -0.08, pr.y);
+  float eqFrontMask = smoothstep(0.08, -0.16, pr.y);
   float eqIntensity = eqBand * eqStreaks * beam * (1.30 + 0.50 * uDiskEnergy);
 
   // 4) Upper & lower gravitationally lensed halo arches bending the far side of the disk OVER & UNDER the shadow!
@@ -2253,17 +2254,17 @@ void main() {
   float archRings = (0.56 + 0.44 * archNoise.g) * (0.68 + 0.32 * sin(r * 16.0 - uTime * 2.4 + archNoise.b * 2.5));
   float archIntensity = archRad * archVert * archRings * beam * (1.18 + 0.45 * uDiskEnergy);
 
-  // Combine: back arches + photon ring sit behind front equatorial crossing; black shadow occludes back side only.
-  float diskTotal = max(archIntensity * (1.0 - shadow), eqIntensity * mix(1.0 - shadow, 1.0, eqFrontMask));
+  // Combine: back arches + photon ring sit behind front equatorial crossing; smooth outerFade decays to zero by r = 3.55.
+  float diskTotal = max(archIntensity * (1.0 - shadow), eqIntensity * mix(1.0 - shadow, 1.0, eqFrontMask)) * outerFade;
   vec3 plasmaCol = mix(dopplerCol, hotApproach, smoothstep(1.65, 1.02, r) * 0.52);
   vec3 ringCol = vec3(1.00, 0.82, 0.44) * photonRing;
 
-  vec3 col = plasmaCol * diskTotal * 1.32 + ringCol * (1.0 - eqFrontMask * eqBand * 0.45);
+  vec3 col = (plasmaCol * diskTotal * 1.32 + ringCol * (1.0 - eqFrontMask * eqBand * 0.45)) * outerFade;
   // Keep inner shadow pure pitch-black except where the glowing front equatorial band crosses it.
   float pureShadow = shadow * (1.0 - clamp(eqIntensity * eqFrontMask * 1.05, 0.0, 1.0));
   col *= (1.0 - pureShadow);
 
-  float alpha = clamp(max(shadow, clamp(diskTotal * 0.92 + photonRing * 0.45, 0.0, 0.96)) * uVisibility, 0.0, 1.0);
+  float alpha = clamp(max(shadow, clamp(diskTotal * 0.92 + photonRing * 0.45, 0.0, 0.96)) * outerFade * uVisibility, 0.0, 1.0);
   if (alpha < 0.008) discard;
   gl_FragColor = vec4(col, alpha);
 }
