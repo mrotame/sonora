@@ -719,6 +719,14 @@ float circuitPattern(vec2 uv, float detailKeep) {
 }
 
 void main() {
+  // Pre-discard analytical track tangent & lateral frame from screen-space derivatives (WebGL2/GLSL ES 3.00 safe).
+  vec3 dPosX = dFdx(vWorldPos);
+  vec3 dPosY = dFdy(vWorldPos);
+  vec2 dUvX = dFdx(vUv);
+  vec2 dUvY = dFdy(vUv);
+  float uvDet = dUvX.x * dUvY.y - dUvX.y * dUvY.x;
+  vec3 rawRight = abs(uvDet) > 1e-6 ? (dUvY.y * dPosX - dUvX.y * dPosY) / uvDet : vec3(1.0, 0.0, 0.0);
+
   float dist = length(vWorldPos - uCamPos);
   float handCut = smoothstep(uHandoverRange.x, uHandoverRange.y, dist);
   if (handCut > 0.001 && ign(gl_FragCoord.xy) < handCut) discard;
@@ -732,10 +740,16 @@ void main() {
   vec3 hVec = safeNormalize(l + v, n);
   float specTight = pow(clamp(dot(n, hVec), 0.0, 1.0), 96.0);
 
-  // Sky-faithful cubemap reflection of the actual overhead celestial vault + compressed solar sheen.
+  // Sky-faithful cubemap reflection + tightened longitudinally anisotropic axial solar sheen (FR-011).
+  vec3 tRight = safeNormalize(rawRight - n * dot(rawRight, n), vec3(1.0, 0.0, 0.0));
+  vec3 tFwd = safeNormalize(cross(tRight, n), vec3(0.0, 0.0, -1.0));
+  float hR = dot(hVec, tRight) * 2.20;
+  float hF = dot(hVec, tFwd) * 0.72;
+  float hN = max(dot(hVec, n), 0.0);
+  float anisoAlign = hN * inversesqrt(max(hR * hR + hF * hF + hN * hN, 1e-5));
   vec3 reflDir = reflect(-v, n);
   float sunReflTight = pow(clamp(dot(reflDir, l), 0.0, 1.0), 110.0);
-  float sunReflBroad = pow(clamp(dot(reflDir, l), 0.0, 1.0), 22.0);
+  float sunReflBroad = pow(clamp(anisoAlign, 0.0, 1.0), 44.0);
   float galAng = uTime * (6.2831853 / 1500.0);
   float cg = cos(galAng), sg = sin(galAng);
   vec3 reflGDir = vec3(reflDir.x * cg - reflDir.z * sg, reflDir.y, reflDir.x * sg + reflDir.z * cg);
@@ -1850,22 +1864,40 @@ varying vec2 vUv;
 varying float vSpineFactor;
 
 void main() {
+  // Pre-discard analytical track forward/lateral tangent from screen-space derivatives (FR-011).
+  vec3 dPosX = dFdx(vWorldPos);
+  vec3 dPosY = dFdy(vWorldPos);
+  vec2 dUvX = dFdx(vUv);
+  vec2 dUvY = dFdy(vUv);
+  float uvDet = dUvX.x * dUvY.y - dUvX.y * dUvY.x;
+  vec3 rawRight = abs(uvDet) > 1e-6 ? (dUvY.y * dPosX - dUvX.y * dPosY) / uvDet : vec3(1.0, 0.0, 0.0);
+  vec3 rawFwd = abs(uvDet) > 1e-6 ? (-dUvY.x * dPosX + dUvX.x * dPosY) / uvDet : vec3(0.0, 0.0, -1.0);
+
   float dist = length(vWorldPos - uCamPos);
   float handCut = smoothstep(uHandoverRange.x, uHandoverRange.y, dist);
   if (ign(gl_FragCoord.xy) >= handCut) discard;
-  float horizonAlpha = smoothstep(2100.0, 1500.0, dist);
-  if (horizonAlpha < 0.005) discard;
 
   vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
   vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
   vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
+  vec3 tRight = safeNormalize(rawRight - n * dot(rawRight, n), vec3(1.0, 0.0, 0.0));
+  vec3 tFwd = safeNormalize(rawFwd - n * dot(rawFwd, n), vec3(0.0, 0.0, -1.0));
+  float sideView = 1.0 - abs(dot(tFwd, v));
+  float horizonAlpha = smoothstep(mix(1650.0, 1200.0, sideView), mix(950.0, 720.0, sideView), dist);
+  if (horizonAlpha < 0.005) discard;
+
   float ndotv = clamp(abs(dot(n, v)), 0.001, 1.0);
   float fresnel = 0.06 + 0.94 * pow(max(1.0 - ndotv, 0.0), 4.0);
 
-  // Luminance-matched dark smoked-mirror deck reflecting tNebulaCube with shoulder-compressed solar sheen.
+  // Luminance-matched dark smoked-mirror deck with tightened axial anisotropic solar sheen.
+  vec3 hVec = safeNormalize(l + v, n);
+  float hR = dot(hVec, tRight) * 2.20;
+  float hF = dot(hVec, tFwd) * 0.72;
+  float hN = max(dot(hVec, n), 0.0);
+  float anisoAlign = hN * inversesqrt(max(hR * hR + hF * hF + hN * hN, 1e-5));
   vec3 reflDir = reflect(-v, n);
   float sunReflTight = pow(clamp(dot(reflDir, l), 0.0, 1.0), 110.0);
-  float sunReflBroad = pow(clamp(dot(reflDir, l), 0.0, 1.0), 22.0);
+  float sunReflBroad = pow(clamp(anisoAlign, 0.0, 1.0), 44.0);
   float galAng = uTime * (6.2831853 / 1500.0);
   float cg = cos(galAng), sg = sin(galAng);
   vec3 reflGDir = vec3(reflDir.x * cg - reflDir.z * sg, reflDir.y, reflDir.x * sg + reflDir.z * cg);
@@ -1885,7 +1917,7 @@ void main() {
 
   float absU = abs(vUv.x);
   float isNeonRail = smoothstep(0.73, 0.76, absU) * (1.0 - smoothstep(0.83, 0.86, absU));
-  float railFade = pow(1.0 - smoothstep(700.0, 1950.0, dist), 2.0);
+  float railFade = pow(1.0 - smoothstep(480.0, 1200.0, dist), 2.0);
   vec3 railCol = mix(uAccentColor, starHotPalette(uStarHeat), 0.35) * (0.92 + 0.32 * vSpineFactor) * railFade;
   vec3 col = mix(deckCol, railCol, isNeonRail);
   float baseAlpha = mix(clamp(0.56 + 0.34 * fresnel, 0.0, 0.94), 1.0, isNeonRail);
@@ -1941,20 +1973,22 @@ void main() {
   vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
   vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
 
-  // Attenuate edge-on distant rings (> 720 m) along approaching curves to prevent coiled-spring silhouettes.
+  // FR-010 (v10): Early profile-angle attenuation (380–820 m) & continuous smooth alpha dissolve (850–1,350 m).
   vec3 ringAxis = safeNormalize(vRingAxis, vec3(0.0, 0.0, 1.0));
   float faceAlign = abs(dot(ringAxis, v));
-  float profileVis = mix(1.0, smoothstep(0.16, 0.55, faceAlign), smoothstep(720.0, 1080.0, dist));
-  if (profileVis < 0.12 && ign(gl_FragCoord.xy) > profileVis * 8.33) discard;
+  float profileVis = mix(1.0, smoothstep(0.18, 0.58, faceAlign), smoothstep(380.0, 820.0, dist));
+  float farAlpha = smoothstep(1350.0, 850.0, dist);
+  float alpha = profileVis * farAlpha;
+  if (alpha < 0.01) discard;
 
   float ndotl = clamp(dot(n, l), 0.0, 1.0);
   float fresnel = pow(max(1.0 - clamp(dot(n, v), 0.0, 1.0), 0.0), 2.8);
-  float farGlow = mix(0.32, 0.12, smoothstep(660.0, 1600.0, dist));
-  float farRim = mix(0.60, 0.32, smoothstep(660.0, 1600.0, dist));
-  vec3 col = (vec3(0.018, 0.022, 0.032) * (0.42 + 0.75 * ndotl)
+  float farGlow = mix(0.32, 0.12, smoothstep(660.0, 1350.0, dist));
+  float farRim = mix(0.60, 0.32, smoothstep(660.0, 1350.0, dist));
+  vec3 col = vec3(0.018, 0.022, 0.032) * (0.42 + 0.75 * ndotl)
            + uStarColor * (fresnel * 0.30 + ndotl * 0.16) * farRim
-           + uAccentColor * (0.20 + 0.38 * vRingMeta.x) * farGlow) * profileVis;
-  gl_FragColor = vec4(col, 1.0);
+           + uAccentColor * (0.20 + 0.38 * vRingMeta.x) * farGlow;
+  gl_FragColor = vec4(col, alpha);
 }
 `;
 
