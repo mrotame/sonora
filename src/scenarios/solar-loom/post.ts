@@ -1,14 +1,14 @@
 // The Solar Loom v3: multi-stage modest-GPU HDR post-processing pipeline (SolarPost) for Three.js 0.187.0.
 // Stages:
 //   1. Adaptive MSAA HDR sceneTarget with resolved DepthTexture (HalfFloatType -> UnsignedByteType fallback;
-//      4x desktop, 0x high-DPR mobile):
-//      1a. Celestial Pass (celestialScene + celestialCamera with attenuated periodic roll: G8 sky, G1 ray-sphere Sun,
-//          G5 celestial Black Hole; writes alpha = 0.0).
+//      4x up to 2.8M pixels including 1080p & desktop 150% HiDPI, 2x above):
+//      1a. Celestial Pass (celestialScene + celestialCamera: G8 sky, G1 ray-sphere Sun; writes alpha = 0.0).
 //      1b. clearDepth() + Main World Pass (worldScene + main camera: G2..G7 solid & glass geometry).
+//      1c. Pre-Bloom Perceptual Edge-AA Pass (SCENE_AA_FRAG into aaSceneTarget: 8-step FXAA 3.11 + Karis HDR blend).
 //   2. 1/2-res Volumetric Close Nebula Pass (G8b raymarched 3D volumes reading resolved DepthTexture).
-//   3. 1/4-res Real-Occlusion Crepuscular Sunbeams (24-step IGN radial march reading 1 - tScene.a; uSunUv from celestialCamera).
+//   3. 1/4-res Real-Occlusion Crepuscular Sunbeams (24-step IGN radial march reading 1 - aaSceneTarget.a).
 //   4. 4-level Selective Dual-Stage Bloom mip chain (1/2 -> 1/4 -> 1/8 -> 1/16 -> 1/8 -> 1/4 -> 1/2).
-//   5. Final Composite (foreground-masked Schwarzschild Kerr lens + 3D close nebula + occluded shafts + bloom + flare + ACES + IGN).
+//   5. Final Composite (foreground-masked Kerr lens + bilateral nebula + full-res masked shafts + bloom + flare + ACES + IGN).
 // Zero per-frame allocations; 100% stateless; full GPU resource disposal.
 import * as THREE from 'three';
 import { IGN_GLSL } from './shaders.ts';
@@ -24,20 +24,41 @@ void main() {
 }
 `;
 
-// 1/2-res 3x3 Gaussian denoise pass smoothing IGN raymarch jitter on volumetric close nebula clouds (< 0.12 ms @ 1080p).
+// 1/2-res bilateral depth-aware 3x3 denoise pass smoothing IGN raymarch jitter without bleeding across track depth edges.
 const NEBULA_BLUR_FRAG = /* glsl */ `
 precision highp float;
 uniform sampler2D tSource;
+uniform sampler2D tDepth;
 uniform vec2 uTexel;
+uniform float uCamNear;
+uniform float uCamFar;
 varying vec2 vUv;
 
+float linearViewZ(float d, float nearP, float farP) {
+  float ndc = d * 2.0 - 1.0;
+  return (2.0 * nearP * farP) / max(farP + nearP - ndc * (farP - nearP), 1e-4);
+}
+
 void main() {
-  vec4 c = texture(tSource, vUv) * 4.0;
-  c += (texture(tSource, vUv + vec2(uTexel.x, 0.0)) + texture(tSource, vUv - vec2(uTexel.x, 0.0))
-      + texture(tSource, vUv + vec2(0.0, uTexel.y)) + texture(tSource, vUv - vec2(0.0, uTexel.y))) * 2.0;
-  c += texture(tSource, vUv + uTexel) + texture(tSource, vUv - uTexel)
-     + texture(tSource, vUv + vec2(uTexel.x, -uTexel.y)) + texture(tSource, vUv + vec2(-uTexel.x, uTexel.y));
-  gl_FragColor = c / 16.0;
+  float dCenter = textureLod(tDepth, vUv, 0.0).r;
+  float zCenter = dCenter >= 0.99995 ? uCamFar : linearViewZ(dCenter, uCamNear, uCamFar);
+  float sigmaZ = max(14.0, zCenter * 0.16);
+
+  vec4 sum = vec4(0.0);
+  float wSum = 0.0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      vec2 uv = clamp(vUv + vec2(float(dx), float(dy)) * uTexel, vec2(0.001), vec2(0.999));
+      float kw = (dx == 0 && dy == 0) ? 4.0 : (dx == 0 || dy == 0) ? 2.0 : 1.0;
+      float dTap = textureLod(tDepth, uv, 0.0).r;
+      float zTap = dTap >= 0.99995 ? uCamFar : linearViewZ(dTap, uCamNear, uCamFar);
+      float dw = exp(-abs(zTap - zCenter) / sigmaZ);
+      float w = kw * dw;
+      sum += textureLod(tSource, uv, 0.0) * w;
+      wSum += w;
+    }
+  }
+  gl_FragColor = sum / max(wSum, 1e-4);
 }
 `;
 
@@ -92,9 +113,6 @@ void main() {
   }
 
   float rayVis = sum / max(total, 1e-4);
-  // Keep foreground opaque silhouettes (asteroids, track rails, rings) cleanly dark rather than washed by rays.
-  float selfOpen = 1.0 - clamp(textureLod(tScene, vUv, 0.0).a, 0.0, 1.0);
-  float foregroundMask = mix(0.10, 1.0, selfOpen);
 
   // Low-frequency 3-prime-harmonic organic corona modulation (zero pinwheel spokes; real geometry occlusion defines beams).
   float ang = atan(off.y, off.x);
@@ -108,7 +126,7 @@ void main() {
 
   float pulse = 1.0 + 0.06 * (uCoronaPulse - 0.5) * 2.0;
   float strength = (rayPunch * wideFalloff * shaftOrganic * (0.38 + 0.34 * uStarHeat + 0.22 * uBuildup) + tightHalo * rayVis)
-    * foregroundMask * uSunInFront * pulse * uSolarDimming;
+    * uSunInFront * pulse * uSolarDimming;
 
   vec3 col = uStarColor * min(strength, 2.2);
   gl_FragColor = vec4(col, 1.0);
@@ -171,14 +189,142 @@ void main() {
 }
 `;
 
+// Pre-bloom perceptual FXAA 3.11 (8-neighbor subpixel <= 0.28, 8-step walk without overshoot, Karis HDR blend + linear .a).
+const SCENE_AA_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D tSource;
+uniform vec2 uTexel;
+uniform float uExposure;
+varying vec2 vUv;
+
+vec3 acesTonemapAA(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+float edgeLuma(vec3 rgb) {
+  vec3 ldr = pow(acesTonemapAA(max(rgb, 0.0) * uExposure), vec3(1.0 / 2.2));
+  return dot(ldr, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+  vec4 cM = texture(tSource, vUv);
+  float lumaM = edgeLuma(cM.rgb);
+  float lumaN = edgeLuma(texture(tSource, vUv + vec2(0.0, uTexel.y)).rgb);
+  float lumaS = edgeLuma(texture(tSource, vUv - vec2(0.0, uTexel.y)).rgb);
+  float lumaE = edgeLuma(texture(tSource, vUv + vec2(uTexel.x, 0.0)).rgb);
+  float lumaW = edgeLuma(texture(tSource, vUv - vec2(uTexel.x, 0.0)).rgb);
+
+  float rangeMin = min(lumaM, min(min(lumaN, lumaS), min(lumaE, lumaW)));
+  float rangeMax = max(lumaM, max(max(lumaN, lumaS), max(lumaE, lumaW)));
+  float range = rangeMax - rangeMin;
+
+  if (range < max(1.0 / 64.0, rangeMax * (1.0 / 8.0))) {
+    gl_FragColor = cM;
+    return;
+  }
+
+  float lumaNW = edgeLuma(texture(tSource, vUv + vec2(-uTexel.x, uTexel.y)).rgb);
+  float lumaNE = edgeLuma(texture(tSource, vUv + vec2(uTexel.x, uTexel.y)).rgb);
+  float lumaSW = edgeLuma(texture(tSource, vUv + vec2(-uTexel.x, -uTexel.y)).rgb);
+  float lumaSE = edgeLuma(texture(tSource, vUv + vec2(uTexel.x, -uTexel.y)).rgb);
+
+  float lumaNS = lumaN + lumaS;
+  float lumaEW = lumaE + lumaW;
+  float lumaSubpix = (2.0 * (lumaNS + lumaEW) + (lumaNW + lumaNE + lumaSW + lumaSE)) / 12.0;
+  float subpixA = clamp(abs(lumaSubpix - lumaM) / range, 0.0, 1.0);
+  float subpixB = (-2.0 * subpixA + 3.0) * subpixA * subpixA;
+  float blendL = (subpixB * subpixB) * 0.28;
+
+  float edgeHorz =
+    abs((-2.0 * lumaW) + (lumaNW + lumaSW)) +
+    2.0 * abs((-2.0 * lumaM) + lumaNS) +
+    abs((-2.0 * lumaE) + (lumaNE + lumaSE));
+  float edgeVert =
+    abs((-2.0 * lumaN) + (lumaNW + lumaNE)) +
+    2.0 * abs((-2.0 * lumaM) + lumaEW) +
+    abs((-2.0 * lumaS) + (lumaSW + lumaSE));
+  bool isHorz = edgeHorz >= edgeVert;
+
+  float luma1 = isHorz ? lumaS : lumaW;
+  float luma2 = isHorz ? lumaN : lumaE;
+  float grad1 = abs(luma1 - lumaM);
+  float grad2 = abs(luma2 - lumaM);
+  bool is1Steepest = grad1 >= grad2;
+  float gradScaled = 0.25 * max(grad1, grad2);
+
+  float stepLength = isHorz ? -uTexel.y : -uTexel.x;
+  float lumaLocalAvg = 0.5 * (luma1 + lumaM);
+  if (!is1Steepest) {
+    stepLength = -stepLength;
+    lumaLocalAvg = 0.5 * (luma2 + lumaM);
+  }
+
+  vec2 currentUv = vUv;
+  if (isHorz) currentUv.y += stepLength * 0.5;
+  else currentUv.x += stepLength * 0.5;
+
+  vec2 offset = isHorz ? vec2(uTexel.x, 0.0) : vec2(0.0, uTexel.y);
+  vec2 uv1 = currentUv - offset;
+  vec2 uv2 = currentUv + offset;
+
+  float lumaEnd1 = edgeLuma(texture(tSource, uv1).rgb) - lumaLocalAvg;
+  float lumaEnd2 = edgeLuma(texture(tSource, uv2).rgb) - lumaLocalAvg;
+  bool reached1 = abs(lumaEnd1) >= gradScaled;
+  bool reached2 = abs(lumaEnd2) >= gradScaled;
+
+  if (!(reached1 && reached2)) {
+    for (int i = 0; i < 8; i++) {
+      float stepMul = (i < 2) ? 1.0 : (i < 4) ? 1.5 : (i < 6) ? 2.5 : 4.0;
+      if (!reached1) {
+        uv1 -= offset * stepMul;
+        lumaEnd1 = edgeLuma(texture(tSource, uv1).rgb) - lumaLocalAvg;
+        reached1 = abs(lumaEnd1) >= gradScaled;
+      }
+      if (!reached2) {
+        uv2 += offset * stepMul;
+        lumaEnd2 = edgeLuma(texture(tSource, uv2).rgb) - lumaLocalAvg;
+        reached2 = abs(lumaEnd2) >= gradScaled;
+      }
+      if (reached1 && reached2) break;
+    }
+  }
+
+  float dist1 = isHorz ? (vUv.x - uv1.x) : (vUv.y - uv1.y);
+  float dist2 = isHorz ? (uv2.x - vUv.x) : (uv2.y - vUv.y);
+  bool isDir1 = dist1 < dist2;
+  float distFinal = min(dist1, dist2);
+  float edgeThickness = max(dist1 + dist2, 1e-5);
+  bool isLumaCenterSmaller = lumaM < lumaLocalAvg;
+  bool correctVariation = ((isDir1 ? lumaEnd1 : lumaEnd2) < 0.0) != isLumaCenterSmaller;
+  float pixelOffset = correctVariation ? (-distFinal / edgeThickness + 0.5) : 0.0;
+  float finalOffset = max(pixelOffset, blendL);
+
+  float t = clamp(finalOffset, 0.0, 0.5);
+  vec2 neighborUv = vUv + (isHorz ? vec2(0.0, stepLength) : vec2(stepLength, 0.0));
+  vec4 cNeighbor = texture(tSource, neighborUv);
+  float lumM = dot(max(cM.rgb, 0.0), vec3(0.2126, 0.7152, 0.0722));
+  float lumN = dot(max(cNeighbor.rgb, 0.0), vec3(0.2126, 0.7152, 0.0722));
+  float wM = (1.0 - t) / (1.0 + lumM);
+  float wN = t / (1.0 + lumN);
+  vec3 aaRgb = (cM.rgb * wM + cNeighbor.rgb * wN) / max(wM + wN, 1e-5);
+  float aaAlpha = mix(cM.a, cNeighbor.a, t);
+  gl_FragColor = vec4(aaRgb, aaAlpha);
+}
+`;
+
 const FINAL_FRAG = /* glsl */ `
 precision highp float;
 ${IGN_GLSL}
 
 uniform sampler2D tScene;
 uniform sampler2D tNebula;
+uniform sampler2D tDepth;
 uniform sampler2D tShafts;
 uniform sampler2D tBloom;
+uniform vec2 uNebulaTexel;
+uniform float uCamNear;
+uniform float uCamFar;
 uniform vec4 uBHScreen; // (uv.x, uv.y, apparentRadiusUv, strength)
 uniform vec2 uSunUv;
 uniform vec3 uStarColor;
@@ -195,6 +341,39 @@ varying vec2 vUv;
 
 vec3 acesTonemap(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+float linearViewZFinal(float d, float nearP, float farP) {
+  float ndc = d * 2.0 - 1.0;
+  return (2.0 * nearP * farP) / max(farP + nearP - ndc * (farP - nearP), 1e-4);
+}
+
+vec4 sampleNebulaBilateral(vec2 uv) {
+  float dFull = textureLod(tDepth, uv, 0.0).r;
+  float zFull = dFull >= 0.99995 ? uCamFar : linearViewZFinal(dFull, uCamNear, uCamFar);
+  float sigmaZ = max(12.0, zFull * 0.14);
+  vec2 h = uNebulaTexel * 0.5;
+  vec2 uv0 = clamp(uv + vec2(-h.x, -h.y), vec2(0.001), vec2(0.999));
+  vec2 uv1 = clamp(uv + vec2( h.x, -h.y), vec2(0.001), vec2(0.999));
+  vec2 uv2 = clamp(uv + vec2(-h.x,  h.y), vec2(0.001), vec2(0.999));
+  vec2 uv3 = clamp(uv + vec2( h.x,  h.y), vec2(0.001), vec2(0.999));
+  float d0 = textureLod(tDepth, uv0, 0.0).r;
+  float d1 = textureLod(tDepth, uv1, 0.0).r;
+  float d2 = textureLod(tDepth, uv2, 0.0).r;
+  float d3 = textureLod(tDepth, uv3, 0.0).r;
+  float z0 = d0 >= 0.99995 ? uCamFar : linearViewZFinal(d0, uCamNear, uCamFar);
+  float z1 = d1 >= 0.99995 ? uCamFar : linearViewZFinal(d1, uCamNear, uCamFar);
+  float z2 = d2 >= 0.99995 ? uCamFar : linearViewZFinal(d2, uCamNear, uCamFar);
+  float z3 = d3 >= 0.99995 ? uCamFar : linearViewZFinal(d3, uCamNear, uCamFar);
+  float w0 = exp(-abs(z0 - zFull) / sigmaZ) + 1e-4;
+  float w1 = exp(-abs(z1 - zFull) / sigmaZ) + 1e-4;
+  float w2 = exp(-abs(z2 - zFull) / sigmaZ) + 1e-4;
+  float w3 = exp(-abs(z3 - zFull) / sigmaZ) + 1e-4;
+  vec4 acc = textureLod(tNebula, uv0, 0.0) * w0
+           + textureLod(tNebula, uv1, 0.0) * w1
+           + textureLod(tNebula, uv2, 0.0) * w2
+           + textureLod(tNebula, uv3, 0.0) * w3;
+  return acc / (w0 + w1 + w2 + w3);
 }
 
 void main() {
@@ -227,13 +406,14 @@ void main() {
     }
   }
 
-  // Composite 1/2-res 3D volumetric close nebula (premultiplied scattered light + absorption alpha) at unlensed vUv.
+  // Composite 1/2-res 3D volumetric close nebula via bilateral depth-guided upsample (zero blocky edge stepping on track).
   if (uHasNebula > 0.5) {
-    vec4 neb = texture(tNebula, vUv);
+    vec4 neb = sampleNebulaBilateral(vUv);
     col = col * clamp(1.0 - neb.a, 0.0, 1.0) + neb.rgb;
   }
 
-  col += texture(tShafts, bgUv).rgb * uShaftStrength;
+  float foregroundMask = mix(0.10, 1.0, 1.0 - clamp(baseScene.a, 0.0, 1.0));
+  col += texture(tShafts, bgUv).rgb * uShaftStrength * foregroundMask;
   col += texture(tBloom, vUv).rgb * uBloomStrength;
 
   // Subtle horizontal anamorphic solar flare in calm/canyon passages (Refs 3 & 6), occluded if star center is blocked.
@@ -255,9 +435,9 @@ void main() {
   vec2 v = vUv - 0.5;
   col *= 1.0 - 0.30 * smoothstep(0.24, 0.92, dot(v, v) * 2.0);
 
-  // Display gamma + stateless IGN dither eliminating dark-space gradient banding.
+  // Display gamma + final IGN 8-bit debanding dither directly to screen.
   col = pow(col, vec3(1.0 / 2.2));
-  col += (ign(gl_FragCoord.xy) - 0.5) / 255.0;
+  col = clamp(col + (ign(gl_FragCoord.xy) - 0.5) / 255.0, 0.0, 1.0);
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -281,12 +461,14 @@ export class SolarPost implements SolarPostAdapter {
 
   private type: THREE.TextureDataType = THREE.HalfFloatType;
   private sceneTarget: THREE.WebGLRenderTarget | null = null;
+  private readonly aaSceneTarget: THREE.WebGLRenderTarget;
   private readonly nebulaTarget: THREE.WebGLRenderTarget;
   private readonly nebulaBlurTarget: THREE.WebGLRenderTarget;
   private readonly shaftTarget: THREE.WebGLRenderTarget;
   private readonly down: THREE.WebGLRenderTarget[] = [];
   private readonly up: THREE.WebGLRenderTarget[] = [];
 
+  private readonly sceneAaMat: THREE.ShaderMaterial;
   private readonly nebulaBlurMat: THREE.ShaderMaterial;
   private readonly shaftMat: THREE.ShaderMaterial;
   private readonly downMat: THREE.ShaderMaterial;
@@ -309,6 +491,7 @@ export class SolarPost implements SolarPostAdapter {
     this.quad.frustumCulled = false;
     this.quadScene.add(this.quad);
 
+    this.aaSceneTarget = makeTarget(this.type);
     this.nebulaTarget = makeTarget(this.type);
     this.nebulaBlurTarget = makeTarget(this.type);
     this.shaftTarget = makeTarget(this.type);
@@ -326,9 +509,18 @@ export class SolarPost implements SolarPostAdapter {
         depthWrite: false,
       });
 
+    this.sceneAaMat = pass(SCENE_AA_FRAG, {
+      tSource: { value: null },
+      uTexel: { value: new THREE.Vector2(1, 1) },
+      uExposure: { value: 1.04 },
+    });
+
     this.nebulaBlurMat = pass(NEBULA_BLUR_FRAG, {
       tSource: { value: this.nebulaTarget.texture },
+      tDepth: { value: null },
       uTexel: { value: new THREE.Vector2() },
+      uCamNear: { value: 0.5 },
+      uCamFar: { value: 2800 },
     });
 
     this.shaftMat = pass(SHAFT_FRAG, {
@@ -357,10 +549,14 @@ export class SolarPost implements SolarPostAdapter {
     });
 
     this.finalMat = pass(FINAL_FRAG, {
-      tScene: { value: null },
+      tScene: { value: this.aaSceneTarget.texture },
       tNebula: { value: this.nebulaBlurTarget.texture },
+      tDepth: { value: null },
       tShafts: { value: this.shaftTarget.texture },
       tBloom: { value: this.up[0]!.texture },
+      uNebulaTexel: { value: new THREE.Vector2(1 / 640, 1 / 360) },
+      uCamNear: { value: 0.5 },
+      uCamFar: { value: 2800 },
       uBHScreen: { value: new THREE.Vector4(0.5, 0.5, 0, 0) },
       uSunUv: { value: new THREE.Vector2(0.5, 0.5) },
       uStarColor: { value: new THREE.Color(1, 1, 1) },
@@ -389,16 +585,17 @@ export class SolarPost implements SolarPostAdapter {
       if (!ext.has('EXT_color_buffer_float') && !ext.has('EXT_color_buffer_half_float')) {
         this.type = THREE.UnsignedByteType;
         this.isLowPrecisionFallback = true;
-        for (const rt of [this.nebulaTarget, this.nebulaBlurTarget, this.shaftTarget, ...this.down, ...this.up]) {
+        for (const rt of [this.aaSceneTarget, this.nebulaTarget, this.nebulaBlurTarget, this.shaftTarget, ...this.down, ...this.up]) {
           rt.texture.type = this.type;
         }
+        this.sceneAaMat.uniforms.uExposure!.value = 1.18;
         this.finalMat.uniforms.uExposure!.value = 1.18;
         this.finalMat.uniforms.uBloomStrength!.value = 0.22;
       }
-      // Adaptive MSAA: 4x on standard-DPR desktop; 0x on high-DPR mobile to keep 60 FPS smooth.
-      // Attach DepthTexture (UnsignedIntType -> DEPTH_COMPONENT24 matching MSAA depth renderbuffer) with
-      // resolveDepthBuffer + storeMultisampledDepthBuffer for WebGL2 MSAA depth resolve in Three.js 0.187.0.
-      const samples = renderer.getPixelRatio() <= 1.25 ? 4 : 0;
+      // Pixel-budgeted adaptive WebGL2 MSAA: 4x up to 2.8M pixels (1080p & 150% desktop HiDPI), 2x above.
+      const maxSamples = Math.max(0, renderer.capabilities.maxSamples ?? 0);
+      const desiredSamples = w * h <= 2_800_000 ? 4 : 2;
+      const samples = maxSamples >= 2 ? Math.min(maxSamples, desiredSamples) : 0;
       const depthTexture = new THREE.DepthTexture(w, h, THREE.UnsignedIntType);
       depthTexture.format = THREE.DepthFormat;
       depthTexture.minFilter = THREE.NearestFilter;
@@ -413,11 +610,13 @@ export class SolarPost implements SolarPostAdapter {
     }
 
     this.sceneTarget.setSize(w, h);
+    this.aaSceneTarget.setSize(w, h);
     const nebW = Math.max(1, Math.ceil(w / 2));
     const nebH = Math.max(1, Math.ceil(h / 2));
     this.nebulaTarget.setSize(nebW, nebH);
     this.nebulaBlurTarget.setSize(nebW, nebH);
     this.shaftTarget.setSize(Math.max(1, Math.ceil(w / 4)), Math.max(1, Math.ceil(h / 4)));
+    (this.sceneAaMat.uniforms.uTexel!.value as THREE.Vector2).set(1 / w, 1 / h);
     for (let i = 0; i < BLOOM_LEVELS; i++) {
       const div = 2 ** (i + 1);
       const bw = Math.max(1, Math.ceil(w / div));
@@ -425,8 +624,12 @@ export class SolarPost implements SolarPostAdapter {
       this.down[i]!.setSize(bw, bh);
       this.up[i]!.setSize(bw, bh);
     }
-    this.shaftMat.uniforms.tScene!.value = this.sceneTarget.texture;
-    this.finalMat.uniforms.tScene!.value = this.sceneTarget.texture;
+    this.sceneAaMat.uniforms.tSource!.value = this.sceneTarget.texture;
+    this.shaftMat.uniforms.tScene!.value = this.aaSceneTarget.texture;
+    this.finalMat.uniforms.tScene!.value = this.aaSceneTarget.texture;
+    this.nebulaBlurMat.uniforms.tDepth!.value = this.sceneTarget.depthTexture;
+    this.finalMat.uniforms.tDepth!.value = this.sceneTarget.depthTexture;
+    (this.finalMat.uniforms.uNebulaTexel!.value as THREE.Vector2).set(1 / nebW, 1 / nebH);
   }
 
   private drawPass(
@@ -463,7 +666,10 @@ export class SolarPost implements SolarPostAdapter {
     renderer.render(worldScene, camera);
     renderer.autoClear = prevAutoClear;
 
-    // Stage 2: 1/2-res Volumetric 3D Pass (G8b close nebula & G6 volumetric comet) reading resolved DepthTexture.
+    // Stage 1c: Pre-Bloom Perceptual Edge-AA (FXAA 3.11 + Karis HDR blend into aaSceneTarget).
+    this.drawPass(renderer, this.sceneAaMat, this.aaSceneTarget);
+
+    // Stage 2: 1/2-res Volumetric 3D Pass (G8b close nebula) reading resolved DepthTexture.
     if (frame.nebulaScene && frame.volumetricMaterials.length > 0) {
       const invResX = 1 / Math.max(1, this.nebulaTarget.width);
       const invResY = 1 / Math.max(1, this.nebulaTarget.height);
@@ -486,7 +692,10 @@ export class SolarPost implements SolarPostAdapter {
       renderer.setClearColor(0x000000, 0.0);
       renderer.render(frame.nebulaScene, camera);
       renderer.setClearColor(this.savedClearColor, savedClearAlpha);
-      // Stage 2b: 1/2-res 3x3 Gaussian denoise smoothing IGN raymarch jitter before final composite.
+      // Stage 2b: 1/2-res bilateral depth-aware 3x3 denoise smoothing IGN raymarch jitter before final composite.
+      this.nebulaBlurMat.uniforms.tDepth!.value = this.sceneTarget!.depthTexture;
+      this.nebulaBlurMat.uniforms.uCamNear!.value = camera.near;
+      this.nebulaBlurMat.uniforms.uCamFar!.value = camera.far;
       (this.nebulaBlurMat.uniforms.uTexel!.value as THREE.Vector2).set(invResX, invResY);
       this.drawPass(renderer, this.nebulaBlurMat, this.nebulaBlurTarget);
       this.finalMat.uniforms.uHasNebula!.value = 1.0;
@@ -528,7 +737,7 @@ export class SolarPost implements SolarPostAdapter {
     // Stage 4: 4-Level Selective Dual-Stage Bloom (1/2 -> 1/4 -> 1/8 -> 1/16 -> 1/8 -> 1/4 -> 1/2).
     const du = this.downMat.uniforms;
     const uu = this.upMat.uniforms;
-    let src: THREE.WebGLRenderTarget = this.sceneTarget!;
+    let src: THREE.WebGLRenderTarget = this.aaSceneTarget;
     for (let i = 0; i < BLOOM_LEVELS; i++) {
       du.tSource!.value = src.texture;
       (du.uTexel!.value as THREE.Vector2).set(1 / Math.max(1, src.width), 1 / Math.max(1, src.height));
@@ -545,8 +754,11 @@ export class SolarPost implements SolarPostAdapter {
       acc = this.up[i]!;
     }
 
-    // Stage 5: Final Composite (Foreground-Masked Kerr Lens + 3D Close Nebula + Occluded Shafts + Bloom + Flare + ACES + IGN).
+    // Stage 5: Final Composite (Foreground-Masked Kerr Lens + Bilateral 3D Close Nebula + Full-Res Masked Shafts + Bloom + Flare + ACES + IGN).
     const fu = this.finalMat.uniforms;
+    fu.tDepth!.value = this.sceneTarget!.depthTexture;
+    fu.uCamNear!.value = camera.near;
+    fu.uCamFar!.value = camera.far;
     (fu.uBHScreen!.value as THREE.Vector4).copy(frame.bhScreen);
     (fu.uSunUv!.value as THREE.Vector2).set(sunUvX, sunUvY);
     (fu.uStarColor!.value as THREE.Color).copy(frame.starColor);
@@ -560,11 +772,13 @@ export class SolarPost implements SolarPostAdapter {
   dispose(): void {
     this.sceneTarget?.depthTexture?.dispose();
     this.sceneTarget?.dispose();
+    this.aaSceneTarget.dispose();
     this.nebulaTarget.dispose();
     this.nebulaBlurTarget.dispose();
     this.shaftTarget.dispose();
     for (const rt of this.down) rt.dispose();
     for (const rt of this.up) rt.dispose();
+    this.sceneAaMat.dispose();
     this.nebulaBlurMat.dispose();
     this.shaftMat.dispose();
     this.downMat.dispose();

@@ -17,8 +17,8 @@ export const SOLAR_LOOM_BEATS = {
   meanS: 0.4,
   /** Minimum raw onset standard deviation required to consider a track rhythmic (filters smooth ambient pads). */
   minRawStd: 0.015,
-  /** Dynamic-programming tempo-period adherence weight. */
-  tightness: 100,
+  /** Dynamic-programming tempo-period adherence weight (v11: tightened 100 -> 180 for steady rhythmic lock). */
+  tightness: 180,
   /** Leading/trailing beat trim threshold as fraction of beat RMS onset. */
   trim: 0.5,
   /** Minimum normalized autocorrelation confidence required to lock onto discrete beats. */
@@ -301,8 +301,15 @@ export function detectSolarLoomBassBeats(timeline: Timeline): SolarLoomBeatGrid 
   for (let i = 1; i < n; i++) {
     raw[i] = Math.max(0, bass[i]! - bass[i - 1]!);
   }
+  // Symmetric 3-frame smoothing [0.25, 0.5, 0.25] stabilizes kick/bass onset centers without introducing phase lag.
+  const smoothed = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const prev = i > 0 ? raw[i - 1]! : raw[i]!;
+    const next = i + 1 < n ? raw[i + 1]! : raw[i]!;
+    smoothed[i] = 0.25 * prev + 0.5 * raw[i]! + 0.25 * next;
+  }
 
-  const bassGrid = runAutocorrDpTracker(timeline, raw, 0.008);
+  const bassGrid = runAutocorrDpTracker(timeline, smoothed, 0.008);
   const resolved =
     bassGrid.confidence >= SOLAR_LOOM_BEATS.minConfidence && bassGrid.beats.length > 0
       ? bassGrid

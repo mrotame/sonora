@@ -1,6 +1,6 @@
-// The Solar Loom v10: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
-// Defines scenario metadata (id: 'solar-loom', version: 10, stableSongSeed: true), streaming configuration,
-// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v10 segment builders.
+// The Solar Loom v13: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
+// Defines scenario metadata (id: 'solar-loom', version: 13, stableSongSeed: true), streaming configuration,
+// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v13 segment builders.
 import type { Features } from '../../audio/intelligence/timeline.ts';
 import type { Seed } from '../../world/identity/seed.ts';
 import { sigmoidResponse } from '../dynamics.ts';
@@ -34,9 +34,6 @@ export interface SolarLoomParams {
   // G5 — Relativistic Double-Arch Black Hole (accretion spiral energy)
   readonly blackHoleDiskEnergy: number;
 
-  // G6 — Monumental Filamentous Ionic Comet (plasma tail ionization brightness)
-  readonly cometTailGlow: number;
-
   // G7 — Unified World-Space Stardust, Cool Faceted Crystals & Physical Motion-Blur Streaks (crystalline Fresnel sparkle)
   readonly dustSparkle: number;
 
@@ -48,7 +45,7 @@ const DEFAULT_SEED: Seed = [0, 0, 0, 0];
 
 export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = {
   id: 'solar-loom',
-  version: 10,
+  version: 13,
   stableSongSeed: true,
   config: {
     segmentLength: 120,
@@ -92,9 +89,6 @@ export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = 
 
       // G5: bass -> relativistic accretion turbulence energy
       blackHoleDiskEnergy: bassDiskSig,
-
-      // G6: mid -> ionic plasma tail ionization glow
-      cometTailGlow: midSig,
 
       // G7: high -> crystalline Fresnel sparkle
       dustSparkle: 0.12 + 0.88 * highSig,

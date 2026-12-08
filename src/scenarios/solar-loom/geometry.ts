@@ -4,19 +4,20 @@
 //   G2b — Spaced curved edge brackets & eye-cleared volumetric track collar rings (collars in ZONE_RINGS only)
 //   G3  — Spaced monumental portals of 3–5 heavy mega-rings (anchored strictly inside ZONE_RINGS)
 //   G3b — Abundant (>= 10 per ring stretch) floating off-track beat-synced obsidian torus rings (ZONE_RINGS only)
-//   G3c — Towering vertical dark megastructure conduits & monolith spires (>= 135 m periphery in ZONE_ASTEROIDS)
 //   G8b — 3D volumetric raymarched close-nebula cloud ellipsoids flanking & veiling the corridor
 //   G4a — High-density thermally-varied craggy asteroids (1.8..32 m, >= 10 m clear, strictly in ZONE_ASTEROIDS)
 //   G4b — Contrasting sparkling faceted quartz/ice shards
 // Zero Three.js or DOM imports; global-slot deterministic seeding guarantees bit-exact near <-> far parity.
 import type { SegmentInput, TrackPath } from '../types.ts';
-import type { Timeline } from '../../audio/intelligence/timeline.ts';
 import { smoothstep } from '../dynamics.ts';
 import { deriveSeed, rand, type Seed } from '../../world/identity/seed.ts';
 import { SOLAR_LOOM_BEATS } from './beats.ts';
 import {
   analyzeSolarLoom,
+  BH_ASTEROID_CLEARANCE_DEG,
+  BH_PEAK_CLEARANCE_WINDOW_S,
   CLIMAX_FOCUS,
+  computeBlackHoleFlyby,
   CORRIDOR_ZONE,
   sampleClimaxFocus,
   sampleCorridorZone,
@@ -28,7 +29,7 @@ import { createSolarLoomPath, starDirectionAt } from './path.ts';
 export const SOLAR_LOOM_EYE_HEIGHT = 2.0;
 export const RIBBON_SAMPLES = 48;
 export const FAR_SEGMENT_LENGTH = 360;
-export const FAR_RIBBON_SAMPLES = 18;
+export const FAR_RIBBON_SAMPLES = 48;
 export const FAR_ASTEROID_MIN_DIAMETER = 7.5;
 export const PORTAL_PERIOD = 310;
 export const PORTAL_RING_SPACING = 28;
@@ -38,19 +39,14 @@ export const MEGA_RING_INNER_RADIUS = 10.5;
 export const MEGA_RING_OUTER_RADIUS = 11.85;
 export const MEGA_RING_HALF_DEPTH = 0.80;
 export const TUNNEL_REF_ASPECT = 16 / 9;
-export const TUNNEL_EXIT_LEAD_S = 0.095;
+export const TUNNEL_EXIT_LEAD_S = 0.0;
 export const TUNNEL_MIN_SPACING_M = 16.0;
-export const TUNNEL_MAX_SPACING_M = 52.0;
+export const TUNNEL_MAX_SPACING_M = 56.0;
 export const TUNNEL_FALLBACK_SPACING_M = 28.0;
 export const COLLAR_INNER_RADIUS = 6.5;
 export const ASTEROID_MAX_DIAMETER = 32.0;
 export const ASTEROID_MIN_SURFACE_CLEARANCE = 10.0;
 export const ASTEROID_SLOT_SPACING = 6.0;
-export const ASTEROID_OPEN_SPIRE_MIN_LAT_DIST = 180.0;
-export const ASTEROID_SPIRE_MIN_LAT_DIST = ASTEROID_OPEN_SPIRE_MIN_LAT_DIST;
-export const SPIRE_MIN_HEIGHT = 650.0;
-export const SPIRE_MAX_HEIGHT = 1200.0;
-export const SPIRE_STAR_CLEARANCE_DEG = 14.0;
 export const CRYSTAL_SLOT_SPACING = 13.0;
 export const CRYSTAL_HEAT_CUTOFF = 0.42;
 export const CRYSTAL_CLIMAX_CUTOFF = 0.42;
@@ -59,7 +55,6 @@ export const MIN_FLOATING_TORI_PER_RING_SPAN = 10;
 export const FLOATING_TORUS_PEAK_EXPANSION = 1.18;
 
 const HARDWARE_SPACING = 20;
-const SPIRE_SLOT_SPACING = 84;
 const PILLAR_SLOT_SPACING = 115;
 
 export interface TunnelRingPlacement {
@@ -104,6 +99,8 @@ export interface SolarLoomSegment {
   readonly ribbon: {
     /** Stride 8: [px, py, pz, nx, ny, nz, u, v] per vertex (~931 verts/segment). */
     readonly vertices: Float32Array;
+    /** Per-vertex baked unit forward spline tangent [tx, ty, tz] (eliminates noisy dFdx/dFdy tangent artifacts). */
+    readonly tangents: Float32Array;
     /** Per-vertex climax spine narrowing factor [0..1] (0 = full 8.3 m deck, 1 = sleek central spine). */
     readonly spineFactor: Float32Array;
     readonly indices: Uint16Array;
@@ -129,14 +126,6 @@ export interface SolarLoomSegment {
   readonly obsidianTori: {
     readonly matrices: Float32Array;
     /** Stride 2: [spinSpeed, seedPhase]. */
-    readonly meta: Float32Array;
-    readonly count: number;
-  };
-
-  /** G3c — Towering vertical dark megastructure conduits (style=0) & monolith spires (style=1). */
-  readonly spires: {
-    readonly matrices: Float32Array;
-    /** Stride 2: [style (0=conduit, 1=spire), seedPhase]. */
     readonly meta: Float32Array;
     readonly count: number;
   };
@@ -176,17 +165,12 @@ export interface SolarLoomFarSegment {
 
   readonly ribbon: {
     readonly vertices: Float32Array;
+    readonly tangents: Float32Array;
     readonly spineFactor: Float32Array;
     readonly indices: Uint16Array;
   };
 
   readonly megaRings: {
-    readonly matrices: Float32Array;
-    readonly meta: Float32Array;
-    readonly count: number;
-  };
-
-  readonly spires: {
     readonly matrices: Float32Array;
     readonly meta: Float32Array;
     readonly count: number;
@@ -284,12 +268,13 @@ function buildRibbonData(
   profileIndices: readonly number[],
   path: TrackPath,
   analysis: SolarLoomAnalysis,
-): { vertices: Float32Array; spineFactor: Float32Array; indices: Uint16Array } {
+): { vertices: Float32Array; tangents: Float32Array; spineFactor: Float32Array; indices: Uint16Array } {
   const endDistance = startDistance + length;
   const pCount = profileIndices.length;
   const ringsCount = samples + 1;
   const totalVerts = ringsCount * pCount;
   const vertices = new Float32Array(totalVerts * 8);
+  const tangents = new Float32Array(totalVerts * 3);
   const spineFactor = new Float32Array(totalVerts);
   const quadCount = samples * (pCount - 1);
   const indices = new Uint16Array(quadCount * 6);
@@ -303,6 +288,10 @@ function buildRibbonData(
     const widthScale = 1.0 - 0.34 * spine;
 
     const [rx, ry, rz] = rightAxis(pose.fx, pose.fy, pose.fz, pose.ux, pose.uy, pose.uz);
+    const fLen = Math.hypot(pose.fx, pose.fy, pose.fz) || 1;
+    const tfx = pose.fx / fLen;
+    const tfy = pose.fy / fLen;
+    const tfz = pose.fz / fLen;
     const vCoord = s / 8.0;
     const ringVertBase = j * pCount;
     for (let p = 0; p < pCount; p++) {
@@ -323,6 +312,11 @@ function buildRibbonData(
       vertices[o + 5] = nz / nl;
       vertices[o + 6] = uCoord;
       vertices[o + 7] = vCoord;
+
+      const to = vi * 3;
+      tangents[to] = tfx;
+      tangents[to + 1] = tfy;
+      tangents[to + 2] = tfz;
       spineFactor[vi] = spine;
     }
   }
@@ -345,11 +339,11 @@ function buildRibbonData(
     }
   }
 
-  return { vertices, spineFactor, indices };
+  return { vertices, tangents, spineFactor, indices };
 }
 
 const DEG_RAD = Math.PI / 180;
-const TUNNEL_RING_SAMPLE_ANGLES = 24;
+const TUNNEL_RING_SAMPLE_ANGLES = 36;
 const tunnelCache = new WeakMap<TrackPath, Map<string, readonly TunnelRingPlacement[]>>();
 
 function isRingVisibleInFrustumAt(
@@ -376,8 +370,9 @@ function isRingVisibleInFrustumAt(
   const nearPlane = 0.5;
 
   const profileSamples: readonly (readonly [number, number])[] = [
-    [MEGA_RING_INNER_RADIUS, -MEGA_RING_HALF_DEPTH],
-    [MEGA_RING_INNER_RADIUS, MEGA_RING_HALF_DEPTH],
+    [MEGA_RING_INNER_RADIUS, -0.46],
+    [MEGA_RING_INNER_RADIUS, 0.46],
+    [MEGA_RING_INNER_RADIUS + 0.22, 0.66],
     [MEGA_RING_OUTER_RADIUS, MEGA_RING_HALF_DEPTH],
   ];
 
@@ -427,7 +422,7 @@ export function ringExitTime(path: TrackPath, ringDistanceM: number): number {
   if (!isRingVisibleInFrustumAt(path, ringDistanceM, lo)) {
     return passT;
   }
-  for (let iter = 0; iter < 18; iter++) {
+  for (let iter = 0; iter < 22; iter++) {
     const mid = 0.5 * (lo + hi);
     if (isRingVisibleInFrustumAt(path, ringDistanceM, mid)) {
       lo = mid;
@@ -439,8 +434,9 @@ export function ringExitTime(path: TrackPath, ringDistanceM: number): number {
 }
 
 /**
- * Deterministic WeakMap-memoized continuous bass-beat tunnel disc placements across all ZONE_RINGS spans.
- * Guarantees <= 50 ms 3D frustum-exit beat alignment, >= 16.0 m spacing, and clean beatless fallback.
+ * Deterministic WeakMap-memoized continuous bass-beat tunnel disc placements across all ZONE_RINGS spans (v11 FR-004).
+ * Uses clean musical subdivision locking (1x / 2x / 4x beats + 0.5x half-beat gap fills), 0.0 s exit lead,
+ * monotonic 22-iter frustum-exit solving (<= 35 ms accuracy), >= 16.0 m clearance, and even ~28 m beatless fallback.
  */
 export function computeTunnelRingPlacements(
   analysis: SolarLoomAnalysis,
@@ -461,33 +457,37 @@ export function computeTunnelRingPlacements(
     analysis.bassBeats.beats.length > 0 &&
     analysis.bassBeats.confidence >= SOLAR_LOOM_BEATS.minConfidence;
   const beats = analysis.bassBeats.beats;
+  const beatPeriodS = analysis.bassBeats.periodS > 0 ? analysis.bassBeats.periodS : 0.5;
 
   const solveDistanceForExitTime = (
     targetExitS: number,
     dMin: number,
     dMax: number,
   ): number | null => {
+    if (dMax <= dMin + 1e-3) return null;
     const tAtMin = ringExitTime(path, dMin);
     const tAtMax = ringExitTime(path, dMax);
-    if (targetExitS < tAtMin - 0.045 || targetExitS > tAtMax + 0.045) {
+    if (targetExitS < tAtMin - 0.015 || targetExitS > tAtMax + 0.015) {
       return null;
     }
     const camD = path.distanceAt(Math.max(0, targetExitS));
-    let lo = Math.max(dMin, camD - 6.0);
-    let hi = Math.min(dMax, camD + 55.0);
+    let lo = Math.max(dMin, Math.min(dMax, camD - 2.0));
+    while (lo > dMin && isRingVisibleInFrustumAt(path, lo, targetExitS)) {
+      lo = Math.max(dMin, lo - 12.0);
+    }
     if (isRingVisibleInFrustumAt(path, lo, targetExitS)) {
-      lo = dMin;
-      if (isRingVisibleInFrustumAt(path, lo, targetExitS)) {
-        return dMin;
-      }
+      return Math.abs(tAtMin - targetExitS) <= 0.015 ? dMin : null;
+    }
+
+    let hi = Math.max(lo + 0.5, Math.min(dMax, camD + 16.0));
+    while (hi < dMax && !isRingVisibleInFrustumAt(path, hi, targetExitS)) {
+      hi = Math.min(dMax, hi + 18.0);
     }
     if (!isRingVisibleInFrustumAt(path, hi, targetExitS)) {
-      hi = dMax;
-      if (!isRingVisibleInFrustumAt(path, hi, targetExitS)) {
-        return dMax;
-      }
+      return Math.abs(tAtMax - targetExitS) <= 0.015 ? dMax : null;
     }
-    for (let iter = 0; iter < 20; iter++) {
+
+    for (let iter = 0; iter < 22; iter++) {
       const mid = 0.5 * (lo + hi);
       if (isRingVisibleInFrustumAt(path, mid, targetExitS)) {
         hi = mid;
@@ -526,26 +526,67 @@ export function computeTunnelRingPlacements(
     if (useBeats) {
       const tExitMin = ringExitTime(path, usableStart);
       const tExitMax = ringExitTime(path, usableEnd);
+
+      // Gather all candidate beats inside this Ring Stretch and measure single-beat physical spacing.
+      const spanBeatIdx: number[] = [];
+      const spanBeatDist: number[] = [];
       for (let bi = 0; bi < beats.length; bi++) {
-        const beatTimeS = beats[bi]!;
-        const targetExitS = beatTimeS + TUNNEL_EXIT_LEAD_S;
-        if (targetExitS < tExitMin - 0.04 || targetExitS > tExitMax + 0.04) continue;
+        const bt = beats[bi]!;
+        const targetExitS = bt + TUNNEL_EXIT_LEAD_S;
+        if (targetExitS < tExitMin - 0.015 || targetExitS > tExitMax + 0.015) continue;
+        spanBeatIdx.push(bi);
+        spanBeatDist.push(path.distanceAt(Math.max(0, targetExitS)));
+      }
 
-        const solvedD = solveDistanceForExitTime(targetExitS, usableStart, usableEnd);
-        if (solvedD === null) continue;
-        const passTimeS = path.timeAt(solvedD);
-        if (sampleCorridorZone(analysis, passTimeS) !== CORRIDOR_ZONE.rings) continue;
-
-        const prev = spanRings.length > 0 ? spanRings[spanRings.length - 1]! : null;
-        if (prev && solvedD - prev.distanceM < TUNNEL_MIN_SPACING_M) {
-          continue;
+      if (spanBeatIdx.length > 0) {
+        // Choose consistent musical subdivision stride (1x / 2x / 4x) per coherent speed window
+        // so slow stretches lock cleanly onto every 2nd (or 4th) beat instead of dropping beats irregularly.
+        const nCand = spanBeatIdx.length;
+        const beatStepM = new Float64Array(nCand);
+        for (let k = 0; k < nCand; k++) {
+          const prevD = k > 0 ? spanBeatDist[k]! - spanBeatDist[k - 1]! : nCand > 1 ? spanBeatDist[1]! - spanBeatDist[0]! : TUNNEL_FALLBACK_SPACING_M;
+          const nextD = k + 1 < nCand ? spanBeatDist[k + 1]! - spanBeatDist[k]! : prevD;
+          beatStepM[k] = Math.min(prevD, nextD);
         }
-        const exitTimeS = ringExitTime(path, solvedD);
-        spanRings.push({ distanceM: solvedD, passTimeS, exitTimeS, beatTimeS });
+
+        // Choose a single stable musical subdivision stride (1x / 2x / 4x) per Ring Stretch from its
+        // minimum single-beat spacing so no beat inside the stretch triggers an irregular skip.
+        const sortedSteps = Float64Array.from(beatStepM).sort();
+        const minStep = sortedSteps[Math.min(1, sortedSteps.length - 1)] ?? TUNNEL_FALLBACK_SPACING_M;
+        const baseStride: 1 | 2 | 4 =
+          minStep >= TUNNEL_MIN_SPACING_M + 1.5
+            ? 1
+            : minStep * 2 >= TUNNEL_MIN_SPACING_M + 1.5
+              ? 2
+              : 4;
+
+        const firstPhase2 = spanBeatIdx[0]! & 1;
+        const firstPhase4 = spanBeatIdx[0]! & 3;
+        for (let k = 0; k < nCand; k++) {
+          const bi = spanBeatIdx[k]!;
+          if (baseStride === 2 && (bi & 1) !== firstPhase2) continue;
+          if (baseStride === 4 && (bi & 3) !== firstPhase4) continue;
+
+          const beatTimeS = beats[bi]!;
+          const targetExitS = beatTimeS + TUNNEL_EXIT_LEAD_S;
+          const solvedD = solveDistanceForExitTime(targetExitS, usableStart, usableEnd);
+          if (solvedD === null) continue;
+          const passTimeS = path.timeAt(solvedD);
+          if (sampleCorridorZone(analysis, passTimeS) !== CORRIDOR_ZONE.rings) continue;
+
+          const prev = spanRings.length > 0 ? spanRings[spanRings.length - 1]! : null;
+          if (prev && solvedD - prev.distanceM < TUNNEL_MIN_SPACING_M) {
+            continue;
+          }
+          const exitTimeS = ringExitTime(path, solvedD);
+          if (Math.abs(exitTimeS - targetExitS) > 0.035) continue;
+          spanRings.push({ distanceM: solvedD, passTimeS, exitTimeS, beatTimeS });
+        }
       }
     }
 
-    // Fill any quiet/beatless stretches (> TUNNEL_MAX_SPACING_M) evenly around ~28 m while respecting >= 16.0 m clearance.
+    // Fill any quiet/beatless stretches (> TUNNEL_MAX_SPACING_M) evenly around ~28 m while respecting >= 16.0 m clearance;
+    // between two synced beats on fast slow-BPM spans, insert exact midpoint half-beat (0.5x) rings first.
     const filled: CandidateRing[] = [];
     const pushFillBetween = (startD: number, endD: number, inclusiveEnd: boolean) => {
       const spanGap = endD - startD;
@@ -566,6 +607,44 @@ export function computeTunnelRingPlacements(
           beatTimeS: null,
         });
       }
+    };
+
+    const fillBetweenBeats = (cur: CandidateRing, next: CandidateRing): void => {
+      const gapM = next.distanceM - cur.distanceM;
+      if (gapM <= TUNNEL_MAX_SPACING_M) return;
+      if (
+        cur.beatTimeS !== null &&
+        next.beatTimeS !== null &&
+        next.beatTimeS - cur.beatTimeS <= beatPeriodS * 2.35 &&
+        gapM >= TUNNEL_MIN_SPACING_M * 2.0
+      ) {
+        const midBeatT = 0.5 * (cur.beatTimeS + next.beatTimeS);
+        const solvedMid = solveDistanceForExitTime(
+          midBeatT + TUNNEL_EXIT_LEAD_S,
+          cur.distanceM + TUNNEL_MIN_SPACING_M,
+          next.distanceM - TUNNEL_MIN_SPACING_M,
+        );
+        if (
+          solvedMid !== null &&
+          solvedMid - cur.distanceM >= TUNNEL_MIN_SPACING_M &&
+          next.distanceM - solvedMid >= TUNNEL_MIN_SPACING_M
+        ) {
+          const passT = path.timeAt(solvedMid);
+          if (sampleCorridorZone(analysis, passT) === CORRIDOR_ZONE.rings) {
+            const exitT = ringExitTime(path, solvedMid);
+            if (Math.abs(exitT - (midBeatT + TUNNEL_EXIT_LEAD_S)) <= 0.035) {
+              filled.push({
+                distanceM: solvedMid,
+                passTimeS: passT,
+                exitTimeS: exitT,
+                beatTimeS: midBeatT,
+              });
+              return;
+            }
+          }
+        }
+      }
+      pushFillBetween(cur.distanceM, next.distanceM, false);
     };
 
     if (spanRings.length === 0) {
@@ -600,7 +679,7 @@ export function computeTunnelRingPlacements(
         filled.push(cur);
         const next = i + 1 < spanRings.length ? spanRings[i + 1]! : null;
         if (next && next.distanceM - cur.distanceM > TUNNEL_MAX_SPACING_M) {
-          pushFillBetween(cur.distanceM, next.distanceM, false);
+          fillBetweenBeats(cur, next);
         }
       }
       const lastBeat = spanRings[spanRings.length - 1]!;
@@ -891,145 +970,6 @@ export function computeFloatingToriPlacements(
   return placements;
 }
 
-function emitSpiresForRange(
-  startDistance: number,
-  endDistance: number,
-  worldSeed: Seed,
-  path: TrackPath,
-  analysis: SolarLoomAnalysis,
-  timeline: Timeline,
-): { matrices: Float32Array; meta: Float32Array; count: number } {
-  const spireMatrices: number[] = [];
-  const spireMeta: number[] = [];
-  if (analysis.isSilent) {
-    return { matrices: new Float32Array(0), meta: new Float32Array(0), count: 0 };
-  }
-
-  const spireSeed = deriveSeed(worldSeed, 'spires');
-  const firstS = Math.max(1, Math.ceil(startDistance / SPIRE_SLOT_SPACING));
-  const totalTrackDist = path.distanceAt(timeline.durationS);
-  const starDir = starDirectionAt(worldSeed);
-  const starHLen = Math.hypot(starDir[0], starDir[2]) || 1;
-  const starHx = starDir[0] / starHLen;
-  const starHz = starDir[2] / starHLen;
-  const starCosLimit = Math.cos(SPIRE_STAR_CLEARANCE_DEG * DEG_RAD);
-  const cometEv = analysis.macroEvents.find((e) => e.kind === 'ionic-comet') ?? null;
-
-  for (let slot = firstS; ; slot++) {
-    const ds = slot * SPIRE_SLOT_SPACING;
-    if (ds >= endDistance) break;
-    if (ds < startDistance) continue;
-    const ts = path.timeAt(ds);
-    if (ts < analysis.introPhysicalStartS || ts >= analysis.musicEndS - 4.0) continue;
-    // FR-004 (v10): Suppress megastructure conduits completely across the entire active Comet/Meteor window.
-    if (cometEv && ts >= cometEv.startS && ts <= cometEv.endS) continue;
-
-    const heat = sampleCurve(analysis.starHeat, analysis.rate, ts);
-    const canyon = sampleCurve(analysis.canyonWeight, analysis.rate, ts);
-    const climax = sampleCurve(analysis.climaxWeight, analysis.rate, ts);
-    const presence = Math.max(smoothstep(0.24, 0.50, heat) * 0.85, canyon * 0.90, climax * 0.75);
-    if (rand(spireSeed, slot * 13) > presence) continue;
-
-    const zone = sampleCorridorZone(analysis, ts);
-    const inAstZone = zone === CORRIDOR_ZONE.asteroids;
-    const inOpenZone = zone === CORRIDOR_ZONE.open;
-    // FR-004 (v10): Keep conduits very sparse and pushed to >= 180 m outer periphery in both Asteroid & non-comet Open zones.
-    if (inAstZone && rand(spireSeed, slot * 13 + 10) > 0.32) continue;
-    if (inOpenZone && rand(spireSeed, slot * 13 + 11) > 0.28) continue;
-
-    const pose = path.poseAt!(ts);
-    let hx = -pose.fz;
-    let hz = pose.fx;
-    const hLen = Math.hypot(hx, hz);
-    if (hLen > 1e-4) {
-      hx /= hLen;
-      hz /= hLen;
-    } else {
-      hx = 1;
-      hz = 0;
-    }
-
-    const style = rand(spireSeed, slot * 13 + 4) < 0.55 ? 0.0 : 1.0;
-    const radius = 5.5 + rand(spireSeed, slot * 13 + 5) * 8.5;
-    const height = SPIRE_MIN_HEIGHT + rand(spireSeed, slot * 13 + 6) * (SPIRE_MAX_HEIGHT - SPIRE_MIN_HEIGHT);
-    const latDist = inAstZone || inOpenZone
-      ? ASTEROID_OPEN_SPIRE_MIN_LAT_DIST + rand(spireSeed, slot * 13 + 2) * 55.0
-      : 60.0 + rand(spireSeed, slot * 13 + 2) * 100.0;
-    const vertShift = (rand(spireSeed, slot * 13 + 3) - 0.5) * 80.0;
-    const prefSide = rand(spireSeed, slot * 13 + 1) < 0.5 ? -1 : 1;
-
-    const spireFocus = sampleClimaxFocus(analysis, ts);
-    if (zone === CORRIDOR_ZONE.rings && latDist < 105.0) continue;
-    if (
-      !inAstZone &&
-      (spireFocus === CLIMAX_FOCUS.portalsSingularity || spireFocus === CLIMAX_FOCUS.asteroidBelt) &&
-      (latDist < 130.0 || rand(spireSeed, slot * 13 + 9) < 0.60)
-    ) {
-      continue;
-    }
-
-    const minClearance = 48.0 + radius;
-    let chosenSide = 0;
-    let wx = 0;
-    const wy = pose.y + vertShift;
-    let wz = 0;
-    const prevObsPose = path.poseAt!(path.timeAt(Math.max(0, ds - 100)));
-
-    for (const trySide of [prefSide, -prefSide]) {
-      const cx = pose.x + hx * (trySide * latDist);
-      const cz = pose.z + hz * (trySide * latDist);
-
-      // Enforce >= 14° horizontal angular clearance from the Living Star sightline at ds and max(0, ds - 100).
-      let clearOfStar = true;
-      for (const op of [pose, prevObsPose]) {
-        const sdx = cx - op.x;
-        const sdz = cz - op.z;
-        const sdLen = Math.hypot(sdx, sdz);
-        if (sdLen > 1e-3 && (sdx * starHx + sdz * starHz) / sdLen > starCosLimit) {
-          clearOfStar = false;
-          break;
-        }
-      }
-      if (!clearOfStar) continue;
-
-      let clear = true;
-      const scanStart = Math.max(0, ds - 220);
-      const scanEnd = Math.min(totalTrackDist, ds + 220);
-      for (let sd = scanStart; sd <= scanEnd; sd += 14) {
-        const sp = path.poseAt!(path.timeAt(sd));
-        if (Math.hypot(cx - sp.x, cz - sp.z) < minClearance) {
-          clear = false;
-          break;
-        }
-      }
-      if (clear) {
-        chosenSide = trySide;
-        wx = cx;
-        wz = cz;
-        break;
-      }
-    }
-    if (chosenSide === 0) continue;
-
-    const tilt = (rand(spireSeed, slot * 13 + 7) - 0.5) * 0.14;
-    const ct = Math.cos(tilt);
-    const st = Math.sin(tilt);
-    spireMatrices.push(
-      ct * radius, st * radius, 0, 0,
-      -st * height, ct * height, 0, 0,
-      0, 0, radius, 0,
-      wx, wy, wz, 1,
-    );
-    spireMeta.push(style, rand(spireSeed, slot * 13 + 8));
-  }
-
-  return {
-    matrices: new Float32Array(spireMatrices),
-    meta: new Float32Array(spireMeta),
-    count: spireMatrices.length / 16,
-  };
-}
-
 function emitAsteroidsForRange(
   startDistance: number,
   endDistance: number,
@@ -1052,6 +992,27 @@ function emitAsteroidsForRange(
 
   const astSeed = deriveSeed(worldSeed, 'asteroids');
   const asteroidEvent = analysis.macroEvents.find((e) => e.kind === 'asteroid-belt');
+  const bhEvent = analysis.macroEvents.find((e) => e.kind === 'kerr-black-hole');
+  const bhFlyby = bhEvent ? computeBlackHoleFlyby(path, bhEvent, starDirectionAt(worldSeed), worldSeed) : null;
+  const bhCheckLoS = bhEvent ? Math.max(0, bhEvent.anchorTimeS - BH_PEAK_CLEARANCE_WINDOW_S) : 1;
+  const bhCheckHiS = bhEvent ? bhEvent.anchorTimeS + BH_PEAK_CLEARANCE_WINDOW_S : -1;
+  const bhClearCos = Math.cos((BH_ASTEROID_CLEARANCE_DEG + 0.5) * (Math.PI / 180));
+  const bhObsPoses: { ex: number; ey: number; ez: number; bdx: number; bdy: number; bdz: number; distBh: number; tObs: number }[] = [];
+  if (bhEvent && bhFlyby && path.poseAt) {
+    for (let tObs = bhCheckLoS; tObs <= bhCheckHiS + 1e-6; tObs += 2.0) {
+      const op = path.poseAt(tObs);
+      const ex = op.x + op.ux * SOLAR_LOOM_EYE_HEIGHT;
+      const ey = op.y + op.uy * SOLAR_LOOM_EYE_HEIGHT;
+      const ez = op.z + op.uz * SOLAR_LOOM_EYE_HEIGHT;
+      const bx = bhFlyby.wx - ex;
+      const by = bhFlyby.wy - ey;
+      const bz = bhFlyby.wz - ez;
+      const bLen = Math.hypot(bx, by, bz);
+      if (bLen > 1e-3) {
+        bhObsPoses.push({ ex, ey, ez, bdx: bx / bLen, bdy: by / bLen, bdz: bz / bLen, distBh: bLen, tObs });
+      }
+    }
+  }
   const firstSlot = Math.max(0, Math.ceil(startDistance / ASTEROID_SLOT_SPACING));
   const maxTrackDist = path.distanceAt(analysis.durationS);
 
@@ -1153,6 +1114,47 @@ function emitAsteroidsForRange(
         }
       }
 
+      // FR-010 (v11): Enforce >= 18.0° foreground asteroid clearance around the Black Hole across
+      // [bh.anchorTimeS - 6.0, bh.anchorTimeS + 6.0] with bit-exact near <-> far parity.
+      if (bhFlyby && bhObsPoses.length > 0 && ts >= bhCheckLoS - 1.0 && ts <= bhCheckHiS + 18.0) {
+        let blocksBh = false;
+        if (ts >= bhCheckLoS && ts <= bhCheckHiS) {
+          const ex = pose.x + pose.ux * SOLAR_LOOM_EYE_HEIGHT;
+          const ey = pose.y + pose.uy * SOLAR_LOOM_EYE_HEIGHT;
+          const ez = pose.z + pose.uz * SOLAR_LOOM_EYE_HEIGHT;
+          const bx = bhFlyby.wx - ex;
+          const by = bhFlyby.wy - ey;
+          const bz = bhFlyby.wz - ez;
+          const bLen = Math.hypot(bx, by, bz);
+          const ax = wx - ex;
+          const ay = wy - ey;
+          const az = wz - ez;
+          const aLen = Math.hypot(ax, ay, az);
+          if (bLen > 1e-3 && aLen > 1e-3 && aLen < bLen + radius) {
+            const cosA = (ax * bx + ay * by + az * bz) / (aLen * bLen);
+            if (cosA > bhClearCos) blocksBh = true;
+          }
+        }
+        if (!blocksBh) {
+          for (let bi = 0; bi < bhObsPoses.length; bi++) {
+            const obs = bhObsPoses[bi]!;
+            if (ts < obs.tObs - 0.5) continue;
+            const ax = wx - obs.ex;
+            const ay = wy - obs.ey;
+            const az = wz - obs.ez;
+            const aLen = Math.hypot(ax, ay, az);
+            if (aLen > 1e-3 && aLen < obs.distBh + radius) {
+              const cosA = (ax * obs.bdx + ay * obs.bdy + az * obs.bdz) / aLen;
+              if (cosA > bhClearCos) {
+                blocksBh = true;
+                break;
+              }
+            }
+          }
+        }
+        if (blocksBh) continue;
+      }
+
       pushRotatedScaleMatrix(astMatrices, rRotA, rRotB, sx, sy, sz, wx, wy, wz);
       const axLen = Math.hypot(rAx, rAy, rAz) || 1;
       astSpin.push(rAx / axLen, rAy / axLen, rAz / axLen, rSpd);
@@ -1180,7 +1182,6 @@ export function buildSolarLoomFarSegment(input: SegmentInput): SolarLoomFarSegme
   const portalSeed = deriveSeed(worldSeed, 'portal-phase');
 
   const megaRings = emitMegaRingsForRange(startDistance, endDistance, tunnelRings, portalSeed, path, analysis);
-  const spires = emitSpiresForRange(startDistance, endDistance, worldSeed, path, analysis, timeline);
   const asteroids = emitAsteroidsForRange(
     startDistance,
     endDistance,
@@ -1196,7 +1197,6 @@ export function buildSolarLoomFarSegment(input: SegmentInput): SolarLoomFarSegme
     length,
     ribbon,
     megaRings,
-    spires,
     asteroids,
   };
 }
@@ -1259,10 +1259,7 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
     }
   }
 
-  // 5. G3c — Towering Vertical Dark Megastructure Conduits & Monolith Spires (shared global-slot generator)
-  const spires = emitSpiresForRange(startDistance, endDistance, worldSeed, path, analysis, timeline);
-
-  // 6. G8b — 3D Volumetric Close-Nebula Cloud Ellipsoids
+  // 5. G8b — 3D Volumetric Close-Nebula Cloud Ellipsoids
   const pillarMatrices: number[] = [];
   const pillarMeta: number[] = [];
   if (!analysis.isSilent) {
@@ -1274,6 +1271,10 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
       if (ds >= endDistance) break;
       if (ds < startDistance) continue;
       const ts = path.timeAt(ds);
+      if (ts < analysis.introPhysicalStartS || ts >= analysis.musicEndS - 2.0) {
+        ord++;
+        continue;
+      }
       const cw = sampleCurve(analysis.canyonWeight, analysis.rate, ts);
       const pillarFocus = sampleClimaxFocus(analysis, ts);
       if (cw <= 0.25 || pillarFocus === CLIMAX_FOCUS.portalsSingularity || pillarFocus === CLIMAX_FOCUS.asteroidBelt) {
@@ -1288,15 +1289,15 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
         // 40% fewer near-track nebula clouds (60% retention), preserving exact cloud sizes & placement.
         if (rand(pillarSeed, h) > cw * 0.96 * 0.60) continue;
         const side = sideIdx === 0 ? -1 : 1;
-        const latDist = 58.0 + rand(pillarSeed, h + 1) * 104.0;
+        const rxScale = 60.0 + rand(pillarSeed, h + 3) * 32.0;
+        const ryScale = 86.0 + rand(pillarSeed, h + 4) * 74.0;
+        const rzScale = 64.0 + rand(pillarSeed, h + 9) * 56.0;
+        // FR-009 (v11): Enforce lateral track clearance latDist >= rxScale + 28.0 so volumetric clouds never slice across the glass deck.
+        const latDist = Math.max(58.0 + rand(pillarSeed, h + 1) * 104.0, rxScale + 28.0);
         const vertOff = (rand(pillarSeed, h + 2) - 0.5) * 96.0;
         const wx = pose.x + rx * (side * latDist) + pose.ux * vertOff;
         const wy = pose.y + ry * (side * latDist) + pose.uy * vertOff;
         const wz = pose.z + rz * (side * latDist) + pose.uz * vertOff;
-
-        const rxScale = 64.0 + rand(pillarSeed, h + 3) * 52.0;
-        const ryScale = 95.0 + rand(pillarSeed, h + 4) * 85.0;
-        const rzScale = 72.0 + rand(pillarSeed, h + 9) * 62.0;
 
         const yawOff = (rand(pillarSeed, h + 5) - 0.5) * 0.70;
         const cy = Math.cos(yawOff);
@@ -1387,9 +1388,11 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
         const wy = pose.y + (ry * cosT + pose.uy * sinT) * rCenter;
         const wz = pose.z + (rz * cosT + pose.uz * sinT) * rCenter;
 
-        const sx = radius * (0.45 + 0.35 * rand(crysSeed, hBase + 9));
-        const sy = radius * (0.75 + 0.25 * rand(crysSeed, hBase + 10));
-        const sz = radius * (0.45 + 0.35 * rand(crysSeed, hBase + 11));
+        // FR-009 (v11): Elongated prismatic crystal proportions (sy / sx in [3.4, 4.6]) strictly inside bounding radius.
+        const sy = radius * (0.84 + 0.14 * rand(crysSeed, hBase + 10));
+        const elong = 3.4 + 1.2 * rand(crysSeed, hBase + 9);
+        const sx = sy / elong;
+        const sz = sx * (0.88 + 0.24 * rand(crysSeed, hBase + 11));
         pushRotatedScaleMatrix(crysMatrices, rRotA, rRotB, sx, sy, sz, wx, wy, wz);
 
         const axLen = Math.hypot(rAx, rAy, rAz) || 1;
@@ -1416,7 +1419,6 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
       meta: new Float32Array(toriMeta),
       count: toriMatrices.length / 16,
     },
-    spires,
     canyonPillars: {
       matrices: new Float32Array(pillarMatrices),
       meta: new Float32Array(pillarMeta),

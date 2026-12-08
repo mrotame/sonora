@@ -441,6 +441,7 @@ function computeFovTable(
     );
     const dive = clamp(-pitch[i]! / (36 * DEG), 0, 1.15);
     const climb = clamp(pitch[i]! / (36 * DEG), 0, 1.0);
+    const uPace = sampleCurve(analysis.musicalPace, analysis.rate, t);
     const sec = sampleCurve(analysis.section, analysis.rate, t);
     const val = sampleCurve(analysis.valley, analysis.rate, t);
     const bui = sampleCurve(analysis.buildup, analysis.rate, t);
@@ -448,15 +449,16 @@ function computeFovTable(
     const eWave = clamp(shortEnergy[i]!, 0, 1);
     const uDive = clamp(dive - 0.30 * climb, -0.35, 1.0) * smoothstep(0.30, 0.55, sec);
 
-    const drive =
-      0.50 * uSpeed +
-      0.16 * uDive +
-      0.24 * sec +
+    const fovDrive =
+      0.62 * uPace +
+      0.14 * uSpeed +
+      0.14 * uDive +
+      0.10 * sec +
       0.08 * bui +
-      0.36 * climaxW +
-      0.10 * eWave -
-      0.29 * val;
-    const baseFov = fovCenter + fovHalfSpan * Math.tanh(2.05 * drive - 1.08);
+      0.34 * climaxW +
+      0.04 * eWave -
+      0.32 * val;
+    const baseFov = fovCenter + fovHalfSpan * Math.tanh(2.05 * fovDrive - 1.05);
     const calmU = analysis.isCalmEnding ? smoothstep(Math.max(0, musicEndS - 4.0), musicEndS, t) : 0;
     waveTarget[i] = lerp(baseFov, SOLAR_LOOM_FOV.neutral, calmU);
   }
@@ -504,10 +506,8 @@ export function createSolarLoomPath(timeline: Timeline, worldSeed: Seed): TrackP
     if (analysis.isSilent) {
       rawSpeed[i] = lerp(SOLAR_LOOM_SPEED.minMs, SOLAR_LOOM_SPEED.epilogueMs, epiU);
     } else {
-      const sec = sampleCurve(analysis.section, analysis.rate, t);
-      const val = sampleCurve(analysis.valley, analysis.rate, t);
-      const drive = clamp(sec - 0.25 * val, 0, 1);
-      let vMusic = Math.exp(lerp(lnMin, lnMax, drive));
+      const uPace = sampleCurve(analysis.musicalPace, analysis.rate, t);
+      let vMusic = Math.exp(lerp(lnMin, lnMax, uPace));
       if (analysis.isCalmEnding) {
         const calmU = smoothstep(Math.max(0, musicEndS - 4.0), musicEndS, t);
         vMusic = lerp(vMusic, SOLAR_LOOM_SPEED.minMs * 1.15, calmU * 0.5);
@@ -649,9 +649,8 @@ export function createSolarLoomPath(timeline: Timeline, worldSeed: Seed): TrackP
       let aTan: number;
       let bTan: number;
       if (inCorkscrew) {
-        // Inside 360° corkscrew rolls, target inside the inscribed circle (radius <= 0.84 * tanHalfV)
-        // so the star remains >= 50% visible across all 360° of camera roll without snap-back.
-        const cRad = Math.min(0.84, rFrac * 0.92);
+        // FR-008 (v11): Tighten corkscrew star orbit radius (cRad <= 0.46) to minimize deck occlusion during 360° rolls.
+        const cRad = Math.min(0.46, rFrac * 0.56);
         aTan = cosA * cRad * tanHalfV;
         bTan = sinA * cRad * tanHalfV;
       } else {
@@ -816,13 +815,14 @@ export function createSolarLoomPath(timeline: Timeline, worldSeed: Seed): TrackP
           const wrappedRollRad = Math.abs(rollArr[i]! - Math.round(rollArr[i]! / TWO_PI) * TWO_PI);
           const bankW = smoothstep(SOLAR_LOOM_STAR_BANK_ROLL_THRESH_DEG * DEG, 38.0 * DEG, wrappedRollRad);
           const nonCorkMinY = lerp(SOLAR_LOOM_STAR_MIN_NDC_Y, SOLAR_LOOM_STAR_BANK_MIN_NDC_Y, bankW);
-          const minAllowedY = lerp(nonCorkMinY, -SOLAR_LOOM_STAR_NDC_LIMIT, corkW);
-          const targetMinY = lerp(nonCorkMinY + (pass < 4 ? 0.03 : 0.045), -targetLimit, corkW);
+          const minAllowedY = lerp(nonCorkMinY, -0.52, corkW);
+          const targetMinY = lerp(nonCorkMinY + (pass < 4 ? 0.035 : 0.065), -0.46, corkW);
+          const guardBias = pass >= maxPasses - 3 ? 0.004 : 0.001;
           const violates =
             proj.dotForward <= 0 ||
             Math.abs(proj.ndcX) > SOLAR_LOOM_STAR_NDC_LIMIT ||
             proj.ndcY > SOLAR_LOOM_STAR_NDC_LIMIT ||
-            proj.ndcY < minAllowedY;
+            proj.ndcY < minAllowedY + guardBias;
           if (violates) {
             anyAdjusted = true;
             adjFlags[i] = 1;
@@ -899,7 +899,7 @@ export function createSolarLoomPath(timeline: Timeline, worldSeed: Seed): TrackP
 
     // Refresh FOV table once with final pitch(t), then re-verify exact >= 50% & above-deck star framing locally.
     fovTable = computeFovTable(analysis, timeline, speed, pitch, n, dt, musicEndS, lnMin, lnMax);
-    runLocalizedStarSafeguard(8);
+    runLocalizedStarSafeguard(14);
   } else {
     fovTable.fill(SOLAR_LOOM_FOV.neutral);
   }
