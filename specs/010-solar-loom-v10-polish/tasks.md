@@ -173,7 +173,7 @@ description: "Actionable, dependency-ordered task list for The Solar Loom v10 Ci
 
 **Purpose**: Synchronize official project documentation to `version: 10`, execute all mandatory repository quality gates, confirm strict scenario isolation, and record the manual `1080p` GPU verification gate.
 
-- [ ] T033 [P] Synchronize **The Solar Loom** product summary (`version: 10`, preserving `DECIDED` discipline) in `docs/PRODUCT_SPEC.md`
+- [X] T033 [P] Synchronize **The Solar Loom** product summary (`version: 10`, preserving `DECIDED` discipline) in `docs/PRODUCT_SPEC.md`
 - [ ] T034 [P] Synchronize **The Solar Loom** version and Section 9.2 technical summary (`version: 10`) in `docs/TECHNICAL_ARCHITECTURE.md`
 - [ ] T035 Run all mandatory automated verification gates (`npm run typecheck`, `npm test`, `npm run build`) and verify via `git status --short` that zero sibling scenarios (`Voxel Dreamscape`, `Synthwave Dimension`), shared modules, or `server/` files were modified
 - [ ] T036 Execute manual live `1080p @ 60 FPS` WebGL 2 GPU visual verification checklist per `specs/010-solar-loom-v10-polish/quickstart.md` (run `npm run server` + `npm run dev` in browser with real audio playback; leave unchecked if not executed in browser)
