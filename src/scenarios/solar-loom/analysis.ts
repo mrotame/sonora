@@ -3,14 +3,14 @@
 // stateless flux decay envelope, smooth climax and nebula-canyon envelopes, climax roll events,
 // deterministic top-2 macro-event selection, exclusive corridor zones, and spaced screen-aware galaxies.
 // Zero Three.js or DOM imports.
-import { SILENCE_LEVEL, type Timeline } from '../../audio/intelligence/timeline.ts';
+import { SILENCE_LEVEL, SPECTRUM_BAND_COUNT, type Timeline } from '../../audio/intelligence/timeline.ts';
 import {
   blur2,
   meanCenteredNormalize,
   quantile,
   selectClimaxSpans,
+  sigmoidResponse,
   smoothstep,
-  valleyAndBuildupCurves,
   type TimeSpan,
 } from '../dynamics.ts';
 import { deriveSeed, rand, type Seed } from '../../world/identity/seed.ts';
@@ -169,6 +169,12 @@ export interface SolarLoomAnalysis {
   readonly galaxySpinPhase: Float32Array;
   readonly climaxSpans: readonly TimeSpan[];
   readonly rollEvents: readonly RollEvent[];
+  /** Multi-band spectrum count (16) and causal attack/decay-smoothed 100 Hz envelope [frame * 16 + b]. */
+  readonly spectrumBands: number;
+  readonly spectrumEnvelope: Float32Array;
+  /** Smooth, silence-gated, ending-damped 100 Hz solar corona & prominence envelopes in [0, 1]. */
+  readonly starCoronaEnvelope: Float32Array;
+  readonly starProminenceEnvelope: Float32Array;
 }
 
 export const BH_PHYSICAL_SHADOW_R = 32.0;
@@ -195,6 +201,9 @@ export const CORKSCREW_BREATHER_MIN_S = 8.0;
 export const CORKSCREW_BREATHER_MAX_S = 12.0;
 export const STAR_HEAT_RISE_TAU_S = 0.95;
 export const STAR_HEAT_FALL_TAU_S = 1.65;
+export const SOLAR_LOOM_SPECTRUM_BANDS = SPECTRUM_BAND_COUNT;
+const SPECTRUM_ATTACK_TAU_S = 0.030;
+const SPECTRUM_DECAY_TAU_S = 0.210;
 /** Minimum angular foreground asteroid clearance (°) around the Black Hole during peak framing (FR-010 v11). */
 export const BH_ASTEROID_CLEARANCE_DEG = 18.0;
 /** Half-width (s) around bhEvent.anchorTimeS enforcing the uncluttered Black Hole asteroid pocket (FR-010 v11). */
@@ -1029,6 +1038,195 @@ export function sampleCurve(curve: Float32Array, rate: number, t: number): numbe
   return curve[i]! * (1 - f) + curve[j]! * f;
 }
 
+/** Stateless linear interpolation of the 16-band spectrum envelope at arbitrary track time t. */
+export function sampleSpectrumAt(
+  analysis: Pick<SolarLoomAnalysis, 'rate' | 'spectrumBands' | 'spectrumEnvelope'>,
+  timeS: number,
+  out: Float32Array,
+): Float32Array {
+  const bands = analysis.spectrumBands;
+  const env = analysis.spectrumEnvelope;
+  if (bands <= 0 || env.length === 0) {
+    out.fill(0);
+    return out;
+  }
+  const n = Math.floor(env.length / bands);
+  if (n <= 0) {
+    out.fill(0);
+    return out;
+  }
+  const pos = clamp(timeS * analysis.rate, 0, n - 1);
+  const i = Math.floor(pos);
+  const j = Math.min(i + 1, n - 1);
+  const f = pos - i;
+  const oneMinusF = 1 - f;
+  const iOff = i * bands;
+  const jOff = j * bands;
+  const count = Math.min(bands, out.length);
+  for (let b = 0; b < count; b++) {
+    out[b] = env[iOff + b]! * oneMinusF + env[jOff + b]! * f;
+  }
+  for (let b = count; b < out.length; b++) out[b] = 0;
+  return out;
+}
+
+function buildSpectrumEnvelope(
+  timeline: Timeline,
+  n: number,
+  rate: number,
+  musicEndS: number,
+  isSilent: boolean,
+): Float32Array {
+  const bands = SOLAR_LOOM_SPECTRUM_BANDS;
+  const out = new Float32Array(n * bands);
+  if (isSilent || n <= 0) return out;
+
+  const { energy, bass, mid, high, flux } = timeline.data.tracks;
+  const spec = timeline.data.spectrum;
+  const useDirectSpec = Boolean(spec && spec.bands === bands && spec.rate === rate && spec.data.length >= n * bands);
+  const useEvalSpec = Boolean(spec && !useDirectSpec && spec.bands > 0 && spec.data.length > 0);
+  const evalScratch = useEvalSpec ? new Float32Array(bands) : null;
+
+  // Fallback synthesis weights when TimelineData.spectrum is absent (synthetic test timelines).
+  const wBass = new Float64Array(bands);
+  const wMid = new Float64Array(bands);
+  const wHigh = new Float64Array(bands);
+  const wSum = new Float64Array(bands);
+  const uBand = new Float64Array(bands);
+  for (let b = 0; b < bands; b++) {
+    const u = b / Math.max(1, bands - 1);
+    uBand[b] = u;
+    const wb = Math.exp(-Math.pow(u / 0.28, 2));
+    const wm = Math.exp(-Math.pow((u - 0.50) / 0.26, 2));
+    const wh = Math.exp(-Math.pow((1 - u) / 0.28, 2));
+    wBass[b] = wb;
+    wMid[b] = wm;
+    wHigh[b] = wh;
+    wSum[b] = Math.max(1e-6, wb + wm + wh);
+  }
+
+  // Pass 1: Extract raw per-band values into `out` and per-frame spectral peaks for slow local-context normalization.
+  const rawPeak = new Float64Array(n);
+  let activeCount = 0;
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const e = energy[i]!;
+    const fOff = i * bands;
+    if (useEvalSpec && evalScratch) {
+      timeline.evaluateSpectrum(t, evalScratch);
+    }
+
+    let framePeak = 0;
+    for (let b = 0; b < bands; b++) {
+      let raw: number;
+      if (useDirectSpec) {
+        raw = spec!.data[fOff + b]!;
+      } else if (evalScratch) {
+        raw = evalScratch[b]!;
+      } else {
+        const baseMix = (wBass[b]! * bass[i]! + wMid[b]! * mid[i]! + wHigh[b]! * high[i]!) / wSum[b]!;
+        raw = baseMix * (0.72 + 0.28 * e) + 0.14 * flux[i]! * (0.3 + 0.7 * uBand[b]!);
+      }
+      const clamped = clamp(raw, 0, 1);
+      out[fOff + b] = clamped;
+      if (clamped > framePeak) framePeak = clamped;
+    }
+    rawPeak[i] = framePeak;
+    if (e > SILENCE_LEVEL) activeCount++;
+  }
+
+  const localCtx = blur2(rawPeak, 7.0, rate);
+  let globalRef = 0;
+  if (activeCount > 0) {
+    const activePeaks = new Float64Array(activeCount);
+    for (let i = 0, w = 0; i < n; i++) {
+      if (energy[i]! > SILENCE_LEVEL) activePeaks[w++] = rawPeak[i]!;
+    }
+    globalRef = quantile(activePeaks, 0.92);
+  }
+
+  // Pass 2: Bounded adaptive local-context gain + perceptual log compression + causal attack/decay ballistics.
+  const alphaAttack = 1 - Math.exp(-1 / (SPECTRUM_ATTACK_TAU_S * rate));
+  const alphaDecay = 1 - Math.exp(-1 / (SPECTRUM_DECAY_TAU_S * rate));
+  const env = new Float64Array(bands);
+  const endTaperLo = Math.max(0, musicEndS - 0.8);
+  const endTaperHi = musicEndS + 1.2;
+  const logDenom = Math.log1p(5.5);
+
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const e = energy[i]!;
+    const silenceGate = smoothstep(SILENCE_LEVEL * 0.6, SILENCE_LEVEL * 4.5, e);
+    const endTaper = 1 - smoothstep(endTaperLo, endTaperHi, t);
+    const gate = silenceGate * endTaper;
+    const contextGain = globalRef > 1e-6
+      ? clamp((0.52 * globalRef) / Math.max(localCtx[i]!, 0.08 * globalRef), 1.0, 1.65)
+      : 1.0;
+    const fOff = i * bands;
+
+    for (let b = 0; b < bands; b++) {
+      const boosted = clamp(out[fOff + b]! * contextGain, 0, 1);
+      const perceptual = Math.log1p(5.5 * boosted) / logDenom;
+      const target = perceptual * gate;
+      const alpha = target >= env[b]! ? alphaAttack : alphaDecay;
+      const next = env[b]! + (target - env[b]!) * alpha;
+      env[b] = next;
+      out[fOff + b] = clamp(next, 0, 1);
+    }
+  }
+  return out;
+}
+
+function buildSmoothSolarLoomArcs(
+  detail: Float64Array,
+  energy: ArrayLike<number>,
+  rate: number,
+  musicEndS: number,
+): { valley: Float32Array; buildup: Float32Array } {
+  const n = detail.length;
+  const valley = new Float32Array(n);
+  const buildup = new Float32Array(n);
+  if (n < 2 || rate <= 0) return { valley, buildup };
+
+  const context = blur2(detail, 7.0, rate);
+  const prefix = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i]! + detail[i]!;
+  const leadWin = Math.max(1, Math.round(0.6 * rate));
+  const trailWin = Math.max(1, Math.round(3.5 * rate));
+
+  const endLo = Math.max(0, musicEndS - 1.5);
+  const endHi = musicEndS + 1.0;
+  const rawValley = new Float64Array(n);
+  const rawBuildup = new Float64Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const e = energy[i] ?? 0;
+    const silenceGate = smoothstep(SILENCE_LEVEL * 0.6, SILENCE_LEVEL * 4.5, e);
+    const endTaper = 1 - smoothstep(endLo, endHi, i / rate);
+    const gate = silenceGate * endTaper;
+    if (gate <= 0) continue;
+
+    const d = detail[i]!;
+    const drop = context[i]! - d;
+    rawValley[i] = smoothstep(0.08, 0.28, drop) * smoothstep(0.65, 0.2, d) * gate;
+
+    const leadHi = Math.min(n - 1, i + leadWin);
+    const leadMean = (prefix[leadHi + 1]! - prefix[i]!) / (leadHi - i + 1);
+    const trailLo = Math.max(0, i - trailWin);
+    const trailMean = (prefix[i + 1]! - prefix[trailLo]!) / (i - trailLo + 1);
+    const rise = leadMean - trailMean;
+    rawBuildup[i] = smoothstep(0.08, 0.28, rise) * smoothstep(0.2, 0.65, d) * gate;
+  }
+
+  const smoothValley = blur2(rawValley, 0.25, rate);
+  const smoothBuildup = blur2(rawBuildup, 0.25, rate);
+  for (let i = 0; i < n; i++) {
+    valley[i] = clamp(smoothValley[i]!, 0, 1);
+    buildup[i] = clamp(smoothBuildup[i]!, 0, 1);
+  }
+  return { valley, buildup };
+}
+
 /** Stateless nearest-frame lookup into the deterministic climax hero-focus budget at track time t. */
 export function sampleClimaxFocus(analysis: SolarLoomAnalysis, timeS: number): ClimaxFocusCode {
   const curve = analysis.climaxFocus;
@@ -1127,6 +1325,10 @@ export function analyzeSolarLoom(
       galaxySpinPhase,
       climaxSpans: [],
       rollEvents: [],
+      spectrumBands: SOLAR_LOOM_SPECTRUM_BANDS,
+      spectrumEnvelope: new Float32Array(n * SOLAR_LOOM_SPECTRUM_BANDS),
+      starCoronaEnvelope: new Float32Array(n),
+      starProminenceEnvelope: new Float32Array(n),
     };
     if (!bySeed) {
       bySeed = new Map();
@@ -1165,11 +1367,11 @@ export function analyzeSolarLoom(
     1,
   );
 
-  // M1 (section), M2 (mood), M3 (valley), M4 (buildup).
+  // M1 (section), M2 (mood), M3 (valley), M4 (buildup) with smooth silence & ending gating.
   const sectionNorm64 = sectionNormResult.normalized;
   const moodBlurred = blur2(rawEnergy, 12.0, rate);
   const moodNorm64 = meanCenteredNormalize(moodBlurred, energy, SILENCE_LEVEL, { minSpread: 0.025 }).normalized;
-  const { valley, buildup } = valleyAndBuildupCurves(sectionNorm64, energy, SILENCE_LEVEL, rate);
+  const { valley, buildup } = buildSmoothSolarLoomArcs(sectionNorm64, energy, rate, musicEndS);
 
   // M13: Calm vs. intense ending (mean section in final 10 s before musicEndS < 0.42; scaled on <25 s tracks).
   const musicEndFrame = Math.min(n - 1, Math.max(0, Math.round(musicEndS * rate)));
@@ -1203,8 +1405,11 @@ export function analyzeSolarLoom(
   }
   const climaxBlurred = blur2(climaxMask, 1.2, rate);
   const climaxWeight = new Float32Array(n);
+  const climaxTaperLo = Math.max(0, musicEndS - 0.5);
+  const climaxTaperHi = musicEndS + 1.5;
   for (let i = 0; i < n; i++) {
-    climaxWeight[i] = i >= musicEndFrame ? 0 : clamp(climaxBlurred[i]!, 0, 1);
+    const endTaper = 1 - smoothstep(climaxTaperLo, climaxTaperHi, i / rate);
+    climaxWeight[i] = clamp(climaxBlurred[i]! * endTaper, 0, 1);
   }
 
   // Detect scenario-isolated beat grids ahead of roll scheduling so corkscrew bursts & breathers align to phrasing.
@@ -1418,11 +1623,12 @@ export function analyzeSolarLoom(
   for (let i = 0; i < n; i++) {
     starHeat[i] = clamp(smoothedHeat[i]!, 0, intensityCeiling);
   }
-  // FR-010 (v11): Stateless calm-ending cool-down ramp so calm-ending tracks return smoothly to Cool Blue
-  // (starHeat <= 0.14) cleanly by musicEndS - 1.5 s and stay serene through the epilogue.
-  if (isCalmEnding && musicEndS >= 18) {
-    const coolStartS = Math.max(0, musicEndS - 11.0);
-    const coolEndS = Math.max(coolStartS + 1.0, musicEndS - 1.5);
+  // FR-010 (v11/v14): Stateless calm-ending cool-down ramp so calm-ending tracks return smoothly to Cool Blue
+  // (starHeat <= 0.14) cleanly by musicEndS - 1.5 s (scaled gracefully for shorter tracks >= 6 s) through the epilogue.
+  if (isCalmEnding && musicEndS >= 6) {
+    const coolSpan = musicEndS >= 18 ? 9.5 : Math.max(2.0, musicEndS * 0.38);
+    const coolEndS = Math.max(2.5, musicEndS - (musicEndS >= 18 ? 1.5 : 0.8));
+    const coolStartS = Math.max(0, coolEndS - coolSpan);
     const fCool0 = clamp(Math.floor(coolStartS * rate), 0, n - 1);
     for (let i = fCool0; i < n; i++) {
       const t = i / rate;
@@ -1430,6 +1636,30 @@ export function analyzeSolarLoom(
       const targetCool = Math.min(starHeat[i]!, 0.11);
       starHeat[i] = starHeat[i]! * (1 - w) + targetCool * w;
     }
+  }
+
+  // Smooth, silence-gated, ending-damped solar corona & prominence envelopes settling cleanly to 0 by musicEndS + 2.5 s.
+  const mid = timeline.data.tracks.mid;
+  const rawCorona = new Float64Array(n);
+  const rawProminence = new Float64Array(n);
+  const solarEndLo = Math.max(0, musicEndS - 1.5);
+  const coronaEndHi = musicEndS + 1.5;
+  const promEndHi = musicEndS + 1.35;
+  for (let i = 0; i < n; i++) {
+    const t = i / rate;
+    const silenceGate = smoothstep(SILENCE_LEVEL * 0.6, SILENCE_LEVEL * 4.5, energy[i]!);
+    const dampC = 1 - smoothstep(solarEndLo, coronaEndHi, t);
+    const dampP = 1 - smoothstep(solarEndLo, promEndHi, t);
+    rawCorona[i] = sigmoidResponse(bass[i]!, 4.2) * silenceGate * dampC;
+    rawProminence[i] = (0.12 + 0.78 * sigmoidResponse(mid[i]!, 3.8)) * (0.55 + 0.45 * sectionNorm64[i]!) * silenceGate * dampP;
+  }
+  const coronaBlurred = blur2(rawCorona, 0.45, rate);
+  const promBlurred = blur2(rawProminence, 0.55, rate);
+  const starCoronaEnvelope = new Float32Array(n);
+  const starProminenceEnvelope = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    starCoronaEnvelope[i] = clamp(coronaBlurred[i]!, 0, 1);
+    starProminenceEnvelope[i] = clamp(promBlurred[i]!, 0, 1);
   }
 
   // M9 / R8: Precomputed stateless causal decay envelope over flux (τ = 0.15 s).
@@ -1637,6 +1867,8 @@ export function analyzeSolarLoom(
     galaxySpinPhase[i] = galaxySpinPhase[i - 1]! + omega / rate;
   }
 
+  const spectrumEnvelope = buildSpectrumEnvelope(timeline, n, rate, musicEndS, false);
+
   const result: SolarLoomAnalysis = {
     rate,
     durationS,
@@ -1669,6 +1901,10 @@ export function analyzeSolarLoom(
     galaxySpinPhase,
     climaxSpans,
     rollEvents,
+    spectrumBands: SOLAR_LOOM_SPECTRUM_BANDS,
+    spectrumEnvelope,
+    starCoronaEnvelope,
+    starProminenceEnvelope,
   };
   if (!bySeed) {
     bySeed = new Map();

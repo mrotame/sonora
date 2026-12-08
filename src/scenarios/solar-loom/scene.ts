@@ -15,6 +15,8 @@ import {
   introRevealAt,
   resolveGalaxyState,
   sampleCurve,
+  sampleSpectrumAt,
+  SOLAR_LOOM_SPECTRUM_BANDS,
   type BackgroundGalaxySpec,
   type BlackHoleFlybySpec,
   type MacroEventPlacement,
@@ -193,7 +195,7 @@ export function evalStarColors(heat: number, outCore: THREE.Color, outAccent: TH
   // Starlight: Cool Blue -> Stellar White -> Golden Yellow -> Solar Orange -> Crimson Red (hue-pure, B>=G>=R below 0.26, R>=G>=B above 0.26)
   mix5(
     0.42, 0.78, 1.00,
-    1.00, 1.00, 1.00,
+    0.78, 0.78, 0.78,
     1.00, 0.84, 0.18,
     1.00, 0.50, 0.06,
     0.98, 0.22, 0.02,
@@ -202,7 +204,7 @@ export function evalStarColors(heat: number, outCore: THREE.Color, outAccent: TH
   // Track/Ring Accent: Pure Sky Blue -> Pure White -> Molten Gold -> Solar Orange -> Crimson Scarlet (hue-pure)
   mix5(
     0.18, 0.72, 1.00,
-    0.96, 0.96, 0.96,
+    0.86, 0.86, 0.86,
     1.00, 0.82, 0.14,
     1.00, 0.48, 0.05,
     1.00, 0.22, 0.03,
@@ -723,7 +725,7 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly uSalt = { value: 0.37 };
   private readonly uCamPos = { value: new THREE.Vector3() };
   private readonly uCamDist = { value: 0 };
-  private readonly uRibbonHandover = { value: new THREE.Vector2(580, 584) };
+  private readonly uRibbonHandover = { value: new THREE.Vector2(580, 580) };
   private readonly uRingHandover = { value: new THREE.Vector2(476, 480) };
   /** Fixed deep-space celestial star direction (used in celestialScene & uSunUv projection). */
   private readonly uStarDirCelestial = { value: new THREE.Vector3(0.14, 0.12, -0.982).normalize() };
@@ -748,6 +750,7 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly uStarRadiusRad = { value: 4.2 * DEG };
   private readonly uAsteroidZoneBlend = { value: 0 };
   private readonly uBhClearStrength = { value: 0 };
+  private readonly uSpectrum = { value: new Float32Array(SOLAR_LOOM_SPECTRUM_BANDS) };
 
   // G8 Deep Velvet Cosmic Dome + One-Time Baked Physical-Channel Nebula Cubemap + G8c Dynamic Galaxies
   private readonly skyGeo: THREE.SphereGeometry;
@@ -1055,6 +1058,7 @@ export class SolarLoomScene implements ScenarioScene {
         uFluxGlow: this.uFluxGlow,
         uRailSpark: { value: 0.1 },
         uHandoverRange: this.uRibbonHandover,
+        uSpectrum: this.uSpectrum,
       },
       transparent: true,
       depthTest: true,
@@ -1288,6 +1292,7 @@ export class SolarLoomScene implements ScenarioScene {
         uAccentColor: this.uAccentColor,
         uHandoverRange: this.uRibbonHandover,
         uFarFadeRange: this.uFarFadeRange,
+        uSpectrum: this.uSpectrum,
       },
       transparent: true,
       depthTest: true,
@@ -1876,7 +1881,6 @@ export class SolarLoomScene implements ScenarioScene {
     this.lastTrackTime = trackTime;
     this.uTime.value = trackTime;
     this.uCamPos.value.copy(cameraPosition);
-    this.lastCoronaPulse = p.starCoronaPulse;
 
     // Sample precomputed stateless whole-track curves purely by trackTime.
     let starHeat = 0;
@@ -1937,17 +1941,32 @@ export class SolarLoomScene implements ScenarioScene {
     this.applyStarScale(estFovDeg);
 
     this.starMesh.position.copy(cameraPosition).addScaledVector(this.uStarDirCelestial.value, STAR_DISTANCE);
-    this.starMat.uniforms.uCoronaPulse!.value = p.starCoronaPulse;
-    this.starMat.uniforms.uProminenceWave!.value = p.starProminenceWave * (0.55 + 0.45 * section);
+    if (a && !a.isSilent) {
+      const epilogueDamp = 1 - smoothstep(Math.max(0, a.musicEndS - 0.5), a.musicEndS + 2.5, trackTime);
+      const coronaEnv = sampleCurve(a.starCoronaEnvelope, a.rate, trackTime) * epilogueDamp;
+      const promEnv = sampleCurve(a.starProminenceEnvelope, a.rate, trackTime) * epilogueDamp;
+      this.lastCoronaPulse = coronaEnv;
+      this.starMat.uniforms.uCoronaPulse!.value = coronaEnv;
+      this.starMat.uniforms.uProminenceWave!.value = promEnv;
+    } else {
+      this.lastCoronaPulse = 0;
+      this.starMat.uniforms.uCoronaPulse!.value = 0;
+      this.starMat.uniforms.uProminenceWave!.value = 0;
+    }
 
     // FR-013 (v10): Heat-responsive horizontal anamorphic lens streak (delicate in calm passages, dramatic at climaxes).
     this.postFrame.flareStrength = a?.isSilent
       ? 0.10
       : 0.58 * (0.15 + 0.85 * smoothstep(0.25, 0.85, starHeat));
 
-    // G2 — Continuous Reflective Track live filament & rail accents.
+    // G2 — Continuous Reflective Track live filament, rail accents & 16-band spectrum analyzer.
     this.ribbonMat.uniforms.uFilamentWave!.value = p.ribbonFilamentWave * (0.5 + 0.5 * section);
     this.ribbonMat.uniforms.uRailSpark!.value = p.ribbonRailSpark;
+    if (a && !a.isSilent) {
+      sampleSpectrumAt(a, trackTime, this.uSpectrum.value);
+    } else {
+      this.uSpectrum.value.fill(0);
+    }
 
     // G3 — Mega-Ring plasma accents & G3b — Floating off-track ring pulse.
     this.ringMat.uniforms.uRingAccent!.value = p.ringPlasmaAccent;

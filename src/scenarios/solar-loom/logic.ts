@@ -1,6 +1,6 @@
-// The Solar Loom v13: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
-// Defines scenario metadata (id: 'solar-loom', version: 13, stableSongSeed: true), streaming configuration,
-// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v13 segment builders.
+// The Solar Loom v16: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
+// Defines scenario metadata (id: 'solar-loom', version: 16, stableSongSeed: true), streaming configuration,
+// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v16 segment builders.
 import type { Features } from '../../audio/intelligence/timeline.ts';
 import type { Seed } from '../../world/identity/seed.ts';
 import { sigmoidResponse } from '../dynamics.ts';
@@ -45,7 +45,7 @@ const DEFAULT_SEED: Seed = [0, 0, 0, 0];
 
 export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = {
   id: 'solar-loom',
-  version: 13,
+  version: 16, // v16: fix underside keel UV sign-flip (p=16..18) leaking duplicate rails/spectrum under glass deck; preserve stableSongSeed
   stableSongSeed: true,
   config: {
     segmentLength: 120,
@@ -67,7 +67,7 @@ export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = 
     const bassSig = sigmoidResponse(features.bass, 5.0);
     const bassDiskSig = sigmoidResponse(features.bass, 4.5);
     const midSig = sigmoidResponse(features.mid, 4.0);
-    const highSig = sigmoidResponse(features.high, 4.5);
+    const highSig = sigmoidResponse(features.high, 2.6);
     const fluxSig = sigmoidResponse(features.flux, 5.5);
     const energySig = sigmoidResponse(features.energy, 4.0);
     const domeSig = sigmoidResponse(features.energy, 3.0);
@@ -90,8 +90,8 @@ export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = 
       // G5: bass -> relativistic accretion turbulence energy
       blackHoleDiskEnergy: bassDiskSig,
 
-      // G7: high -> crystalline Fresnel sparkle
-      dustSparkle: 0.12 + 0.88 * highSig,
+      // G7: softened high-frequency sparkle (prevents rapid transient strobing on space dust)
+      dustSparkle: 0.22 + 0.36 * highSig,
 
       // G8: energy -> bounded [0..0.10] ambient breath (never strobes)
       domeAmbientLift: 0.10 * domeSig,

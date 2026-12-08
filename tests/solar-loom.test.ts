@@ -34,6 +34,8 @@ import {
   resolveGalaxyState,
   sampleCorridorZone,
   sampleCurve,
+  sampleSpectrumAt,
+  SOLAR_LOOM_SPECTRUM_BANDS,
   STAR_HEAT_FALL_TAU_S,
   STAR_HEAT_RISE_TAU_S,
 } from '../src/scenarios/solar-loom/analysis.ts';
@@ -111,6 +113,7 @@ import {
   RING_VERT,
   SKY_DOME_FRAG,
   SOLAR_PALETTE_GLSL,
+  SPECTRUM_STRIP_GLSL,
   STAR_UNIFIED_FRAG,
   TORUS_FRAG,
   TORUS_VERT,
@@ -270,10 +273,10 @@ function genSeg(timeline: Timeline, worldSeed: Seed, index: number) {
 }
 
 describe('Solar Loom v7 — Determinism, Noise Volume, 3D Orbital Spline, Wave FOV, Vestibular Comfort & Star Anchor', () => {
-  test('version is bumped to 13 with stableSongSeed enabled and 3D cosmic noise volume is bit-exact deterministic', () => {
-    assert.equal(solarLoomLogic.version, 13);
+  test('version is bumped to 16 with stableSongSeed enabled and 3D cosmic noise volume is bit-exact deterministic', () => {
+    assert.equal(solarLoomLogic.version, 16);
     assert.equal(solarLoomLogic.stableSongSeed, true);
-    // ADR 0013: cross-version stableSongSeed identity remains bit-identical across v8 -> v9 -> v10 -> v11 -> v12 -> v13.
+    // ADR 0013: cross-version stableSongSeed identity remains bit-identical across v8 -> v16.
     const sigV8 = createScenarioSeed(
       { audioIdentity: 'v12-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 8 },
       { stableSongSeed: solarLoomLogic.stableSongSeed },
@@ -298,20 +301,36 @@ describe('Solar Loom v7 — Determinism, Noise Volume, 3D Orbital Spline, Wave F
       { audioIdentity: 'v12-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 13 },
       { stableSongSeed: solarLoomLogic.stableSongSeed },
     );
+    const sigV14 = createScenarioSeed(
+      { audioIdentity: 'v12-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 14 },
+      { stableSongSeed: solarLoomLogic.stableSongSeed },
+    );
+    const sigV15 = createScenarioSeed(
+      { audioIdentity: 'v12-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 15 },
+      { stableSongSeed: solarLoomLogic.stableSongSeed },
+    );
+    const sigV16 = createScenarioSeed(
+      { audioIdentity: 'v12-foundation-check', scenarioId: 'solar-loom', scenarioVersion: 16 },
+      { stableSongSeed: solarLoomLogic.stableSongSeed },
+    );
     assert.deepEqual(sigV8, sigV9);
     assert.deepEqual(sigV9, sigV10);
     assert.deepEqual(sigV10, sigV11);
     assert.deepEqual(sigV11, sigV12);
     assert.deepEqual(sigV12, sigV13);
+    assert.deepEqual(sigV13, sigV14);
+    assert.deepEqual(sigV14, sigV15);
+    assert.deepEqual(sigV15, sigV16);
     assert.deepEqual(starDirectionAt(sigV8), starDirectionAt(sigV9));
     assert.deepEqual(starDirectionAt(sigV9), starDirectionAt(sigV10));
     assert.deepEqual(starDirectionAt(sigV10), starDirectionAt(sigV11));
     assert.deepEqual(starDirectionAt(sigV11), starDirectionAt(sigV12));
     assert.deepEqual(starDirectionAt(sigV12), starDirectionAt(sigV13));
+    assert.deepEqual(starDirectionAt(sigV13), starDirectionAt(sigV14));
     const foundationTl = dynamicTrack(0.36, false);
     assert.deepEqual(
       analyzeSolarLoom(foundationTl, sigV8).macroEvents,
-      analyzeSolarLoom(foundationTl, sigV13).macroEvents,
+      analyzeSolarLoom(foundationTl, sigV14).macroEvents,
     );
     assert.equal(NOISE_VOLUME_SIZE, 64);
     const v1 = buildCosmicNoiseVolume(16);
@@ -1837,9 +1856,9 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
   });
 });
 
-describe('Solar Loom v13 — Bit-Exact Determinism & Stateless Reconstruction', () => {
-  test('INV-08 & INV-13: version === 13, byte-exact reproducibility, out-of-order reconstruction (t = 120 -> 15 -> 120), isolation & strict interpret()', () => {
-    assert.equal(solarLoomLogic.version, 13);
+describe('Solar Loom v13..v15 — Bit-Exact Determinism & Stateless Reconstruction', () => {
+  test('INV-08 & INV-13: version === 16, byte-exact reproducibility, out-of-order reconstruction (t = 120 -> 15 -> 120), isolation & strict interpret()', () => {
+    assert.equal(solarLoomLogic.version, 16);
     assert.equal(solarLoomLogic.stableSongSeed, true);
     const tl = dynamicTrack(0.36);
     const seedA = createWorldSeed({ audioIdentity: 'v13-repro-a', scenarioId: 'solar-loom', scenarioVersion: 13 });
@@ -3363,11 +3382,14 @@ describe('Solar Loom v11 — Beat-Locked Tunnel Rings & Visual Polish', () => {
 
     // 4. Shader & bilateral post-processing contracts (zero new render targets).
     assert.ok(
-      RIBBON_FRAG.includes('smoothstep(0.28, 0.72, fw)') &&
-        RIBBON_FRAG.includes('smoothstep(95.0, 310.0, dist)') &&
-        RIBBON_FRAG.includes('trussDiagA = aaLineFw(vUv.x * 2.4 + vUv.y * 0.75, 0.55, fwDiagA) * detailKeep') &&
+      RIBBON_FRAG.includes('evalHighwaySpectrum(') &&
+        RIBBON_FRAG.includes('uniform float uSpectrum[16];') &&
+        !RIBBON_FRAG.includes('circuitPattern') &&
+        !RIBBON_FRAG.includes('trussDiagA') &&
+        !RIBBON_FRAG.includes('fineGoldThreads') &&
+        !RIBBON_FRAG.includes('redLines') &&
         RIBBON_FRAG.includes('centerSmoke'),
-      'RIBBON_FRAG must Nyquist-fade aaLineFw, distance-fade diagonal engraving (95-310 m), and deepen smoked-glass opacity',
+      'RIBBON_FRAG must use clean smoked-glass margins + embedded evalHighwaySpectrum and preserve centerSmoke opacity',
     );
     assert.ok(
       HARDWARE_FRAG.includes('uniform samplerCube tNebulaCube;') &&
@@ -3979,7 +4001,7 @@ describe('Solar Loom v12 — Musical Pace, Natural Sun Gradient, Distant AA & Co
     assert.ok(!farRingBlock.includes('transparent: true') && farRingBlock.includes('depthWrite: true'), 'farRingMat must be opaque with depthWrite: true');
     assert.ok(!ringBlock.includes('transparent: true') && ringBlock.includes('depthWrite: true'), 'ringMat must be opaque with depthWrite: true');
     assert.ok(
-      sceneSrc.includes('uRibbonHandover = { value: new THREE.Vector2(580, 584) }') &&
+      sceneSrc.includes('uRibbonHandover = { value: new THREE.Vector2(580, 580) }') &&
         sceneSrc.includes('uRingHandover = { value: new THREE.Vector2(476, 480) }') &&
         sceneSrc.includes('this.farRingMesh.renderOrder = 2;') &&
         sceneSrc.includes('this.farAstMesh.renderOrder = 2;') &&
@@ -4098,7 +4120,392 @@ describe('Solar Loom v13 — Peripheral Corridor Structures Removed', () => {
     });
     assert.equal('spires' in seg, false, 'near segment descriptor must not emit spires');
     assert.equal('spires' in farSeg, false, 'far segment descriptor must not emit spires');
-    assert.equal(solarLoomLogic.version, 13);
+    assert.equal(solarLoomLogic.version, 16);
     assert.equal(solarLoomLogic.stableSongSeed, true);
+  });
+
+  test('v16: ribbon underside keel vertices (p=15..18) stay strictly in |u| >= 1.15 with zero sign-flip across glass/rail UV range', () => {
+    const tl = dynamicTrack(0.36);
+    const seed = seedFor('v16-keel-uv');
+    const seg = solarLoomLogic.generateSegment({
+      index: 0,
+      startDistance: 0,
+      length: solarLoomLogic.config.segmentLength,
+      speed: solarLoomLogic.config.speed,
+      seed: deriveSeed(seed, 'segment', 0),
+      worldSeed: seed,
+      timeline: tl,
+    });
+    const verts = seg.ribbon.vertices;
+    const rings = verts.length / (19 * 8);
+    assert.ok(rings >= 2);
+    for (let j = 0; j < rings; j++) {
+      for (let p = 15; p <= 18; p++) {
+        const u = verts[(j * 19 + p) * 8 + 6]!;
+        assert.ok(u >= 1.15, `keel vertex p=${p} at ring ${j} must stay >= 1.15 to prevent rail/spectrum bleed, got u=${u}`);
+      }
+    }
+  });
+});
+
+describe('Solar Loom v14 — Highway Spectrum Analyzer, Calm Starfield & Ending Sun Stability', () => {
+  test('US1: spectrumEnvelope attack/decay ballistics, sampleSpectrumAt arbitrary-time reconstruction, and RIBBON/FAR_RIBBON parity', () => {
+    assert.equal(SOLAR_LOOM_SPECTRUM_BANDS, 16);
+
+    // 1. Real spectrum input: impulse on band 2 (bass) decays slower (210 ms) than attack (30 ms)
+    const durationS = 8;
+    const n = Math.floor(durationS * RATE) + 1;
+    const energy = new Float32Array(n).fill(0.5);
+    const bass = new Float32Array(n).fill(0.3);
+    const mid = new Float32Array(n).fill(0.3);
+    const high = new Float32Array(n).fill(0.2);
+    const flux = new Float32Array(n).fill(0.1);
+    const specBuf = new Float32Array(n * 16);
+    for (let i = 200; i < 210; i++) {
+      specBuf[i * 16 + 2] = 1.0; // 100 ms burst in band 2
+    }
+    const tl = new Timeline({
+      rate: RATE,
+      durationS,
+      tracks: { energy, bass, mid, high, flux },
+      peakEnergyRms: 0.3,
+      spectrum: { bands: 16, rate: RATE, data: specBuf },
+    });
+    const seed = seedFor('v14-us1-spectrum');
+    const a = analyzeSolarLoom(tl, seed);
+    const out = new Float32Array(16);
+
+    sampleSpectrumAt(a, 1.90, out);
+    assert.ok(out[2]! < 0.01, `pre-burst band 2 should be ~0, got ${out[2]}`);
+
+    const peakVal = sampleSpectrumAt(a, 2.09, out)[2]!;
+    assert.ok(peakVal > 0.70, `30 ms attack should reach > 0.70 in 90 ms burst, got ${peakVal}`);
+
+    const after100ms = sampleSpectrumAt(a, 2.19, out)[2]!;
+    const after400ms = sampleSpectrumAt(a, 2.49, out)[2]!;
+    assert.ok(after100ms > 0.35 && after100ms < peakVal, `210 ms decay after 100 ms: ${after100ms}`);
+    assert.ok(after400ms > 0.05 && after400ms < after100ms, `smooth tail decay after 400 ms: ${after400ms}`);
+
+    // Arbitrary-time evaluation order independence
+    const snapA = Float32Array.from(sampleSpectrumAt(a, 2.19, out));
+    sampleSpectrumAt(a, 5.5, out);
+    sampleSpectrumAt(a, 0.2, out);
+    const snapB = Float32Array.from(sampleSpectrumAt(a, 2.19, out));
+    assert.deepEqual(snapA, snapB);
+
+    // 2. Fallback synthesis when TimelineData.spectrum is absent (synthetic tracks)
+    const fallbackA = analyzeSolarLoom(dynamicTrack(0.36, false), seed);
+    const fbOut = new Float32Array(16);
+    sampleSpectrumAt(fallbackA, 50, fbOut);
+    let maxFb = 0;
+    for (let b = 0; b < 16; b++) if (fbOut[b]! > maxFb) maxFb = fbOut[b]!;
+    assert.ok(maxFb > 0.35 && maxFb <= 1.0, `fallback synthesis should produce active spectrum bars, got max=${maxFb}`);
+
+    // Silent track stays zero
+    const silA = analyzeSolarLoom(silentTrack(30), seed);
+    sampleSpectrumAt(silA, 10, fbOut);
+    for (let b = 0; b < 16; b++) assert.equal(fbOut[b], 0);
+
+    // 3. Shared SPECTRUM_STRIP_GLSL & clean smoked-glass deck across both near & far shaders
+    assert.ok(
+      SPECTRUM_STRIP_GLSL.includes('uniform float uSpectrum[16];') &&
+        SPECTRUM_STRIP_GLSL.includes('vec3 evalHighwaySpectrum(') &&
+        SPECTRUM_STRIP_GLSL.includes('bandCov(absU, fwU, 0.024, 0.324)'),
+      'SPECTRUM_STRIP_GLSL must declare uSpectrum[16] and mirrored center channel [0.024, 0.324]',
+    );
+    for (const [name, src] of [['RIBBON_FRAG', RIBBON_FRAG], ['FAR_RIBBON_FRAG', FAR_RIBBON_FRAG]] as const) {
+      assert.ok(src.includes('evalHighwaySpectrum('), `${name} must invoke evalHighwaySpectrum`);
+      assert.ok(src.includes('uniform float uSpectrum[16];'), `${name} must include uSpectrum[16]`);
+      for (const legacy of ['circuitPattern', 'trussDiagA', 'trussDiagB', 'trussCross', 'fineGoldThreads', 'redLines']) {
+        assert.equal(src.includes(legacy), false, `${name} must remove legacy deck pattern ${legacy}`);
+      }
+    }
+    const sceneSrc = readFileSync(resolve(process.cwd(), 'src/scenarios/solar-loom/scene.ts'), 'utf8');
+    assert.ok(
+      sceneSrc.includes('uSpectrum: this.uSpectrum') &&
+        sceneSrc.includes('sampleSpectrumAt(a, trackTime, this.uSpectrum.value)'),
+      'SolarLoomScene must bind uSpectrum to both ribbonMat & farRibbonMat and update via sampleSpectrumAt',
+    );
+  });
+
+  test('US2: aliasing-free pre-branch fwidth(gDir) starfield, slow organic pulse, and calmed cosmic dust', () => {
+    const mainBody = SKY_DOME_FRAG.slice(SKY_DOME_FRAG.indexOf('void main()'));
+    const firstIf = mainBody.indexOf('if (');
+    const fwIdx = mainBody.indexOf('fwidth(gDir)');
+    assert.ok(fwIdx >= 0 && (firstIf < 0 || fwIdx < firstIf), 'SKY_DOME_FRAG must evaluate fwidth(gDir) before any branch');
+
+    assert.ok(
+      SKY_DOME_FRAG.includes('float pxCell = fwDir * scale;') &&
+        SKY_DOME_FRAG.includes('float effSigma = max(baseSigma, pxCell * 0.78);') &&
+        SKY_DOME_FRAG.includes('areaAtten') &&
+        SKY_DOME_FRAG.includes('mix(0.22, 0.55,') &&
+        !SKY_DOME_FRAG.includes('uFluxGlow'),
+      'SKY_DOME_FRAG must apply energy-preserving pixel-footprint filtering and slow organic pulse without transient strobing',
+    );
+
+    assert.ok(
+      DUST_VERT.includes('0.35 + 0.55 * aSeed.x') &&
+        DUST_VERT.includes('smoothstep(0.65, 2.2,') &&
+        DUST_FRAG.includes('0.78 + 0.28 * vSpark * uDustSparkle') &&
+        DUST_FRAG.includes('0.76 + 0.26 * vSpark * uDustSparkle'),
+      'DUST_VERT/DUST_FRAG must use slow drift sparkle and tightened sub-pixel/twinkle attenuation',
+    );
+
+    const seed = seedFor('v14-us2-dust');
+    const lo = solarLoomLogic.interpret({ energy: 0.4, bass: 0.4, mid: 0.4, high: 0.0, flux: 0.4 }, seed);
+    const hi = solarLoomLogic.interpret({ energy: 0.4, bass: 0.4, mid: 0.4, high: 1.0, flux: 0.4 }, seed);
+    assert.ok(hi.dustSparkle - lo.dustSparkle <= 0.40 && hi.dustSparkle <= 0.60, `dustSparkle swing too sharp: [${lo.dustSparkle}, ${hi.dustSparkle}]`);
+  });
+
+  test('US3: smooth ending continuity (fade-out, abrupt cut, trailing silence, short track) and balanced white-crossover luminance', () => {
+    const seed = seedFor('v14-us3-endings');
+    const path = createSolarLoomPath(dynamicTrack(0.36, false), seed);
+
+    // 1. Fade-out crossing SILENCE_LEVEL smoothly + trailing silence
+    const fadeOutTl = makeTimeline({
+      durationS: 75,
+      peakEnergyRms: 0.34,
+      fn: (t) => {
+        if (t < 45) return { energy: 0.65, bass: 0.6, mid: 0.5, high: 0.4, flux: 0.3 };
+        if (t < 58) {
+          const u = (t - 45) / 13;
+          // Oscillating decay dipping across SILENCE_LEVEL = 0.01 around t = 54..58
+          const e = Math.max(0, 0.65 * (1 - u) * (0.75 + 0.25 * Math.cos((t - 45) * 2.2)));
+          return { energy: e, bass: e * 1.1, mid: e, high: e * 0.6, flux: e * 0.4 };
+        }
+        return { energy: 0.0, bass: 0.0, mid: 0.0, high: 0.0, flux: 0.0 };
+      },
+    });
+    // 2. Abrupt cut from intense climax directly into trailing silence
+    const abruptCutTl = makeTimeline({
+      durationS: 75,
+      peakEnergyRms: 0.38,
+      fn: (t) => {
+        if (t < 60) {
+          const climax = t >= 42;
+          return {
+            energy: climax ? 0.94 : 0.48,
+            bass: climax ? 0.96 : 0.45,
+            mid: climax ? 0.78 : 0.42,
+            high: climax ? 0.72 : 0.35,
+            flux: climax ? 0.85 : 0.25,
+          };
+        }
+        return { energy: 0.0, bass: 0.0, mid: 0.0, high: 0.0, flux: 0.0 };
+      },
+    });
+    // 3. Short calm-ending track (14 s music + 5 s silence)
+    const shortCalmTl = makeTimeline({
+      durationS: 19,
+      peakEnergyRms: 0.32,
+      fn: (t) => {
+        if (t < 8) return { energy: 0.80, bass: 0.75, mid: 0.65, high: 0.5, flux: 0.5 };
+        if (t < 14) return { energy: 0.14, bass: 0.14, mid: 0.2, high: 0.12, flux: 0.05 };
+        return { energy: 0, bass: 0, mid: 0, high: 0, flux: 0 };
+      },
+    });
+
+    for (const [label, tl] of [
+      ['fade-out', fadeOutTl],
+      ['abrupt-cut', abruptCutTl],
+      ['short-calm', shortCalmTl],
+    ] as const) {
+      const a = analyzeSolarLoom(tl, seed);
+      const tStart = Math.max(0, a.musicEndS - 15);
+      const tEnd = Math.min(tl.durationS, a.musicEndS + 5);
+      const step = 0.02; // 20 ms
+      let prevV = sampleCurve(a.valley, a.rate, tStart);
+      let prevB = sampleCurve(a.buildup, a.rate, tStart);
+      let prevC = sampleCurve(a.climaxWeight, a.rate, tStart);
+      let prevH = sampleCurve(a.starHeat, a.rate, tStart);
+      let prevCor = sampleCurve(a.starCoronaEnvelope, a.rate, tStart);
+      let prevProm = sampleCurve(a.starProminenceEnvelope, a.rate, tStart);
+      let prevR = computeFovCompensatedStarRadiusRad(prevH, prevV, prevC, sampleCurve(a.section, a.rate, tStart), 72, false);
+
+      for (let t = tStart + step; t <= tEnd; t += step) {
+        const v = sampleCurve(a.valley, a.rate, t);
+        const b = sampleCurve(a.buildup, a.rate, t);
+        const c = sampleCurve(a.climaxWeight, a.rate, t);
+        const h = sampleCurve(a.starHeat, a.rate, t);
+        const cor = sampleCurve(a.starCoronaEnvelope, a.rate, t);
+        const prom = sampleCurve(a.starProminenceEnvelope, a.rate, t);
+        const sec = sampleCurve(a.section, a.rate, t);
+        const r = computeFovCompensatedStarRadiusRad(h, v, c, sec, 72, false);
+
+        assert.ok(Math.abs(v - prevV) < 0.05, `${label} valley jumped at t=${t.toFixed(2)}: ${prevV} -> ${v}`);
+        assert.ok(Math.abs(b - prevB) < 0.05, `${label} buildup jumped at t=${t.toFixed(2)}: ${prevB} -> ${b}`);
+        assert.ok(Math.abs(c - prevC) < 0.05, `${label} climaxWeight jumped at t=${t.toFixed(2)}: ${prevC} -> ${c}`);
+        assert.ok(Math.abs(h - prevH) < 0.03, `${label} starHeat jumped at t=${t.toFixed(2)}: ${prevH} -> ${h}`);
+        assert.ok(Math.abs(cor - prevCor) < 0.05, `${label} starCoronaEnvelope jumped at t=${t.toFixed(2)}: ${prevCor} -> ${cor}`);
+        assert.ok(Math.abs(prom - prevProm) < 0.05, `${label} starProminenceEnvelope jumped at t=${t.toFixed(2)}: ${prevProm} -> ${prom}`);
+        assert.ok(Math.abs(r - prevR) < 0.004, `${label} star radius jumped at t=${t.toFixed(2)}: ${prevR} -> ${r}`);
+
+        prevV = v;
+        prevB = b;
+        prevC = c;
+        prevH = h;
+        prevCor = cor;
+        prevProm = prom;
+        prevR = r;
+      }
+
+      if (tl.durationS >= a.musicEndS + 2.5) {
+        assert.equal(sampleCurve(a.starCoronaEnvelope, a.rate, a.musicEndS + 2.5), 0, `${label} corona should reach 0 by musicEndS+2.5`);
+        assert.equal(sampleCurve(a.starProminenceEnvelope, a.rate, a.musicEndS + 2.5), 0, `${label} prominence should reach 0 by musicEndS+2.5`);
+      }
+    }
+    assert.ok(path.distanceAt(10) > 0);
+
+    // Silent track solar envelopes stay strictly 0
+    const silA = analyzeSolarLoom(silentTrack(30), seed);
+    for (let i = 0; i < silA.starCoronaEnvelope.length; i++) {
+      assert.equal(silA.starCoronaEnvelope[i], 0);
+      assert.equal(silA.starProminenceEnvelope[i], 0);
+    }
+
+    // White-crossover luminance calibration: luma(whiteCore) stays strictly between Blue and Gold (no bloom surge)
+    const cCore = new THREE.Color();
+    const cAcc = new THREE.Color();
+    const luma = (c: THREE.Color) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    evalStarColors(0.0, cCore, cAcc);
+    const lumaBlue = luma(cCore);
+    evalStarColors(0.26, cCore, cAcc);
+    const lumaWhite = luma(cCore);
+    evalStarColors(0.50, cCore, cAcc);
+    const lumaGold = luma(cCore);
+    assert.ok(
+      lumaWhite >= lumaBlue - 0.01 && lumaWhite <= lumaGold + 0.01 && lumaWhite <= 0.82,
+      `0.26 Stellar White luminance (${lumaWhite.toFixed(3)}) must stay balanced between Blue (${lumaBlue.toFixed(3)}) and Gold (${lumaGold.toFixed(3)})`,
+    );
+
+    const sceneSrc = readFileSync(resolve(process.cwd(), 'src/scenarios/solar-loom/scene.ts'), 'utf8');
+    assert.ok(
+      sceneSrc.includes('sampleCurve(a.starCoronaEnvelope, a.rate, trackTime)') &&
+        sceneSrc.includes('sampleCurve(a.starProminenceEnvelope, a.rate, trackTime)'),
+      'SolarLoomScene must drive star corona & prominence uniforms from precomputed ending-damped envelopes',
+    );
+  });
+});
+
+describe('Solar Loom v15 — Calm-Passage Spectrum Sensitivity & Clean Bar Rendering', () => {
+  test('US1: unbroken solid horizontal bars (no segMask/fract(uNorm*8)), zero-floor retraction, earlier Nyquist merge & single-threshold 580 m handover', () => {
+    for (const forbidden of ['fract(uNorm * 8.0)', 'segMask', 'segF', 'segDetail', 'segGap', 'nyquistU', 'mix(0.045, 1.0']) {
+      assert.equal(SPECTRUM_STRIP_GLSL.includes(forbidden), false, `SPECTRUM_STRIP_GLSL must not contain ${forbidden}`);
+    }
+    assert.ok(
+      SPECTRUM_STRIP_GLSL.includes('bankPhase * 24.0') &&
+        SPECTRUM_STRIP_GLSL.includes('smoothstep(0.18, 0.56, nyquistV)') &&
+        SPECTRUM_STRIP_GLSL.includes('clamp(0.24 + 0.30 * nyquistV, 0.24, 0.46)') &&
+        SPECTRUM_STRIP_GLSL.includes('smoothstep(0.012, 0.045, effAmp)') &&
+        SPECTRUM_STRIP_GLSL.includes('pow(effAmp, 0.92)') &&
+        SPECTRUM_STRIP_GLSL.includes('nyquistBankV = fwV / bankPeriodV') &&
+        SPECTRUM_STRIP_GLSL.includes('bandCov(uv.x, fwU, 0.024, barMaxU) + bandCov(uv.x, fwU, -barMaxU, -0.024)') &&
+        SPECTRUM_STRIP_GLSL.includes('smoothstep(580.0, 940.0, dist)'),
+      'SPECTRUM_STRIP_GLSL must enforce 24-bar bank layout, two-stage Nyquist continuity, symmetric pixel-box bar coverage, zero-floor retraction, 0.92 perceptual curve, and horizon fade',
+    );
+    assert.ok(
+      RIBBON_FRAG.includes('if (dist >= uHandoverRange.x) discard;') &&
+        !RIBBON_FRAG.includes('if (dist >= uHandoverRange.y) discard;') &&
+        FAR_RIBBON_FRAG.includes('if (dist < uHandoverRange.x) discard;'),
+      'RIBBON_FRAG and FAR_RIBBON_FRAG must share exact single-threshold uHandoverRange.x handover without overlap',
+    );
+    const sceneSrc = readFileSync(resolve(process.cwd(), 'src/scenarios/solar-loom/scene.ts'), 'utf8');
+    assert.ok(
+      sceneSrc.includes('uRibbonHandover = { value: new THREE.Vector2(580, 580) }'),
+      'SolarLoomScene must align uRibbonHandover single threshold to 580 m',
+    );
+  });
+
+  test('US2: calm-passage perceptual + local-context sensitivity lift, strict silent zeroing, preserved climax headroom & stateless reconstruction', () => {
+    const durationS = 40;
+    const n = Math.floor(durationS * RATE) + 1;
+    const energy = new Float32Array(n);
+    const bass = new Float32Array(n);
+    const mid = new Float32Array(n);
+    const high = new Float32Array(n);
+    const flux = new Float32Array(n);
+    const specBuf = new Float32Array(n * 16);
+
+    // 0..16 s: calm intro (~0.22 raw peak in bass/mid/treble); 16..20 s: true silence; 20..36 s: full climax (~0.95); 36..40 s: silence
+    for (let i = 0; i < n; i++) {
+      const t = i / RATE;
+      const off = i * 16;
+      if (t < 16) {
+        energy[i] = 0.22;
+        bass[i] = 0.22;
+        mid[i] = 0.18;
+        high[i] = 0.16;
+        flux[i] = 0.08;
+        specBuf[off + 2] = 0.22;
+        specBuf[off + 8] = 0.18;
+        specBuf[off + 13] = 0.14;
+      } else if (t >= 20 && t < 36) {
+        energy[i] = 0.92;
+        bass[i] = 0.95;
+        mid[i] = 0.85;
+        high[i] = 0.82;
+        flux[i] = 0.65;
+        specBuf[off + 2] = 0.95;
+        specBuf[off + 8] = 0.85;
+        specBuf[off + 13] = 0.80;
+      }
+    }
+
+    const dynTl = new Timeline({
+      rate: RATE,
+      durationS,
+      tracks: { energy, bass, mid, high, flux },
+      peakEnergyRms: 0.35,
+      spectrum: { bands: 16, rate: RATE, data: specBuf },
+    });
+    const seed = seedFor('v15-us2-calm-lift');
+    const a = analyzeSolarLoom(dynTl, seed);
+
+    const calmOut = Float32Array.from(sampleSpectrumAt(a, 6.0, new Float32Array(16)));
+    const silOut = Float32Array.from(sampleSpectrumAt(a, 18.5, new Float32Array(16)));
+    const climaxOut = Float32Array.from(sampleSpectrumAt(a, 28.0, new Float32Array(16)));
+
+    const maxOf = (arr: Float32Array) => Math.max(...arr);
+    const maxCalm = maxOf(calmOut);
+    const maxClimax = maxOf(climaxOut);
+
+    // Calm ~0.22 raw lifts expressively via bounded local-context gain + log1p compression, while preserving climax headroom
+    assert.ok(maxCalm > 0.45 && maxCalm < 0.78, `expected expressive calm lift in (0.45, 0.78), got ${maxCalm}`);
+    assert.ok(calmOut[8]! > 0.40 && calmOut[13]! > 0.34, `expected readable calm mid/treble bars: mid=${calmOut[8]}, high=${calmOut[13]}`);
+    assert.ok(maxClimax >= 0.92 && maxCalm < maxClimax - 0.15, `expected preserved climax headroom: calm=${maxCalm}, climax=${maxClimax}`);
+
+    // Inactive bands stay 0; mid-track silent gap decays below shader retraction threshold (< 1e-4); fully silent track is strictly 0
+    assert.equal(calmOut[0], 0);
+    for (let b = 0; b < 16; b++) {
+      assert.ok(silOut[b]! < 1e-4, `silent mid-track band ${b} should decay well below retraction threshold by t=18.5s, got ${silOut[b]}`);
+    }
+    const pureSilA = analyzeSolarLoom(silentTrack(20), seed);
+    const pureSilOut = sampleSpectrumAt(pureSilA, 10.0, new Float32Array(16));
+    for (let b = 0; b < 16; b++) {
+      assert.equal(pureSilOut[b], 0, `fully silent track band ${b} must be strictly 0`);
+    }
+
+    // Uniformly quiet flat track stays restrained (localCtx == globalRef => contextGain == 1.0)
+    const flatSpec = new Float32Array(n * 16);
+    const flatE = new Float32Array(n).fill(0.16);
+    for (let i = 0; i < n; i++) flatSpec[i * 16 + 2] = 0.22;
+    const flatTl = new Timeline({
+      rate: RATE,
+      durationS,
+      tracks: { energy: flatE, bass: flatE, mid: flatE, high: flatE, flux: new Float32Array(n).fill(0.02) },
+      peakEnergyRms: 0.08,
+      spectrum: { bands: 16, rate: RATE, data: flatSpec },
+    });
+    const flatA = analyzeSolarLoom(flatTl, seed);
+    const flatCalm = sampleSpectrumAt(flatA, 6.0, new Float32Array(16))[2]!;
+    assert.ok(flatCalm < calmOut[2]! - 0.05, `uniformly quiet track (${flatCalm}) should stay below boosted dynamic calm (${calmOut[2]})`);
+
+    // Out-of-order arbitrary-timestamp determinism
+    const buf = new Float32Array(16);
+    const snap1 = Float32Array.from(sampleSpectrumAt(a, 6.0, buf));
+    sampleSpectrumAt(a, 28.0, buf);
+    sampleSpectrumAt(a, 18.5, buf);
+    const snap2 = Float32Array.from(sampleSpectrumAt(a, 6.0, buf));
+    assert.deepEqual(snap1, snap2);
   });
 });

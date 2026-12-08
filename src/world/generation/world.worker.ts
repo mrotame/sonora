@@ -55,8 +55,21 @@ function init(req: Extract<WorkerRequest, { type: 'init' }>): void {
     tracks: Object.fromEntries(TRACK_NAMES.map((n) => [n, data.tracks[n].slice()])) as TimelineData['tracks'],
     peakEnergyRms: data.peakEnergyRms,
     spectralCentroidHz: data.spectralCentroidHz,
+    ...(data.spectrum
+      ? {
+          spectrum: {
+            bands: data.spectrum.bands,
+            rate: data.spectrum.rate,
+            data: data.spectrum.data.slice(),
+          },
+        }
+      : {}),
   };
-  ctx.postMessage({ type: 'timeline', data: copy }, TRACK_NAMES.map((n) => copy.tracks[n].buffer));
+  const transferables: Transferable[] = TRACK_NAMES.map((n) => copy.tracks[n].buffer);
+  if (copy.spectrum && copy.spectrum.data.buffer instanceof ArrayBuffer) {
+    transferables.push(copy.spectrum.data.buffer);
+  }
+  ctx.postMessage({ type: 'timeline', data: copy }, transferables);
 }
 
 function generate(req: Extract<WorkerRequest, { type: 'segment' }>): void {

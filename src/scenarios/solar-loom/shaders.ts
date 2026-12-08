@@ -34,7 +34,7 @@ float bandCov(float u, float fw, float a, float b) {
 export const SOLAR_PALETTE_GLSL = /* glsl */ `
 vec3 starCorePalette(float heat) {
   vec3 blueCore   = vec3(0.42, 0.78, 1.00);
-  vec3 whiteCore  = vec3(1.00, 1.00, 1.00);
+  vec3 whiteCore  = vec3(0.78, 0.78, 0.78);
   vec3 goldCore   = vec3(1.00, 0.84, 0.18);
   vec3 orangeCore = vec3(1.00, 0.50, 0.06);
   vec3 redCore    = vec3(0.98, 0.22, 0.02);
@@ -50,7 +50,7 @@ vec3 starCorePalette(float heat) {
 
 vec3 starHotPalette(float heat) {
   vec3 blueHot   = vec3(0.80, 0.94, 1.00);
-  vec3 whiteHot  = vec3(1.00, 1.00, 1.00);
+  vec3 whiteHot  = vec3(0.90, 0.90, 0.90);
   vec3 goldHot   = vec3(1.00, 0.94, 0.48);
   vec3 orangeHot = vec3(1.00, 0.78, 0.24);
   vec3 redHot    = vec3(1.00, 0.68, 0.18);
@@ -66,7 +66,7 @@ vec3 starHotPalette(float heat) {
 
 vec3 starPorePalette(float heat) {
   vec3 bluePore   = vec3(0.14, 0.40, 0.86);
-  vec3 whitePore  = vec3(0.64, 0.64, 0.64);
+  vec3 whitePore  = vec3(0.56, 0.56, 0.56);
   vec3 goldPore   = vec3(0.66, 0.42, 0.04);
   vec3 orangePore = vec3(0.56, 0.18, 0.015);
   vec3 redPore    = vec3(0.22, 0.012, 0.004);
@@ -82,7 +82,7 @@ vec3 starPorePalette(float heat) {
 
 vec3 starRimPalette(float heat) {
   vec3 blueRim   = vec3(0.22, 0.62, 1.00);
-  vec3 whiteRim  = vec3(0.96, 0.96, 0.96);
+  vec3 whiteRim  = vec3(0.84, 0.84, 0.84);
   vec3 goldRim   = vec3(1.00, 0.76, 0.10);
   vec3 orangeRim = vec3(1.00, 0.44, 0.03);
   vec3 redRim    = vec3(0.96, 0.18, 0.015);
@@ -263,8 +263,8 @@ float hash31(vec3 p) {
   return fract((p.x + p.y) * p.z);
 }
 
-// Razor-sharp pole-seamless cube-projected starfield with natural stellar color temperature variety.
-vec3 starLayer(vec3 dir, float scale, float density, float brightness, float salt, float clusterBoost) {
+// Aliasing-free cube-projected starfield with pixel-footprint Gaussian filtering & gentle slow organic pulse.
+vec3 starLayer(vec3 dir, float fwDir, float scale, float density, float brightness, float salt, float clusterBoost) {
   vec3 ad = abs(dir);
   vec2 faceUv;
   float faceId;
@@ -290,23 +290,36 @@ vec3 starLayer(vec3 dir, float scale, float density, float brightness, float sal
   vec2 delta = f - center;
   float d2 = dot(delta, delta);
   float mag = (rnd - effDensity) / (1.0 - effDensity);
-  float radius = mix(0.032, 0.095, mag * mag);
-  float spot = exp(-d2 / max(radius * radius * 0.34, 1e-5));
 
-  // Subtle 4-point diffraction cross only on the brightest 8% of stars.
+  // Energy-conserving pixel-footprint Gaussian filtering (eliminates single-pixel popping across FOV & roll).
+  float pxCell = fwDir * scale;
+  float baseSigma = mix(0.020, 0.058, mag * mag);
+  float effSigma = max(baseSigma, pxCell * 0.78);
+  float areaAtten = (baseSigma / effSigma) * (baseSigma / effSigma);
+  float subCellFade = 1.0 - smoothstep(0.32, 0.74, pxCell);
+  float spot = exp(-d2 / max(2.0 * effSigma * effSigma, 1e-5)) * areaAtten * subCellFade;
+
+  // Subtle 4-point diffraction cross on the brightest stars with matched pixel-footprint filtering.
   float glint = 0.0;
-  if (mag > 0.90) {
-    float ax = exp(-abs(delta.x) * 48.0) * exp(-abs(delta.y) * 9.0);
-    float ay = exp(-abs(delta.y) * 48.0) * exp(-abs(delta.x) * 9.0);
-    glint = (ax + ay) * (mag - 0.90) * 5.0;
+  if (mag > 0.90 && subCellFade > 0.01) {
+    float glintW = max(0.021, pxCell * 0.78);
+    float glintAtten = 0.021 / glintW;
+    float ax = exp(-abs(delta.x) / glintW) * exp(-abs(delta.y) * 9.0) * glintAtten;
+    float ay = exp(-abs(delta.y) / glintW) * exp(-abs(delta.x) * 9.0) * glintAtten;
+    glint = (ax + ay) * (mag - 0.90) * 5.0 * subCellFade;
   }
+
+  // Slow, calm, per-star phase-varied organic pulse (~11-28 s period, decoupled from audio transients).
+  float pulsePhase = hash31(key + 9.1) * 6.2831853;
+  float pulseOmega = mix(0.22, 0.55, hash31(key + 13.7));
+  float starPulse = 0.86 + 0.14 * sin(uTime * pulseOmega + pulsePhase);
 
   float tempRnd = hash31(key + 4.9);
   vec3 tint = tempRnd < 0.62
     ? mix(vec3(0.68, 0.84, 1.00), vec3(0.96, 0.98, 1.00), tempRnd / 0.62)
     : mix(vec3(1.00, 0.94, 0.82), vec3(1.00, 0.68, 0.42), (tempRnd - 0.62) / 0.38);
 
-  return tint * (spot + glint) * brightness * (0.28 + 0.92 * mag * mag);
+  return tint * (spot + glint) * brightness * starPulse * (0.28 + 0.92 * mag * mag);
 }
 
 void main() {
@@ -315,6 +328,8 @@ void main() {
   float galAng = uTime * (6.2831853 / 1500.0);
   float cg = cos(galAng), sg = sin(galAng);
   vec3 gDir = vec3(dir.x * cg - dir.z * sg, dir.y, dir.x * sg + dir.z * cg);
+  // Evaluate screen-space derivative unconditionally before any branch so 2x2 helper lanes stay valid.
+  float fwDir = max(length(fwidth(gDir)), 1e-4);
 
   // Deep velvet near-black cosmic void base (65%-80% of sky stays genuinely dark!).
   float t1 = smoothstep(0.20, 0.50, uStarHeat);
@@ -340,9 +355,9 @@ void main() {
   float starGain = mix(1.0, 1.48, uValleyClarity);
   float dustOcclude = 1.0 - 0.88 * neb.a;
   vec3 stars = vec3(0.0);
-  stars += starLayer(gDir, 44.0, 0.972, 1.55 * starGain, uSalt + 1.0, galBand * neb.r);
-  stars += starLayer(gDir, 118.0, 0.960, 0.78 * starGain, uSalt + 2.0, galBand * neb.r);
-  stars += starLayer(gDir, 235.0, 0.946, 0.36 * starGain * (0.55 + 0.65 * galBand), uSalt + 3.0, galBand);
+  stars += starLayer(gDir, fwDir, 44.0, 0.972, 1.55 * starGain, uSalt + 1.0, galBand * neb.r);
+  stars += starLayer(gDir, fwDir, 118.0, 0.960, 0.78 * starGain, uSalt + 2.0, galBand * neb.r);
+  stars += starLayer(gDir, fwDir, 235.0, 0.946, 0.36 * starGain * (0.55 + 0.65 * galBand), uSalt + 3.0, galBand);
 
   vec3 col = baseVoid;
   col += stars * dustOcclude;
@@ -653,7 +668,8 @@ void main() {
     vec3 rimGlow = mix(rimCol, hotCol, 0.18) * outerRim * (0.42 + 0.14 * uCoronaPulse);
 
     float baseGain = mix(0.68, 0.86, smoothstep(0.15, 0.75, effHeat));
-    photosphere = surface * baseGain + hotCol * (hotSpot * 0.62 + activeFissure * 0.38) * (0.35 + 0.65 * limb) + rimGlow;
+    float crossoverCalm = 1.0 - 0.14 * exp(-pow((effHeat - 0.26) / 0.12, 2.0));
+    photosphere = (surface * baseGain + hotCol * (hotSpot * 0.62 + activeFissure * 0.38) * (0.35 + 0.65 * limb) + rimGlow) * crossoverCalm;
   }
 
   // 2) 360° Celestial-Anchored Solar Prominences & Corona Plumes locked strictly to rNorm = 1.0!
@@ -720,11 +736,90 @@ void main() {
 }
 `;
 
+export const SPECTRUM_STRIP_GLSL = /* glsl */ `
+uniform float uSpectrum[16];
+
+// Embedded smoked-glass center spectrum analyzer: crisp white spine + mirrored solid horizontal bars
+// (bass -> mid -> treble -> mid -> bass along vUv.y) with Nyquist-smooth distance continuity.
+vec3 evalHighwaySpectrum(
+  vec2 uv,
+  float fwU,
+  float fwV,
+  float dist,
+  float starHeat,
+  vec3 starColor,
+  vec3 accentColor
+) {
+  float absU = abs(uv.x);
+
+  // Crisp luminous white center spine with subtle palette-tinted edge glow extending cleanly to the horizon.
+  float spineW = max(0.011, fwU * 1.15);
+  float spineCore = (1.0 - smoothstep(0.0, spineW, absU)) * pow(max(0.011 / spineW, 1e-4), 0.62);
+  float haloW = max(0.024, fwU * 1.9);
+  float spineHalo = exp(-pow(absU / haloW, 2.0)) * pow(max(0.024 / haloW, 1e-4), 0.68);
+  float specDistFade = mix(1.0, 0.72, smoothstep(300.0, 680.0, dist)) * (1.0 - smoothstep(580.0, 940.0, dist));
+  vec3 spineCol = (vec3(0.96, 0.98, 1.00) * spineCore * 1.35 + mix(accentColor, starColor, 0.35) * spineHalo * 0.42) * specDistFade;
+
+  // Mirrored solid horizontal bars inside central ~45% lane (|u| in [0.024, 0.324]).
+  float inChan = bandCov(absU, fwU, 0.024, 0.324);
+  if (inChan <= 0.001) return spineCol;
+
+  float bankPeriodV = 2.0; // 16 m road-anchored bank period (vUv.y = s / 8.0)
+  float bankPhase = fract(uv.y / bankPeriodV);
+  float barPos = bankPhase * 24.0;
+  float barIdx = floor(barPos);
+  float barF = fract(barPos);
+  float symIdx = min(barIdx, 23.0 - barIdx);
+  float bandCoord = (symIdx / 11.0) * 15.0;
+
+  float amp = 0.0;
+  float avgAmp = 0.0;
+  float maxAmp = 0.0;
+  for (int i = 0; i < 16; i++) {
+    float sVal = clamp(uSpectrum[i], 0.0, 1.0);
+    avgAmp += sVal;
+    maxAmp = max(maxAmp, sVal);
+    float w = max(0.0, 1.0 - abs(bandCoord - float(i)));
+    amp += sVal * w;
+  }
+  avgAmp *= 0.0625;
+
+  float barPitchV = bankPeriodV / 24.0;
+  float nyquistV = fwV / barPitchV;
+  float barDetail = 1.0 - smoothstep(0.18, 0.56, nyquistV);
+  float gapV = clamp(0.24 + 0.30 * nyquistV, 0.24, 0.46);
+  float barMaskV = smoothstep(0.0, gapV, barF) * (1.0 - smoothstep(1.0 - gapV, 1.0, barF));
+  float lonMask = mix(0.84, barMaskV, barDetail);
+
+  // Preserve the 16 m macro wave silhouette beyond individual-bar Nyquist, then settle to energy-retaining farAmp.
+  float nyquistBankV = fwV / bankPeriodV;
+  float bankDetail = 1.0 - smoothstep(0.22, 0.62, nyquistBankV);
+  float farAmp = mix(avgAmp, maxAmp, 0.38);
+  float effAmp = clamp(mix(farAmp, amp, bankDetail), 0.0, 1.0);
+  float activeBar = smoothstep(0.012, 0.045, effAmp);
+
+  float chanW = 0.300;
+  float uNorm = clamp((absU - 0.024) / chanW, 0.0, 1.0);
+  float barExtent = pow(effAmp, 0.92);
+  float barMaxU = 0.024 + chanW * barExtent;
+  float litMask = bandCov(uv.x, fwU, 0.024, barMaxU) + bandCov(uv.x, fwU, -barMaxU, -0.024);
+
+  vec3 barBase = mix(accentColor, starColor, 0.25);
+  vec3 barHot = mix(accentColor, starHotPalette(starHeat), 0.55);
+  float colorU = mix(uNorm, 0.45 * barExtent, smoothstep(0.08, 0.35, fwU));
+  vec3 barCol = mix(barBase, barHot, smoothstep(0.25, 0.92, colorU));
+  float barIntensity = (1.05 + 0.60 * effAmp) * specDistFade;
+
+  return spineCol + barCol * (lonMask * litMask * activeBar * barIntensity);
+}
+`;
+
 export const RIBBON_FRAG = /* glsl */ `
 precision highp float;
 ${IGN_GLSL}
 ${SAFE_MATH_GLSL}
 ${SOLAR_PALETTE_GLSL}
+${SPECTRUM_STRIP_GLSL}
 
 uniform samplerCube tNebulaCube;
 uniform float uTime;
@@ -746,43 +841,13 @@ varying vec3 vWorldTangent;
 varying vec2 vUv;
 varying float vSpineFactor;
 
-float aaLineFw(float coord, float width, float fw) {
-  float d = abs(fract(coord - 0.5) - 0.5) / fw;
-  float aaFade = 1.0 - smoothstep(0.28, 0.72, fw);
-  return (1.0 - smoothstep(width, width + 1.15, d)) * aaFade;
-}
-
-float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
-// Symmetric/orthogonal etched micro-circuit pattern + subtle junction nodes.
-float circuitPattern(vec2 uv, float detailKeep, float fwU, float fwV, float fwSymDiag) {
-  vec2 symUv = vec2(abs(uv.x) * 4.5, uv.y * 0.9);
-  vec2 cell = floor(symUv);
-  vec2 f = fract(symUv);
-  float h = hash21(cell);
-  float traceL = aaLineFw(symUv.x, 0.55, max(4.5 * fwU, 1e-4)) * step(0.32, h);
-  float traceC = aaLineFw(symUv.y, 0.55, max(0.9 * fwV, 1e-4)) * step(0.62, hash21(cell + 7.1));
-  // Subtle 45-degree chamfer jogs inside selected cells.
-  float diag = aaLineFw(symUv.x + symUv.y, 0.45, fwSymDiag) * step(0.76, hash21(cell + 13.7)) * detailKeep;
-  // Crisp junction node dots at selected intersections.
-  float node = smoothstep(0.11, 0.03, length(f - 0.5)) * step(0.84, hash21(cell + 29.3)) * detailKeep;
-  return clamp(traceL * 0.72 + traceC * 0.52 + diag * 0.45 + node * 1.1, 0.0, 1.0);
-}
-
 void main() {
   // Evaluate all screen-space derivatives strictly BEFORE any discard so 2x2 helper lanes stay valid.
   float fwU = max(fwidth(vUv.x), 1e-4);
   float fwV = max(fwidth(vUv.y), 1e-4);
-  float fwDiagA = max(fwidth(vUv.x * 2.4 + vUv.y * 0.75), 1e-4);
-  float fwDiagB = max(fwidth(vUv.x * 2.4 - vUv.y * 0.75), 1e-4);
-  float fwSymDiag = max(fwidth(abs(vUv.x) * 4.5 + vUv.y * 0.9), 1e-4);
 
   float dist = length(vWorldPos - uCamPos);
-  if (dist >= uHandoverRange.y) discard;
+  if (dist >= uHandoverRange.x) discard;
 
   vec3 n = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
   vec3 v = safeNormalize(uCamPos - vWorldPos, vec3(0.0, 0.0, 1.0));
@@ -820,26 +885,10 @@ void main() {
   float isGlass = 1.0 - smoothstep(0.725 - edgeW, 0.725 + edgeW, absU);
   float isNeonRail = bandCov(absU, fwU, 0.745, 0.845);
   float isMetalGuard = bandCov(absU, fwU, 0.875, 1.055);
-  float isKeel = smoothstep(1.08, 1.14, absU);
-  float detailKeep = 1.0 - smoothstep(95.0, 310.0, dist);
+  float isKeel = smoothstep(1.045, 1.12, absU);
 
-  // Regime-tailored shimmer-free deck surface artistry:
   float wBlue = 1.0 - smoothstep(0.18, 0.34, uStarHeat);
-  float wGold = smoothstep(0.24, 0.44, uStarHeat) * (1.0 - smoothstep(0.66, 0.84, uStarHeat));
   float wRed  = smoothstep(0.66, 0.84, uStarHeat);
-
-  // 1) Cool Blue: etched micro-circuits + junction nodes.
-  float circuits = circuitPattern(vUv, detailKeep, fwU, fwV, fwSymDiag);
-  // 2) Golden/Canyon: distance-faded diagonal glass-truss ribs + delicate longitudinal golden filaments (FR-009 v11).
-  float trussDiagA = aaLineFw(vUv.x * 2.4 + vUv.y * 0.75, 0.55, fwDiagA) * detailKeep;
-  float trussDiagB = aaLineFw(vUv.x * 2.4 - vUv.y * 0.75, 0.55, fwDiagB) * detailKeep;
-  float trussCross = aaLineFw(vUv.y * 0.75, 0.65, max(0.75 * fwV, 1e-4)) * detailKeep;
-  float fineGoldThreads = aaLineFw(vUv.x * 7.5, 0.42, max(7.5 * fwU, 1e-4)) * (0.45 + 0.55 * sin(vUv.y * 1.8 - uTime * 3.2));
-  float goldPattern = clamp((trussDiagA + trussDiagB) * 0.42 + trussCross * 0.35 + fineGoldThreads * 0.65 * detailKeep, 0.0, 1.0);
-  // 3) Red Giant: sleek smoked glass with subtle longitudinal light lines.
-  float redLines = aaLineFw(vUv.x * 3.5, 0.45, max(3.5 * fwU, 1e-4)) * 0.45 * detailKeep;
-
-  float deckPattern = (circuits * wBlue + goldPattern * wGold + redLines * wRed) * isGlass;
 
   // Dark smoked-mirror glass base + restrained true-sky reflection + shoulder-compressed solar highlight.
   float rawSunSpec = sunReflBroad * (0.28 + 0.52 * fresnel) + sunReflTight * 1.95;
@@ -847,8 +896,11 @@ void main() {
   vec3 glassBase = vec3(0.007, 0.010, 0.016)
     + envNeb * (0.14 + 0.36 * fresnel)
     + uStarColor * compressedSunSpec;
-  vec3 patternGlow = mix(uAccentColor, uStarColor, 0.25) * deckPattern
-    * (0.35 + 0.85 * uFilamentWave * (0.6 + 0.4 * sin(vUv.y * 2.0 - uTime * 3.0)));
+
+  // Embedded mirrored center spectrum strip layered cleanly beneath the smoked-glass reflections.
+  vec3 spectrumCol = evalHighwaySpectrum(vUv, fwU, fwV, dist, uStarHeat, uStarColor, uAccentColor);
+  float specPresence = clamp(max(spectrumCol.r, max(spectrumCol.g, spectrumCol.b)), 0.0, 1.0);
+  vec3 glassDeckCol = glassBase + spectrumCol * (0.78 + 0.22 * ndotv);
 
   // Elevated glowing dual inner rails matched smoothly with FAR_RIBBON_FRAG railFade (260-680 m) to prevent handover seams.
   float railFade = pow(1.0 - smoothstep(260.0, 680.0, dist), 1.8);
@@ -869,15 +921,15 @@ void main() {
   vec3 keelBase = vec3(0.012, 0.015, 0.022) * (0.35 + 0.75 * ndotl) + uStarColor * 0.12 * fresnel;
 
   // Climax central spine boost: subtly intensifies outer metallic contrast when narrowed into Ref 5 spine.
-  vec3 col = (glassBase + patternGlow) * isGlass
+  vec3 col = glassDeckCol * isGlass
            + railCol * isNeonRail
            + metalBase * isMetalGuard
            + keelBase * isKeel;
   col += uAccentColor * vSpineFactor * isNeonRail * 0.45;
 
-  // Elevated smoked-glass opacity subtly restrains lower mega-ring arcs while keeping luminous deck circuitry crisp.
+  // Elevated smoked-glass opacity subtly restrains lower mega-ring arcs while keeping embedded spectrum crisp.
   float centerSmoke = 0.08 * (1.0 - smoothstep(0.0, 0.70, absU));
-  float glassAlpha = clamp(mix(0.68, 0.80, wBlue * 0.5 + wRed * 0.4) + 0.24 * fresnel + centerSmoke + deckPattern * 0.28, 0.0, 0.95);
+  float glassAlpha = clamp(mix(0.68, 0.80, wBlue * 0.5 + wRed * 0.4) + 0.24 * fresnel + centerSmoke + specPresence * 0.18, 0.0, 0.95);
   float solidMask = clamp(isNeonRail + isMetalGuard + isKeel, 0.0, 1.0);
   float finalAlpha = mix(glassAlpha, 1.0, solidMask);
   gl_FragColor = vec4(col, finalAlpha);
@@ -1950,6 +2002,7 @@ precision highp float;
 ${IGN_GLSL}
 ${SAFE_MATH_GLSL}
 ${SOLAR_PALETTE_GLSL}
+${SPECTRUM_STRIP_GLSL}
 
 uniform samplerCube tNebulaCube;
 uniform float uTime;
@@ -1972,6 +2025,7 @@ varying float vSpineFactor;
 void main() {
   float absU = abs(vUv.x);
   float fwU = max(fwidth(vUv.x), 1e-4);
+  float fwV = max(fwidth(vUv.y), 1e-4);
   float dist = length(vWorldPos - uCamPos);
   if (dist < uHandoverRange.x) discard;
 
@@ -2017,11 +2071,17 @@ void main() {
               + rimTint * envNebSample.g * 0.42;
   vec3 atmCol = nebA * envBgSample.r * 0.85 + nebB * envBgSample.b * 0.80 + mix(nebB, uStarColor, 0.35) * envBgSample.g * 0.30;
 
+  float edgeW = max(0.015, fwU * 1.15);
+  float isGlass = 1.0 - smoothstep(0.725 - edgeW, 0.725 + edgeW, absU);
+  vec3 spectrumCol = evalHighwaySpectrum(vUv, fwU, fwV, dist, uStarHeat, uStarColor, uAccentColor);
+  float specPresence = clamp(max(spectrumCol.r, max(spectrumCol.g, spectrumCol.b)), 0.0, 1.0);
+
   float rawSunSpec = sunReflBroad * (0.24 + 0.44 * fresnel) + sunReflTight * 1.45;
   float compressedSunSpec = rawSunSpec / (1.0 + 0.68 * rawSunSpec);
   vec3 deckCol = vec3(0.007, 0.010, 0.016)
                + envNeb * (0.14 + 0.36 * fresnel) * specFarAtten
-               + uStarColor * compressedSunSpec * 0.72 * specFarAtten;
+               + uStarColor * compressedSunSpec * 0.72 * specFarAtten
+               + spectrumCol * (0.78 + 0.22 * ndotv) * isGlass;
 
   float railFade = pow(1.0 - smoothstep(260.0, 680.0, dist), 1.8);
   float isNeonRail = bandCov(absU, fwU, 0.745, 0.845);
@@ -2035,7 +2095,7 @@ void main() {
   vec3 col = mix(mix(deckCol, guardCol, isMetalGuard), railCol, isNeonRail);
   col = mix(col, atmCol, (1.0 - horizonAlpha) * 0.88);
   float solidCov = clamp(isNeonRail + isMetalGuard, 0.0, 1.0);
-  float baseAlpha = mix(clamp(0.68 + 0.24 * fresnel, 0.0, 0.95), 1.0, solidCov);
+  float baseAlpha = mix(clamp(0.68 + 0.24 * fresnel + specPresence * 0.14, 0.0, 0.95), 1.0, solidCov);
   gl_FragColor = vec4(col, baseAlpha * horizonAlpha);
 }
 `;
@@ -2490,10 +2550,12 @@ void main() {
   float padPx = max(max(coreRadPx * 1.85, baseRadPx * 1.15), 2.4);
   float halfLenPx = 0.5 * stretchPx;
 
-  // Soft distance fades (slightly wider near clearance when stretched) + subtle protection over solar photosphere.
+  // Soft distance fades (slightly wider near clearance when stretched) + energy-conserving sub-pixel attenuation.
   float nearFade = smoothstep(mix(2.0, 3.6, stretchMix), mix(4.5, 7.2, stretchMix), dist);
   float farFade = smoothstep(38.0, 25.5, dist);
-  float subPxFade = smoothstep(0.38, 1.5, ptDiam + stretchPx * 0.22);
+  float rawSubPx = smoothstep(0.65, 2.2, ptDiam + stretchPx * 0.25);
+  float subPxArea = clamp((ptDiam + stretchPx * 0.25) / max(2.0 * minRadPx, 1e-4), 0.25, 1.0);
+  float subPxFade = rawSubPx * subPxArea;
   vec3 pDir = rel / max(dist, 0.001);
   float sunCos = dot(pDir, normalize(uStarDir));
   float sunMask = mix(1.0, 1.0 - 0.72 * smoothstep(0.90, 0.985, sunCos), stretchMix);
@@ -2517,7 +2579,7 @@ void main() {
   vCoreRadPx = coreRadPx;
   vBaseRadPx = baseRadPx;
   vAlpha = alpha;
-  vSpark = 0.5 + 0.5 * sin(uTime * (2.2 + 4.0 * aSeed.x) + aSeed.y * 37.0);
+  vSpark = 0.5 + 0.5 * sin(uTime * (0.35 + 0.55 * aSeed.x) + aSeed.y * 37.0);
   vSeed = aSeed.x;
   vRot = aSeed.y * 6.28318 + uTime * (0.4 + 0.6 * aSeed.y);
 
@@ -2563,7 +2625,7 @@ void main() {
       float edge = smoothstep(0.46, 0.14, d);
       float pinpoint = exp(-d * d * 24.0);
       float facet = 0.62 + 0.38 * step(0.0, p.x * 0.7 + p.y * 0.5);
-      float glint = (pinpoint * 1.15 + smoothstep(0.22, 0.02, d) * 0.55) * (0.65 + 0.75 * vSpark * uDustSparkle);
+      float glint = (pinpoint * 1.15 + smoothstep(0.22, 0.02, d) * 0.55) * (0.76 + 0.26 * vSpark * uDustSparkle);
       crystalRgb = mix(vec3(0.68, 0.88, 1.0), vec3(1.0), 0.40 * facet + 0.45 * pinpoint) * (0.55 + glint)
                  + uStarColor * 0.24 * facet;
       crystalA = clamp(edge * vAlpha * (1.0 - stretchMix) * coolFactor * (0.52 + 0.30 * uDustSparkle), 0.0, 0.90);
@@ -2599,7 +2661,7 @@ void main() {
     vec3 wakeTint = mix(mix(uStarColor, tint, 0.55), tint, along);
     vec3 finalTint = mix(tint, wakeTint, stretchMix);
 
-    float twinkle = 0.55 + 0.95 * vSpark * uDustSparkle;
+    float twinkle = 0.78 + 0.28 * vSpark * uDustSparkle;
     streakCol = finalTint * (halo * 0.70 + core * 1.50) * twinkle * mix(1.0, 0.82, stretchMix);
     float streakWeight = isCrystal ? stretchMix : 1.0;
     streakA = clamp(halo * vAlpha * wakeTaper * energyConserv * streakWeight * (0.45 + 0.45 * uDustSparkle), 0.0, 0.95);
