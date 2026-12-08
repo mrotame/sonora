@@ -827,9 +827,9 @@ describe('Solar Loom v2 — 3-Regime Thermal Dramaturgy, Silence, Statelessness 
       'SHAFT_FRAG must tighten wideFalloff/tightHalo radial decay and boost occluded shaft punch',
     );
     assert.ok(
-      STAR_UNIFIED_FRAG.includes('pow(clamp(ndotv, 0.0, 1.0), 0.92)') &&
+      STAR_UNIFIED_FRAG.includes('pow(clamp(ndotv, 0.0, 1.0), 1.08)') &&
         STAR_UNIFIED_FRAG.includes('poreCol * 0.22') &&
-        STAR_UNIFIED_FRAG.includes('mix(0.68, 0.84,'),
+        STAR_UNIFIED_FRAG.includes('mix(0.68, 0.86,'),
       'STAR_UNIFIED_FRAG must deepen limb darkening, dark convective pores, and controlled disc-interior baseGain',
     );
   });
@@ -2013,7 +2013,7 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
     const sceneSrc = readFileSync(resolve(process.cwd(), 'src/scenarios/solar-loom/scene.ts'), 'utf8');
     const farRingIdx = sceneSrc.indexOf('this.farRingMat = new THREE.ShaderMaterial(');
     assert.ok(farRingIdx >= 0);
-    const farRingBlock = sceneSrc.slice(farRingIdx, farRingIdx + 480);
+    const farRingBlock = sceneSrc.slice(farRingIdx, farRingIdx + 640);
     assert.ok(
       farRingBlock.includes('transparent: true') &&
         farRingBlock.includes('THREE.NormalBlending') &&
@@ -2139,6 +2139,50 @@ describe('Solar Loom v8 — US1: Stationary Distant Volumetric 3D Galaxies & Slo
     assert.ok(
       sceneSrc.includes('this.bhFlyby.outerDiskRadiusM * 2.85'),
       'scene.ts must scale bhMesh to outerDiskRadiusM * 2.85 for unclipped extreme-FOV clearance',
+    );
+  });
+
+  test('US9 (v10): organic 3-prime solar corona, heat-scaled anamorphic streak, cohesive nebula, backlit eclipse asteroids & dark-graphite side fins', () => {
+    const postSrc = readFileSync(resolve(process.cwd(), 'src/scenarios/solar-loom/post.ts'), 'utf8');
+    assert.equal(
+      postSrc.includes('sin(ang * 11.0 + uTime * 0.12) * cos(ang * 6.0 - uTime * 0.08)'),
+      false,
+      'SHAFT_FRAG must remove mechanical pinwheel modulation',
+    );
+    assert.ok(
+      postSrc.includes('sin(ang * 3.0 + uTime * 0.11)') &&
+        postSrc.includes('cos(ang * 5.0 - uTime * 0.07)') &&
+        postSrc.includes('sin(ang * 7.0 + uTime * 0.05)'),
+      'SHAFT_FRAG must use low-frequency 3-prime-harmonic organic corona modulation',
+    );
+
+    const sceneSrc = readFileSync(resolve(process.cwd(), 'src/scenarios/solar-loom/scene.ts'), 'utf8');
+    assert.ok(
+      sceneSrc.includes('0.58 * (0.15 + 0.85 * smoothstep(0.25, 0.85, starHeat))') &&
+        sceneSrc.includes('? 0.10'),
+      'scene.ts must scale postFrame.flareStrength upward with starHeat (0.10 silent)',
+    );
+
+    assert.ok(
+      NEBULA_BAKE_FRAG.includes('smoothstep(0.44, 0.90, rawCloud)') &&
+        NEBULA_BAKE_FRAG.includes('galBand * 0.22'),
+      'NEBULA_BAKE_FRAG must soften filament threshold (0.44..0.90) and raise galactic gas layer to 0.22',
+    );
+    assert.ok(
+      CANYON_PILLAR_FRAG.includes('float coolCalm = 1.0 - smoothstep(0.25, 0.45, uStarHeat);') &&
+        CANYON_PILLAR_FRAG.includes('nebBHarm'),
+      'CANYON_PILLAR_FRAG must harmonize cool-regime clouds by attenuating pink/violet tinting for uStarHeat < 0.45',
+    );
+    assert.ok(
+      ASTEROID_FRAG.includes('nebulaDualPalette(uStarHeat, 0.0, nebA, nebB);') &&
+        ASTEROID_FRAG.includes('pow(max(1.0 - ndotv, 0.0), 5.2) * pow(clamp(dot(-v, l), 0.0, 1.0), 2.5) * 0.42') &&
+        ASTEROID_FRAG.includes('ambNebBase * craterAo'),
+      'ASTEROID_FRAG must add solar-facing eclipse diffraction rim and crater-AO ambient nebula fill',
+    );
+    assert.ok(
+      HARDWARE_FRAG.includes('vec3(0.016, 0.020, 0.028)') &&
+        HARDWARE_FRAG.includes('specShell * 0.60 + sunReflShell * 0.18'),
+      'HARDWARE_FRAG must soften side-fin specular (~35%) and match brushed dark-graphite rail albedo',
     );
   });
 });
@@ -3281,7 +3325,7 @@ describe('Solar Loom v6 — INV-09..INV-13: Free Orbital Highway, Beat-Synced Fl
     );
     const farCubeBinds = sceneSrc.match(/tNebulaCube:\s*\{\s*value:\s*this\.nebulaCubeTarget\.texture\s*\}/g) ?? [];
     assert.equal(farCubeBinds.length, 3, `scene.ts must bind tNebulaCube on skyMat, ribbonMat, and farRibbonMat (found ${farCubeBinds.length})`);
-    assert.ok(NEBULA_BAKE_FRAG.includes('gasLayer') && NEBULA_BAKE_FRAG.includes('galBand * 0.14'), 'NEBULA_BAKE_FRAG must add subtle broad gas underlayer along galBand');
+    assert.ok(NEBULA_BAKE_FRAG.includes('gasLayer') && NEBULA_BAKE_FRAG.includes('galBand * 0.22'), 'NEBULA_BAKE_FRAG must add cohesive diffuse gas underlayer along galBand');
     assert.ok(
       ASTEROID_FRAG.includes('sunRimWeight = smoothstep(-0.25, 0.45, dot(baseN, l))') &&
         ASTEROID_FRAG.includes('closeLava') &&
@@ -3292,7 +3336,7 @@ describe('Solar Loom v6 — INV-09..INV-13: Free Orbital Highway, Beat-Synced Fl
       GALAXY_FRAG.includes('2.35') && GALAXY_FRAG.includes('mix(0.76, 1.08, sizeFactor)') && GALAXY_FRAG.includes('1.55'),
       'GALAXY_FRAG must sharpen spiral arms, mid/far diskGain, and mid-plane dust contrast',
     );
-    assert.ok(HARDWARE_FRAG.includes('specShell * 0.95'), 'HARDWARE_FRAG must use restrained satin specular on brackets');
+    assert.ok(HARDWARE_FRAG.includes('specShell * 0.60'), 'HARDWARE_FRAG must use softened brushed dark-graphite specular on brackets');
   });
 
   test('INV-18 (US4): exclusive production Black Hole XOR rare Meteor (~15-20%), decoupled nebulaRift, mandatory non-overlapping DEV dual landmarks & cross-version song signature permanence', () => {

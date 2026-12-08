@@ -2461,23 +2461,32 @@ function buildCorridorZones(input: CorridorZoneInput): {
           lastE = i;
         }
       }
-      // Option A: Drop quietest unanchored calm filler ONLY if resulting gap stays <= maxOpenGapS (22 s).
+      // Option A: Drop quietest unanchored calm filler if resulting gap stays <= maxOpenGapS (22 s) directly
+      // OR can be closed to <= maxOpenGapS by expanding adjacent bounds up to extendedMaxDur (36 s).
       let dropIdx = -1;
+      let dropNeedsExpand = false;
       let lowestHeat = Infinity;
       for (let i = firstE + 1; i < lastE; i++) {
         const w = cleanWindows[i]!;
         if (w.anchored || isEnergeticWindow(w)) continue;
-        const resultingGap = cleanWindows[i + 1]!.t0 - cleanWindows[i - 1]!.t1;
-        if (!isShort && !gapSpansComet(cleanWindows[i - 1]!.t1, cleanWindows[i + 1]!.t0) && resultingGap > maxOpenGapS) {
+        const prevW = cleanWindows[i - 1]!;
+        const nextW = cleanWindows[i + 1]!;
+        const resultingGap = nextW.t0 - prevW.t1;
+        const spansC = gapSpansComet(prevW.t1, nextW.t0);
+        const availExpand =
+          Math.max(0, extendedMaxDur - (prevW.t1 - prevW.t0)) +
+          Math.max(0, extendedMaxDur - (nextW.t1 - nextW.t0));
+        if (!isShort && !spansC && resultingGap > maxOpenGapS + availExpand) {
           continue;
         }
         const h = meanHeatFor(w.t0, w.t1);
         if (h < lowestHeat) {
           lowestHeat = h;
           dropIdx = i;
+          dropNeedsExpand = !isShort && !spansC && resultingGap > maxOpenGapS;
         }
       }
-      if (dropIdx >= 0) {
+      if (dropIdx >= 0 && !dropNeedsExpand) {
         cleanWindows.splice(dropIdx, 1);
       } else {
         // Option B: Insert a compact 16–20 s (or >= minValidFragment) intermediate stretch in the widest free gap between firstE and lastE.
@@ -2512,20 +2521,81 @@ function buildCorridorZones(input: CorridorZoneInput): {
           const b1 = Math.min(bestHi, b0 + bridgeDur);
           cleanWindows.splice(bestInsertIdx, 0, { t0: b0, t1: b1, anchored: false });
         } else if (!isShort) {
-          // Option C: Trim two adjacent unanchored/oversized spans slightly inside (firstE..lastE) if needed to seat a compact bridge,
-          // or if impossible without violating minBuf, split the longest non-anchored filler window > 2 * minValidFragment + minBuf.
-          for (let i = firstE; i <= lastE; i++) {
+          // Option C: Replace a single unanchored calm filler between firstE..lastE with 2 compact stretches
+          // (using up to 6 s gentle trim from adjacent bounds if needed, keeping >= minBuf and >= minValidFragment),
+          // flipping parity cleanly with 0 gaps > 22 s!
+          let parityFixed = false;
+          const minTwoSpan = 3 * minBuf + 2 * minValidFragment;
+          for (let i = firstE + 1; i < lastE; i++) {
             const w = cleanWindows[i]!;
-            const dur = w.t1 - w.t0;
-            if (!w.anchored && dur >= 2 * minValidFragment + minBuf) {
-              const half = 0.5 * (dur - minBuf);
+            if (w.anchored || isEnergeticWindow(w)) continue;
+            const prevW = cleanWindows[i - 1]!;
+            const nextW = cleanWindows[i + 1]!;
+            if (gapSpansComet(prevW.t1, nextW.t0)) continue;
+            const spanRaw = nextW.t0 - prevW.t1;
+            const trimPrevMax = Math.min(6.0, Math.max(0, prevW.t1 - prevW.t0 - minValidFragment - 2.0));
+            const trimNextMax = Math.min(6.0, Math.max(0, nextW.t1 - nextW.t0 - minValidFragment - 2.0));
+            if (spanRaw + trimPrevMax + trimNextMax >= minTwoSpan) {
+              const needTrim = Math.max(0, minTwoSpan - spanRaw);
+              const tPrev = Math.min(trimPrevMax, needTrim * 0.5);
+              const tNext = Math.min(trimNextMax, needTrim - tPrev);
+              const extraPrev = Math.min(trimPrevMax - tPrev, Math.max(0, needTrim - tPrev - tNext));
+              prevW.t1 -= tPrev + extraPrev;
+              nextW.t0 += tNext;
+              const availS = nextW.t0 - prevW.t1;
+              const eachDur = Math.min(20.0, (availS - 3 * minBuf) * 0.5);
+              const eachBuf = (availS - 2 * eachDur) / 3;
+              const a0 = prevW.t1 + eachBuf;
+              const a1 = a0 + eachDur;
+              const b0 = a1 + eachBuf;
+              const b1 = b0 + eachDur;
               cleanWindows.splice(
                 i,
                 1,
-                { t0: w.t0, t1: w.t0 + half, anchored: false },
-                { t0: w.t1 - half, t1: w.t1, anchored: false },
+                { t0: a0, t1: a1, anchored: false },
+                { t0: b0, t1: b1, anchored: false },
               );
+              parityFixed = true;
               break;
+            }
+          }
+          // Option D: Drop the calm filler and immediately expand adjacent bounds (up to extendedMaxDur) to keep gap <= 22 s
+          // so closeExcessNonCometGaps() does not re-insert a bridge and undo the parity flip.
+          if (!parityFixed && dropIdx >= 0) {
+            const prevW = cleanWindows[dropIdx - 1]!;
+            const nextW = cleanWindows[dropIdx + 1]!;
+            cleanWindows.splice(dropIdx, 1);
+            if (!gapSpansComet(prevW.t1, nextW.t0)) {
+              const rawGap = nextW.t0 - prevW.t1;
+              if (rawGap > maxOpenGapS - 0.25) {
+                const need = rawGap - (maxOpenGapS - 0.25);
+                const availP = Math.max(0, extendedMaxDur - (prevW.t1 - prevW.t0));
+                const availN = Math.max(0, extendedMaxDur - (nextW.t1 - nextW.t0));
+                const addP = Math.min(availP, need * 0.5);
+                const addN = Math.min(availN, need - addP);
+                const extraP = Math.min(availP - addP, Math.max(0, need - addP - addN));
+                const extraN = Math.min(availN - addN, Math.max(0, need - addP - addN - extraP));
+                prevW.t1 += addP + extraP;
+                nextW.t0 -= addN + extraN;
+              }
+            }
+            parityFixed = true;
+          }
+          // Option E: If no filler exists between adjacent energetic windows (e.g. direct energetic pair), split a wide span.
+          if (!parityFixed) {
+            for (let i = firstE; i <= lastE; i++) {
+              const w = cleanWindows[i]!;
+              const dur = w.t1 - w.t0;
+              if (!w.anchored && dur >= 2 * minValidFragment + minBuf) {
+                const half = 0.5 * (dur - minBuf);
+                cleanWindows.splice(
+                  i,
+                  1,
+                  { t0: w.t0, t1: w.t0 + half, anchored: false },
+                  { t0: w.t1 - half, t1: w.t1, anchored: false },
+                );
+                break;
+              }
             }
           }
         }

@@ -163,7 +163,7 @@ description: "Actionable, dependency-ordered task list for The Solar Loom v10 Ci
 - [X] T029 [P] [US9] Replace `sin(ang * 11.0) * cos(ang * 6.0)` pinwheel modulation in `SHAFT_FRAG` with low-frequency 3-prime-harmonic organic corona modulation in `src/scenarios/solar-loom/post.ts`
 - [X] T030 [P] [US9] Update `this.postFrame.flareStrength` in `SolarLoomScene.update()` in `src/scenarios/solar-loom/scene.ts` so the horizontal anamorphic streak scales cleanly with `starHeat` (`0.10` silent, `0.58 * (0.15 + 0.85 * smoothstep(0.25, 0.85, starHeat))` active) (see `data-model.md` §6: `SolarLoomScene.postFrame.flareStrength`)
 - [X] T031 [P] [US9] Update `NEBULA_BAKE_FRAG` (`smoothstep(0.44, 0.90, rawCloud)` + `0.22` galactic gas layer), `CANYON_PILLAR_FRAG` (cool-regime pink attenuation for `uStarHeat < 0.45`), `ASTEROID_FRAG` (include `SOLAR_PALETTE_GLSL`, add solar-facing eclipse diffraction rim + `0.012 * craterAo` ambient nebula fill), and `HARDWARE_FRAG` (`~35%` softer front specular & brushed dark-graphite shell albedo) in `src/scenarios/solar-loom/shaders.ts`
-- [ ] T032 [US9] Add automated shader/scene assertions for organic `SHAFT_FRAG` rays, heat-increasing `flareStrength`, cohesive `NEBULA_BAKE_FRAG`/`CANYON_PILLAR_FRAG`, backlit eclipse relief in `ASTEROID_FRAG`, and dark-graphite `HARDWARE_FRAG` fins in `tests/solar-loom.test.ts`
+- [X] T032 [US9] Add automated shader/scene assertions for organic `SHAFT_FRAG` rays, heat-increasing `flareStrength`, cohesive `NEBULA_BAKE_FRAG`/`CANYON_PILLAR_FRAG`, backlit eclipse relief in `ASTEROID_FRAG`, and dark-graphite `HARDWARE_FRAG` fins in `tests/solar-loom.test.ts`
 
 **Checkpoint**: All nine user stories (`US1`–`US9`) are implemented and covered by automated unit/contract tests.
 
