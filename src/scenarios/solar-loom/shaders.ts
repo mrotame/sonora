@@ -167,7 +167,7 @@ void main() {
   float ridgeB = ridgedFbm(wp * 1.85 + vec3(0.19, 0.43, -0.27));
 
   float rawCloud = (ridgeA * 0.62 + ridgeB * 0.38) * (0.34 + 0.86 * galBand);
-  float mask = smoothstep(0.56, 0.92, rawCloud);
+  float mask = smoothstep(0.44, 0.90, rawCloud);
 
   // Dark sculpted molecular dust filaments (A) + directional star-lit ionization rims (G).
   vec3 sunStep = normalize(uStarDir) * 0.045;
@@ -175,9 +175,9 @@ void main() {
   float rimGrad = clamp((ridgeA - ridgeSun) * 3.2, 0.0, 1.0);
 
   float dust = smoothstep(0.46, 0.86, texture(tNoise, wp * 1.45).a * 0.65 + ridgeB * 0.35) * mask;
-  // Subtle broad smooth FBM gas underlayer strictly along galBand preserving 65%-75% velvet-black deep space.
+  // Cohesive diffuse galactic gas underlayer along galBand preserving 65%-70% velvet-black deep space (FR-014).
   float broadGas = texture(tNoise, p * 0.42).g * 0.58 + texture(tNoise, p * 0.92 + vec3(0.11, -0.17, 0.29)).r * 0.42;
-  float gasLayer = smoothstep(0.32, 0.78, broadGas) * galBand * 0.14;
+  float gasLayer = smoothstep(0.32, 0.78, broadGas) * galBand * 0.22;
   float diffuse = clamp(mask * (1.0 - dust * 0.55) + gasLayer * (1.0 - dust * 0.55), 0.0, 1.0);
   float ionRim = smoothstep(0.14, 0.58, mask) * (0.35 + 0.65 * rimGrad) * (1.0 - dust * 0.80);
   float coreGas = smoothstep(0.42, 0.88, mask * ridgeB * 1.35) * (1.0 - dust * 0.65);
@@ -905,13 +905,13 @@ void main() {
   float distGlow = mix(1.0, 0.38, smoothstep(140.0, 520.0, dist));
   float fluxLocal = uFluxGlow * distPulse;
 
-  // 1) Dark beveled metallic shell / sleek chamfered edge brackets (restrained satin specular).
+  // 1) Brushed dark-graphite metallic shell / sleek chamfered edge brackets matching outer highway rails (FR-017).
   float specShell = pow(clamp(dot(n, h), 0.0, 1.0), 72.0);
   float sunReflShell = pow(clamp(dot(reflDir, l), 0.0, 1.0), 18.0);
-  vec3 shellCol = vec3(0.022, 0.026, 0.036) * (0.48 + 0.95 * ndotl)
+  vec3 shellCol = vec3(0.016, 0.020, 0.028) * (0.48 + 0.95 * ndotl)
     + envNeb * (0.28 + 0.55 * fresnel)
-    + mix(vec3(1.0), uStarColor, 0.48) * (specShell * 0.95 + sunReflShell * 0.28)
-    + mix(uStarColor, uAccentColor, 0.45) * fresnel * (0.42 * distGlow + 0.28 * fluxLocal);
+    + mix(vec3(1.0), uStarColor, 0.48) * (specShell * 0.60 + sunReflShell * 0.18)
+    + mix(uStarColor, uAccentColor, 0.45) * fresnel * (0.26 * distGlow + 0.20 * fluxLocal);
 
   // 2) Polished curved inner barrel reflecting bright golden/thermal solar light + nebula sheen.
   float sunReflBroad = pow(clamp(dot(reflDir, l), 0.0, 1.0), 8.0);
@@ -1367,13 +1367,15 @@ void main() {
   float t1 = min(tExit, sceneDist);
   if (t1 <= t0 + 0.25) discard;
 
-  // Harmonize close volumetric mist palette directly with the active sky nebula dual palette.
+  // Harmonize close volumetric mist palette with active sky nebula; attenuate cool-regime pink puffs (FR-014).
   float cm = vPillarMeta.x;
   vec3 nebA, nebB;
   nebulaDualPalette(uStarHeat, 0.0, nebA, nebB);
+  float coolCalm = 1.0 - smoothstep(0.25, 0.45, uStarHeat);
+  vec3 nebBHarm = mix(nebB, vec3(0.025, 0.095, 0.24), coolCalm * 0.72);
   vec3 cViolet = vec3(0.24, 0.055, 0.38);
-  vec3 cloudHue = mix(nebA * 1.75, nebB * 1.55, cm);
-  cloudHue = mix(cloudHue, cViolet, 0.22 * (1.0 - abs(cm - 0.5) * 2.0));
+  vec3 cloudHue = mix(nebA * 1.75, nebBHarm * 1.55, cm);
+  cloudHue = mix(cloudHue, cViolet, 0.22 * (1.0 - 0.85 * coolCalm) * (1.0 - abs(cm - 0.5) * 2.0));
 
   // Forward scattering toward the Living Star (Henyey-Greenstein-inspired backlit nebula glow).
   float cosSun = dot(worldRay, normalize(uStarDir));
@@ -1505,6 +1507,7 @@ precision highp float;
 precision highp sampler3D;
 ${IGN_GLSL}
 ${SAFE_MATH_GLSL}
+${SOLAR_PALETTE_GLSL}
 
 uniform sampler3D tNoise;
 uniform vec3 uCamPos;
@@ -1609,6 +1612,9 @@ void main() {
   float geoSunGate = smoothstep(-0.10, 0.22, dot(baseN, l));
   float sunRimWeight = smoothstep(-0.25, 0.45, dot(baseN, l));
   float silDamp = smoothstep(0.05, 0.35, clamp(dot(baseN, v), 0.0, 1.0));
+  vec3 nebA, nebB;
+  nebulaDualPalette(uStarHeat, 0.0, nebA, nebB);
+  vec3 ambNebBase = mix(nebA, nebB, 0.45) * 0.012;
 
   // Distance shader LOD: >= 380 m uses 1 mip-friendly lookup; crater gradients already fade to 0 by 340 m for zero LOD pop.
   if (dist >= 380.0) {
@@ -1622,10 +1628,12 @@ void main() {
     float ndotv = clamp(dot(n, v), 0.0, 1.0);
     float backlit = clamp(0.32 + 0.68 * clamp(dot(-v, l), 0.0, 1.0), 0.0, 1.0);
     float rim = pow(max(1.0 - ndotv, 0.0), 3.6) * backlit;
+    float eclipseRim = pow(max(1.0 - ndotv, 0.0), 5.2) * pow(clamp(dot(-v, l), 0.0, 1.0), 2.5) * 0.42;
 
     vec3 basaltBase = mix(vec3(0.007, 0.007, 0.009), vec3(0.022, 0.016, 0.014), mineralTint);
     vec3 mineralCol = basaltBase * (0.25 + 0.75 * nCoarse.b) * (0.18 + 0.92 * ndotl)
-                    + uStarColor * (0.10 * ndotl + rim * (0.75 + 0.75 * uRimBoost) * sunRimWeight);
+                    + ambNebBase
+                    + uStarColor * (0.10 * ndotl + rim * (0.75 + 0.75 * uRimBoost) * sunRimWeight + eclipseRim);
 
     if (isLava > 0.01) {
       float sunMaskFire = smoothstep(-0.10, 0.40, dot(n, l)) * geoSunGate;
@@ -1704,9 +1712,10 @@ void main() {
   vec3 baseAlbedo = mineralTint < 0.5
     ? mix(tintA, tintB, mineralTint * 2.0)
     : mix(tintB, tintC, (mineralTint - 0.5) * 2.0);
-  vec3 rock = baseAlbedo * (0.28 + 0.72 * rough) * craterAo * (0.18 + 0.95 * ndotl);
+  vec3 rock = baseAlbedo * (0.28 + 0.72 * rough) * craterAo * (0.18 + 0.95 * ndotl) + ambNebBase * craterAo;
   vec3 sunSide = uStarColor * (0.10 * ndotl * (0.4 + 0.6 * rough + 0.25 * craterRim) + 0.16 * spec);
-  vec3 rimFire = uStarColor * rim * (0.85 + 0.85 * uRimBoost) * sunRimWeight;
+  float eclipseRim = pow(max(1.0 - ndotv, 0.0), 5.2) * pow(clamp(dot(-v, l), 0.0, 1.0), 2.5) * 0.42;
+  vec3 rimFire = uStarColor * (rim * (0.85 + 0.85 * uRimBoost) * sunRimWeight + eclipseRim);
   vec3 mineralCol = rock + sunSide + rimFire;
 
   // 2) Hot-regime dark matte volcanic crust + analytical crater relief + close-range (< 140 m) continuous magma veins.
