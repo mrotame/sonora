@@ -25,6 +25,7 @@ import {
 import { evaluateFloatingRingBeat } from './beats.ts';
 import {
   computeFovCompensatedStarRadiusRad,
+  SOLAR_LOOM_SPEED,
   STAR_FOV_REF_DEG,
   STAR_QUAD_MAX_HALF_ANGLE_DEG,
   starDirectionAt,
@@ -167,12 +168,12 @@ function buildCelestialBasis(
   outQuat.setFromRotationMatrix(scratchMat);
 }
 
-/** Evaluates continuous Cool Blue (0.00) -> Stellar White (0.26) -> Golden Yellow (0.50) -> Solar Orange (0.74) -> Crimson Red (1.00) linear RGB on CPU. */
+/** Evaluates continuous Supernova Blue (0.00..0.13) -> brief White (0.18) -> Golden Yellow (0.24..0.56) -> Solar Orange (0.74) -> Crimson Red (1.00) linear RGB on CPU. */
 export function evalStarColors(heat: number, outCore: THREE.Color, outAccent: THREE.Color): void {
-  const tW = smoothstep(0.06, 0.26, heat);
-  const tG = smoothstep(0.26, 0.50, heat);
-  const tO = smoothstep(0.50, 0.74, heat);
-  const tR = smoothstep(0.74, 0.96, heat);
+  const tW = Math.max(0, Math.min(1, (heat - 0.13) / 0.05));
+  const tG = Math.max(0, Math.min(1, (heat - 0.18) / 0.06));
+  const tO = smoothstep(0.56, 0.74, heat);
+  const tR = smoothstep(0.74, 0.92, heat);
   const mix5 = (
     a0: number, a1: number, a2: number,
     b0: number, b1: number, b2: number,
@@ -192,22 +193,22 @@ export function evalStarColors(heat: number, outCore: THREE.Color, outAccent: TH
     b += (d2 - b) * tO;
     out.setRGB(r + (e0 - r) * tR, g + (e1 - g) * tR, b + (e2 - b) * tR);
   };
-  // Starlight: Cool Blue -> Stellar White -> Golden Yellow -> Solar Orange -> Crimson Red (hue-pure, B>=G>=R below 0.26, R>=G>=B above 0.26)
+  // Starlight: Supernova Blue -> brief White -> Golden Yellow -> Solar Orange -> Crimson Red (hue-pure, B>=G>=R below 0.18, R>=G>=B above 0.18)
   mix5(
     0.42, 0.78, 1.00,
-    0.78, 0.78, 0.78,
-    1.00, 0.84, 0.18,
-    1.00, 0.50, 0.06,
-    0.98, 0.22, 0.02,
+    0.76, 0.76, 0.76,
+    1.00, 0.79, 0.21,
+    1.00, 0.46, 0.04,
+    0.98, 0.16, 0.015,
     outCore,
   );
-  // Track/Ring Accent: Pure Sky Blue -> Pure White -> Molten Gold -> Solar Orange -> Crimson Scarlet (hue-pure)
+  // Track/Ring Accent: Supernova Blue -> brief White -> Molten Gold -> Solar Orange -> Crimson Scarlet (hue-pure)
   mix5(
     0.18, 0.72, 1.00,
-    0.86, 0.86, 0.86,
-    1.00, 0.82, 0.14,
-    1.00, 0.48, 0.05,
-    1.00, 0.22, 0.03,
+    0.84, 0.84, 0.84,
+    1.00, 0.76, 0.16,
+    1.00, 0.44, 0.03,
+    1.00, 0.14, 0.015,
     outAccent,
   );
 }
@@ -751,6 +752,7 @@ export class SolarLoomScene implements ScenarioScene {
   private readonly uAsteroidZoneBlend = { value: 0 };
   private readonly uBhClearStrength = { value: 0 };
   private readonly uSpectrum = { value: new Float32Array(SOLAR_LOOM_SPECTRUM_BANDS) };
+  private readonly uTrackSpeedMs = { value: SOLAR_LOOM_SPEED.cruiseMs };
 
   // G8 Deep Velvet Cosmic Dome + One-Time Baked Physical-Channel Nebula Cubemap + G8c Dynamic Galaxies
   private readonly skyGeo: THREE.SphereGeometry;
@@ -1059,6 +1061,7 @@ export class SolarLoomScene implements ScenarioScene {
         uRailSpark: { value: 0.1 },
         uHandoverRange: this.uRibbonHandover,
         uSpectrum: this.uSpectrum,
+        uTrackSpeedMs: this.uTrackSpeedMs,
       },
       transparent: true,
       depthTest: true,
@@ -1293,6 +1296,7 @@ export class SolarLoomScene implements ScenarioScene {
         uHandoverRange: this.uRibbonHandover,
         uFarFadeRange: this.uFarFadeRange,
         uSpectrum: this.uSpectrum,
+        uTrackSpeedMs: this.uTrackSpeedMs,
       },
       transparent: true,
       depthTest: true,
@@ -1911,6 +1915,16 @@ export class SolarLoomScene implements ScenarioScene {
       this.uCamDist.value = camDist;
       this.currentNearIndex = Math.max(0, Math.floor(camDist / 120));
       this.currentFarIndex = Math.max(0, Math.floor(camDist / 360));
+      const dtS = 0.02;
+      const tLo = Math.max(0, trackTime - dtS);
+      const tHi = trackTime + dtS;
+      const instSpeedMs = (this.path.distanceAt(tHi) - this.path.distanceAt(tLo)) / Math.max(1e-4, tHi - tLo);
+      this.uTrackSpeedMs.value = Math.max(
+        SOLAR_LOOM_SPEED.epilogueMs,
+        Math.min(SOLAR_LOOM_SPEED.maxMs, instSpeedMs),
+      );
+    } else {
+      this.uTrackSpeedMs.value = SOLAR_LOOM_SPEED.cruiseMs;
     }
     if (a && !a.isSilent) {
       starHeat = sampleCurve(a.starHeat, a.rate, trackTime);
@@ -1957,7 +1971,7 @@ export class SolarLoomScene implements ScenarioScene {
     // FR-013 (v10): Heat-responsive horizontal anamorphic lens streak (delicate in calm passages, dramatic at climaxes).
     this.postFrame.flareStrength = a?.isSilent
       ? 0.10
-      : 0.58 * (0.15 + 0.85 * smoothstep(0.25, 0.85, starHeat));
+      : 0.58 * (0.15 + 0.85 * smoothstep(0.18, 0.85, starHeat));
 
     // G2 — Continuous Reflective Track live filament, rail accents & 16-band spectrum analyzer.
     this.ribbonMat.uniforms.uFilamentWave!.value = p.ribbonFilamentWave * (0.5 + 0.5 * section);

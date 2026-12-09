@@ -48,7 +48,7 @@ export const ASTEROID_MAX_DIAMETER = 32.0;
 export const ASTEROID_MIN_SURFACE_CLEARANCE = 10.0;
 export const ASTEROID_SLOT_SPACING = 6.0;
 export const CRYSTAL_SLOT_SPACING = 13.0;
-export const CRYSTAL_HEAT_CUTOFF = 0.42;
+export const CRYSTAL_HEAT_CUTOFF = 0.25;
 export const CRYSTAL_CLIMAX_CUTOFF = 0.42;
 export const CRYSTAL_SILENT_COLD_WEIGHT = 0.65;
 export const MIN_FLOATING_TORI_PER_RING_SPAN = 10;
@@ -1351,7 +1351,7 @@ export function buildSolarLoomSegment(input: SegmentInput): SolarLoomSegment {
       }
       const val = sampleCurve(analysis.valley, analysis.rate, ts);
       const coldWeight =
-        (1 - smoothstep(0.26, CRYSTAL_HEAT_CUTOFF, heat)) *
+        (1 - smoothstep(0.16, CRYSTAL_HEAT_CUTOFF, heat)) *
         (1 - smoothstep(0.15, CRYSTAL_CLIMAX_CUTOFF, climaxW)) *
         (0.85 + 0.30 * val);
 

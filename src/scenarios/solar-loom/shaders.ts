@@ -27,21 +27,23 @@ float bandCov(float u, float fw, float a, float b) {
 }
 `;
 
-// Continuous 3-regime thermal palettes (linear RGB):
-//   0.00..0.32 Cool Blue/Indigo (Refs 1, 3)
-//   0.32..0.68 Golden Sun + Emerald-Teal / Amber Nebula (Refs 2, 6, 7)
-//   0.68..1.00 Crimson Red Giant + Dark Burgundy / Ember Nebula (Refs 4, 5)
+// Continuous 4-regime thermal palettes (linear RGB):
+//   0.00..0.13 Supernova Blue (calm / valleys / calm endings)
+//   ~0.18      Brief Neutral White Crossover (narrow inflection, zero plateau)
+//   0.24..0.56 Golden Yellow (moderate energy / medium speed)
+//   0.68..0.80 Solar Orange (intense builds / choruses)
+//   0.88..1.00 Red Giant Crimson (extreme climaxes)
 export const SOLAR_PALETTE_GLSL = /* glsl */ `
 vec3 starCorePalette(float heat) {
   vec3 blueCore   = vec3(0.42, 0.78, 1.00);
-  vec3 whiteCore  = vec3(0.78, 0.78, 0.78);
-  vec3 goldCore   = vec3(1.00, 0.84, 0.18);
-  vec3 orangeCore = vec3(1.00, 0.50, 0.06);
-  vec3 redCore    = vec3(0.98, 0.22, 0.02);
-  float tW = smoothstep(0.06, 0.26, heat);
-  float tG = smoothstep(0.26, 0.50, heat);
-  float tO = smoothstep(0.50, 0.74, heat);
-  float tR = smoothstep(0.74, 0.96, heat);
+  vec3 whiteCore  = vec3(0.76, 0.76, 0.76);
+  vec3 goldCore   = vec3(1.00, 0.79, 0.21);
+  vec3 orangeCore = vec3(1.00, 0.46, 0.04);
+  vec3 redCore    = vec3(0.98, 0.16, 0.015);
+  float tW = clamp((heat - 0.13) / 0.05, 0.0, 1.0);
+  float tG = clamp((heat - 0.18) / 0.06, 0.0, 1.0);
+  float tO = smoothstep(0.56, 0.74, heat);
+  float tR = smoothstep(0.74, 0.92, heat);
   vec3 c = mix(blueCore, whiteCore, tW);
   c = mix(c, goldCore, tG);
   c = mix(c, orangeCore, tO);
@@ -50,14 +52,14 @@ vec3 starCorePalette(float heat) {
 
 vec3 starHotPalette(float heat) {
   vec3 blueHot   = vec3(0.80, 0.94, 1.00);
-  vec3 whiteHot  = vec3(0.90, 0.90, 0.90);
-  vec3 goldHot   = vec3(1.00, 0.94, 0.48);
-  vec3 orangeHot = vec3(1.00, 0.78, 0.24);
-  vec3 redHot    = vec3(1.00, 0.68, 0.18);
-  float tW = smoothstep(0.06, 0.26, heat);
-  float tG = smoothstep(0.26, 0.50, heat);
-  float tO = smoothstep(0.50, 0.74, heat);
-  float tR = smoothstep(0.74, 0.96, heat);
+  vec3 whiteHot  = vec3(0.88, 0.88, 0.88);
+  vec3 goldHot   = vec3(1.00, 0.91, 0.45);
+  vec3 orangeHot = vec3(1.00, 0.74, 0.16);
+  vec3 redHot    = vec3(1.00, 0.56, 0.10);
+  float tW = clamp((heat - 0.13) / 0.05, 0.0, 1.0);
+  float tG = clamp((heat - 0.18) / 0.06, 0.0, 1.0);
+  float tO = smoothstep(0.56, 0.74, heat);
+  float tR = smoothstep(0.74, 0.92, heat);
   vec3 c = mix(blueHot, whiteHot, tW);
   c = mix(c, goldHot, tG);
   c = mix(c, orangeHot, tO);
@@ -66,14 +68,14 @@ vec3 starHotPalette(float heat) {
 
 vec3 starPorePalette(float heat) {
   vec3 bluePore   = vec3(0.14, 0.40, 0.86);
-  vec3 whitePore  = vec3(0.56, 0.56, 0.56);
-  vec3 goldPore   = vec3(0.66, 0.42, 0.04);
-  vec3 orangePore = vec3(0.56, 0.18, 0.015);
-  vec3 redPore    = vec3(0.22, 0.012, 0.004);
-  float tW = smoothstep(0.06, 0.26, heat);
-  float tG = smoothstep(0.26, 0.50, heat);
-  float tO = smoothstep(0.50, 0.74, heat);
-  float tR = smoothstep(0.74, 0.96, heat);
+  vec3 whitePore  = vec3(0.54, 0.54, 0.54);
+  vec3 goldPore   = vec3(0.66, 0.43, 0.06);
+  vec3 orangePore = vec3(0.56, 0.17, 0.015);
+  vec3 redPore    = vec3(0.22, 0.010, 0.003);
+  float tW = clamp((heat - 0.13) / 0.05, 0.0, 1.0);
+  float tG = clamp((heat - 0.18) / 0.06, 0.0, 1.0);
+  float tO = smoothstep(0.56, 0.74, heat);
+  float tR = smoothstep(0.74, 0.92, heat);
   vec3 c = mix(bluePore, whitePore, tW);
   c = mix(c, goldPore, tG);
   c = mix(c, orangePore, tO);
@@ -82,35 +84,35 @@ vec3 starPorePalette(float heat) {
 
 vec3 starRimPalette(float heat) {
   vec3 blueRim   = vec3(0.22, 0.62, 1.00);
-  vec3 whiteRim  = vec3(0.84, 0.84, 0.84);
-  vec3 goldRim   = vec3(1.00, 0.76, 0.10);
-  vec3 orangeRim = vec3(1.00, 0.44, 0.03);
-  vec3 redRim    = vec3(0.96, 0.18, 0.015);
-  float tW = smoothstep(0.06, 0.26, heat);
-  float tG = smoothstep(0.26, 0.50, heat);
-  float tO = smoothstep(0.50, 0.74, heat);
-  float tR = smoothstep(0.74, 0.96, heat);
+  vec3 whiteRim  = vec3(0.82, 0.82, 0.82);
+  vec3 goldRim   = vec3(1.00, 0.73, 0.14);
+  vec3 orangeRim = vec3(1.00, 0.42, 0.03);
+  vec3 redRim    = vec3(0.96, 0.12, 0.010);
+  float tW = clamp((heat - 0.13) / 0.05, 0.0, 1.0);
+  float tG = clamp((heat - 0.18) / 0.06, 0.0, 1.0);
+  float tO = smoothstep(0.56, 0.74, heat);
+  float tR = smoothstep(0.74, 0.92, heat);
   vec3 c = mix(blueRim, whiteRim, tW);
   c = mix(c, goldRim, tG);
   c = mix(c, orangeRim, tO);
   return mix(c, redRim, tR);
 }
 
-// Foreground world-harmonized nebula/mist/reflection palette (B >= G >= R cool, neutral white at 0.26, R >= G >= B warm/hot).
+// Foreground world-harmonized nebula/mist/reflection palette (B >= G >= R cool, brief neutral white at 0.18, R >= G >= B warm/hot).
 void nebulaDualPalette(float heat, float slopeBias, out vec3 colA, out vec3 colB) {
   float h = clamp(heat + slopeBias * 0.10, 0.0, 1.0);
-  float tW = smoothstep(0.06, 0.26, h);
-  float tG = smoothstep(0.26, 0.50, h);
-  float tO = smoothstep(0.50, 0.74, h);
-  float tR = smoothstep(0.74, 0.96, h);
+  float tW = clamp((h - 0.13) / 0.05, 0.0, 1.0);
+  float tG = clamp((h - 0.18) / 0.06, 0.0, 1.0);
+  float tO = smoothstep(0.56, 0.74, h);
+  float tR = smoothstep(0.74, 0.92, h);
   vec3 aBlue   = vec3(0.024, 0.072, 0.220);
   vec3 bBlue   = vec3(0.065, 0.135, 0.280);
-  vec3 aWhite  = vec3(0.145, 0.145, 0.145);
-  vec3 bWhite  = vec3(0.190, 0.190, 0.190);
-  vec3 aGold   = vec3(0.190, 0.130, 0.025);
-  vec3 bGold   = vec3(0.260, 0.190, 0.040);
-  vec3 aOrange = vec3(0.240, 0.095, 0.015);
-  vec3 bOrange = vec3(0.300, 0.130, 0.022);
+  vec3 aWhite  = vec3(0.140, 0.140, 0.140);
+  vec3 bWhite  = vec3(0.185, 0.185, 0.185);
+  vec3 aGold   = vec3(0.185, 0.128, 0.036);
+  vec3 bGold   = vec3(0.255, 0.182, 0.052);
+  vec3 aOrange = vec3(0.250, 0.095, 0.012);
+  vec3 bOrange = vec3(0.310, 0.130, 0.018);
   vec3 aRed    = vec3(0.200, 0.028, 0.012);
   vec3 bRed    = vec3(0.320, 0.072, 0.015);
   colA = mix(aBlue, aWhite, tW);
@@ -126,8 +128,8 @@ void nebulaDualPalette(float heat, float slopeBias, out vec3 colA, out vec3 colB
 // Sky-dome-only deep backdrop nebula palette preserving rich cosmic violet & emerald-gold contrast against the velvet sky.
 void skyNebulaDualPalette(float heat, float slopeBias, out vec3 colA, out vec3 colB) {
   float h = clamp(heat + slopeBias * 0.12, 0.0, 1.0);
-  float t1 = smoothstep(0.20, 0.48, h);
-  float t2 = smoothstep(0.62, 0.88, h);
+  float t1 = smoothstep(0.16, 0.42, h);
+  float t2 = smoothstep(0.58, 0.86, h);
   vec3 aBlue = vec3(0.022, 0.062, 0.22);
   vec3 bBlue = vec3(0.125, 0.038, 0.22);
   vec3 aGold = vec3(0.015, 0.145, 0.135);
@@ -332,8 +334,8 @@ void main() {
   float fwDir = max(length(fwidth(gDir)), 1e-4);
 
   // Deep velvet near-black cosmic void base (65%-80% of sky stays genuinely dark!).
-  float t1 = smoothstep(0.20, 0.50, uStarHeat);
-  float t2 = smoothstep(0.64, 0.88, uStarHeat);
+  float t1 = smoothstep(0.16, 0.42, uStarHeat);
+  float t2 = smoothstep(0.58, 0.86, uStarHeat);
   vec3 baseVoid = mix(
     mix(vec3(0.0010, 0.0020, 0.0062), vec3(0.0012, 0.0024, 0.0036), t1),
     vec3(0.0038, 0.0010, 0.0018),
@@ -363,7 +365,7 @@ void main() {
   col += stars * dustOcclude;
   col += nebA * neb.r * (1.0 - 0.85 * neb.a) * (0.90 + uDomeLift) * valleyClear * riftGain;
   col += nebB * neb.b * (0.85 + uDomeLift) * valleyClear * riftGain;
-  float rimSoft = mix(0.28, 0.42, smoothstep(0.22, 0.48, uStarHeat));
+  float rimSoft = mix(0.28, 0.42, smoothstep(0.18, 0.40, uStarHeat));
   col += rimTint * neb.g * (rimSoft + 0.28 * uRiftBoost + 0.16 * uDomeLift) * valleyClear;
 
   // Tight localized atmospheric glow right around the star bearing (zero full-screen milky wash!).
@@ -668,7 +670,7 @@ void main() {
     vec3 rimGlow = mix(rimCol, hotCol, 0.18) * outerRim * (0.42 + 0.14 * uCoronaPulse);
 
     float baseGain = mix(0.68, 0.86, smoothstep(0.15, 0.75, effHeat));
-    float crossoverCalm = 1.0 - 0.14 * exp(-pow((effHeat - 0.26) / 0.12, 2.0));
+    float crossoverCalm = 1.0 - 0.14 * exp(-pow((effHeat - 0.18) / 0.08, 2.0));
     photosphere = (surface * baseGain + hotCol * (hotSpot * 0.62 + activeFissure * 0.38) * (0.35 + 0.65 * limb) + rimGlow) * crossoverCalm;
   }
 
@@ -686,7 +688,7 @@ void main() {
     vec4 n1 = textureLod(tNoise, q1, 0.0);
     vec4 n2 = textureLod(tNoise, q2 + (n1.rgb - 0.5) * 0.22, 0.0);
 
-    float warmPhase = smoothstep(0.28, 0.72, uStarHeat);
+    float warmPhase = smoothstep(0.18, 0.54, uStarHeat);
     float archGroup = pow(0.5 + 0.5 * sin(ang * 3.0 + 0.7 + n1.r * 2.4) * cos(ang * 2.0 - 1.1), 1.35);
     float flareReach = mix(0.14, 0.36, warmPhase) * coronaElastic
       * (0.65 + 0.75 * archGroup) * (0.85 + 0.25 * uProminenceWave + 0.20 * uBuildup);
@@ -738,9 +740,53 @@ void main() {
 
 export const SPECTRUM_STRIP_GLSL = /* glsl */ `
 uniform float uSpectrum[16];
+uniform float uTrackSpeedMs;
+
+// Evaluates a single road-anchored octave bar layout (64, 32, or 24 bars per 64 m bank)
+// so low speeds render 2 dedicated bars per audio channel while high speeds maintain >240 km/h Nyquist safety.
+void evalSpectrumOctave(
+  float bankPhase,
+  float bankPeriodV,
+  float fwV,
+  float barsPerBank,
+  float kernelW,
+  float gapExtra,
+  out float outAmp,
+  out float outLonMask
+) {
+  float barPos = bankPhase * barsPerBank;
+  float barIdx = floor(barPos);
+  float barF = fract(barPos);
+  float symIdx = min(barIdx, (barsPerBank - 1.0) - barIdx);
+  float maxSym = max(1.0, barsPerBank * 0.5 - 1.0);
+  float bandCoord = barsPerBank > 48.0
+    ? floor(symIdx * 0.5)
+    : (barsPerBank > 28.0 ? symIdx : ((symIdx + 0.5) / (maxSym + 1.0)) * 15.0);
+
+  float amp = 0.0;
+  float wSum = 0.0;
+  float ampPeak = 0.0;
+  for (int i = 0; i < 16; i++) {
+    float sVal = clamp(uSpectrum[i], 0.0, 1.0);
+    float w = max(0.0, 1.0 - abs(bandCoord - float(i)) / kernelW);
+    amp += sVal * w;
+    wSum += w;
+    ampPeak = max(ampPeak, sVal * smoothstep(0.0, 0.45, w));
+  }
+  float ampMean = amp / max(wSum, 1e-4);
+  float peakBias = clamp((32.0 - barsPerBank) / 8.0, 0.0, 1.0);
+  outAmp = mix(ampMean, ampPeak, 0.25 * peakBias);
+
+  float barPitchV = bankPeriodV / barsPerBank;
+  float nyquistV = fwV / barPitchV;
+  float barDetail = 1.0 - smoothstep(0.18, 0.56, nyquistV);
+  float gapV = clamp(clamp(0.24 + 0.30 * nyquistV, 0.24, 0.46) + gapExtra, 0.24, 0.48);
+  float barMaskV = smoothstep(0.0, gapV, barF) * (1.0 - smoothstep(1.0 - gapV, 1.0, barF));
+  outLonMask = mix(0.84, barMaskV, barDetail);
+}
 
 // Embedded smoked-glass center spectrum analyzer: crisp white spine + mirrored solid horizontal bars
-// (bass -> mid -> treble -> mid -> bass along vUv.y) with Nyquist-smooth distance continuity.
+// (64 m bank cycle: 2 bars/channel at low speed, speed-adaptive octave merging & +20% high-speed dynamic expansion).
 vec3 evalHighwaySpectrum(
   vec2 uv,
   float fwU,
@@ -760,55 +806,76 @@ vec3 evalHighwaySpectrum(
   float specDistFade = mix(1.0, 0.72, smoothstep(300.0, 680.0, dist)) * (1.0 - smoothstep(580.0, 940.0, dist));
   vec3 spineCol = (vec3(0.96, 0.98, 1.00) * spineCore * 1.35 + mix(accentColor, starColor, 0.35) * spineHalo * 0.42) * specDistFade;
 
-  // Mirrored solid horizontal bars inside central ~45% lane (|u| in [0.024, 0.324]).
-  float inChan = bandCov(absU, fwU, 0.024, 0.324);
+  float spd = max(uTrackSpeedMs, 0.0);
+  float highSpd = smoothstep(34.0, 52.0, spd);
+  float maxChanW = mix(0.576, 0.691, highSpd);
+
+  // Mirrored solid horizontal bars expanding +20% laterally at high speed (up to |u| = 0.715 inside glass deck).
+  float inChan = bandCov(absU, fwU, 0.024, 0.024 + maxChanW);
   if (inChan <= 0.001) return spineCol;
 
-  float bankPeriodV = 2.0; // 16 m road-anchored bank period (vUv.y = s / 8.0)
-  float bankPhase = fract(uv.y / bankPeriodV);
-  float barPos = bankPhase * 24.0;
-  float barIdx = floor(barPos);
-  float barF = fract(barPos);
-  float symIdx = min(barIdx, 23.0 - barIdx);
-  float bandCoord = (symIdx / 11.0) * 15.0;
-
-  float amp = 0.0;
   float avgAmp = 0.0;
   float maxAmp = 0.0;
   for (int i = 0; i < 16; i++) {
     float sVal = clamp(uSpectrum[i], 0.0, 1.0);
     avgAmp += sVal;
     maxAmp = max(maxAmp, sVal);
-    float w = max(0.0, 1.0 - abs(bandCoord - float(i)));
-    amp += sVal * w;
   }
   avgAmp *= 0.0625;
 
-  float barPitchV = bankPeriodV / 24.0;
-  float nyquistV = fwV / barPitchV;
-  float barDetail = 1.0 - smoothstep(0.18, 0.56, nyquistV);
-  float gapV = clamp(0.24 + 0.30 * nyquistV, 0.24, 0.46);
-  float barMaskV = smoothstep(0.0, gapV, barF) * (1.0 - smoothstep(1.0 - gapV, 1.0, barF));
-  float lonMask = mix(0.84, barMaskV, barDetail);
+  float bankPeriodV = 8.0; // 64 m road-anchored bank period (vUv.y = s / 8.0)
+  float bankPhase = fract(uv.y / bankPeriodV);
+  float wOct1 = smoothstep(21.0, 26.5, spd);
+  float wOct2 = smoothstep(42.0, 50.0, spd);
+  float gapExtra = 0.08 * smoothstep(42.0, 66.7, spd);
 
-  // Preserve the 16 m macro wave silhouette beyond individual-bar Nyquist, then settle to energy-retaining farAmp.
+  float amp = 0.0;
+  float lonMask = 0.0;
+  if (wOct1 < 0.001) {
+    evalSpectrumOctave(bankPhase, bankPeriodV, fwV, 64.0, 0.85, gapExtra, amp, lonMask);
+  } else if (wOct1 <= 0.999) {
+    float a0, l0, a1, l1;
+    evalSpectrumOctave(bankPhase, bankPeriodV, fwV, 64.0, 0.85, gapExtra, a0, l0);
+    evalSpectrumOctave(bankPhase, bankPeriodV, fwV, 32.0, 0.85, gapExtra, a1, l1);
+    amp = mix(a0, a1, wOct1);
+    lonMask = mix(l0, l1, wOct1);
+  } else if (wOct2 < 0.001) {
+    evalSpectrumOctave(bankPhase, bankPeriodV, fwV, 32.0, 0.85, gapExtra, amp, lonMask);
+  } else if (wOct2 <= 0.999) {
+    float a1, l1, a2, l2;
+    evalSpectrumOctave(bankPhase, bankPeriodV, fwV, 32.0, 0.85, gapExtra, a1, l1);
+    evalSpectrumOctave(bankPhase, bankPeriodV, fwV, 24.0, 1.65, gapExtra, a2, l2);
+    amp = mix(a1, a2, wOct2);
+    lonMask = mix(l1, l2, wOct2);
+  } else {
+    evalSpectrumOctave(bankPhase, bankPeriodV, fwV, 24.0, 1.65, gapExtra, amp, lonMask);
+  }
+
+  // Preserve the 64 m macro wave silhouette beyond individual-bar Nyquist, then settle to peak-retaining farAmp.
   float nyquistBankV = fwV / bankPeriodV;
   float bankDetail = 1.0 - smoothstep(0.22, 0.62, nyquistBankV);
-  float farAmp = mix(avgAmp, maxAmp, 0.38);
+  float farAmp = mix(avgAmp, maxAmp, 0.52);
   float effAmp = clamp(mix(farAmp, amp, bankDetail), 0.0, 1.0);
   float activeBar = smoothstep(0.012, 0.045, effAmp);
 
-  float chanW = 0.300;
+  // Speed-adaptive contrast: keeps calm/mid natural while repressing weak channels & boosting peaks at high speed.
+  float floorWeight = mix(0.82, 1.06, highSpd);
+  float baseFloor = avgAmp * 0.62;
+  float dynRange = max(maxAmp - baseFloor * floorWeight, 0.20);
+  float relAmp = clamp((effAmp - baseFloor * floorWeight) / dynRange, 0.0, 1.0);
+  float drive = mix(effAmp, relAmp, mix(0.55, 0.78, highSpd));
+  float expCurve = mix(1.55, 2.15, highSpd);
+  float barExtent = clamp(pow(drive, expCurve) * (0.55 + 0.55 * maxAmp), 0.0, 1.0);
+  float chanW = maxChanW;
   float uNorm = clamp((absU - 0.024) / chanW, 0.0, 1.0);
-  float barExtent = pow(effAmp, 0.92);
   float barMaxU = 0.024 + chanW * barExtent;
   float litMask = bandCov(uv.x, fwU, 0.024, barMaxU) + bandCov(uv.x, fwU, -barMaxU, -0.024);
 
   vec3 barBase = mix(accentColor, starColor, 0.25);
   vec3 barHot = mix(accentColor, starHotPalette(starHeat), 0.55);
   float colorU = mix(uNorm, 0.45 * barExtent, smoothstep(0.08, 0.35, fwU));
-  vec3 barCol = mix(barBase, barHot, smoothstep(0.25, 0.92, colorU));
-  float barIntensity = (1.05 + 0.60 * effAmp) * specDistFade;
+  vec3 barCol = mix(barBase, barHot, smoothstep(0.22, 0.90, colorU));
+  float barIntensity = (mix(0.95, 0.72, highSpd) + mix(0.80, 1.35, highSpd) * barExtent) * specDistFade;
 
   return spineCol + barCol * (lonMask * litMask * activeBar * barIntensity);
 }
@@ -887,8 +954,8 @@ void main() {
   float isMetalGuard = bandCov(absU, fwU, 0.875, 1.055);
   float isKeel = smoothstep(1.045, 1.12, absU);
 
-  float wBlue = 1.0 - smoothstep(0.18, 0.34, uStarHeat);
-  float wRed  = smoothstep(0.66, 0.84, uStarHeat);
+  float wBlue = 1.0 - smoothstep(0.12, 0.24, uStarHeat);
+  float wRed  = smoothstep(0.64, 0.84, uStarHeat);
 
   // Dark smoked-mirror glass base + restrained true-sky reflection + shoulder-compressed solar highlight.
   float rawSunSpec = sunReflBroad * (0.28 + 0.52 * fresnel) + sunReflTight * 1.95;
@@ -1246,11 +1313,8 @@ void main() {
 
   vec3 centerWorld = (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
   float centerDist = length(centerWorld - uCamPos);
-  vec3 cView = centerDist > 1e-4 ? (centerWorld - uCamPos) / centerDist : vec3(0.0, 0.0, -1.0);
   float farScale = 1.0 - smoothstep(uNearOnlyFade.x + 40.0, uNearOnlyFade.y, centerDist);
-  float starAng = acos(clamp(dot(cView, normalize(uStarDir)), -1.0, 1.0));
-  float starScale = smoothstep(uStarRadiusRad * 1.15, uStarRadiusRad * 1.95, starAng);
-  float torusScale = farScale * starScale * clamp(uIntroReveal, 0.0, 1.0);
+  float torusScale = farScale * clamp(uIntroReveal, 0.0, 1.0);
 
   // Unison outward radial expansion (+12% major radius, constant slender tube thickness) + rim standing-wave vibration (< 1.18).
   float xyLen = length(position.xy);
@@ -1311,12 +1375,9 @@ void main() {
   float fadeAlpha = 1.0 - smoothstep(uNearOnlyFade.x, uNearOnlyFade.y, dist);
   if (fadeAlpha <= 0.004) discard;
 
-  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
-  // Dissolve floating off-track rings cleanly across the Living Star disc so zero dark silhouettes stamp over the star.
-  float starAng = acos(clamp(dot(-v, l), -1.0, 1.0));
-  float starClear = smoothstep(uStarRadiusRad * 1.15, uStarRadiusRad * 1.95, starAng);
-  float alpha = starClear * fadeAlpha * clamp(uIntroReveal, 0.0, 1.0);
+  float alpha = fadeAlpha * clamp(uIntroReveal, 0.0, 1.0);
   if (alpha < 0.04) discard;
+  vec3 l = safeNormalize(uStarDir, vec3(0.0, 0.0, -1.0));
   float ndotl = clamp(dot(n, l), 0.0, 1.0);
   float rimFilter = 1.0 / (1.0 + fwN * fwN * 1.25);
   float fresnel = pow(max(1.0 - ndotv, 0.0), 3.8) * rimFilter;
@@ -1710,8 +1771,8 @@ void main() {
   float mineralTint = vAstMeta.z;
   float crackFreq = vAstMeta.w;
 
-  float fireMix = smoothstep(0.46, 0.64, uStarHeat);
-  float iceMix = 1.0 - smoothstep(0.28, 0.44, uStarHeat);
+  float fireMix = smoothstep(0.54, 0.72, uStarHeat);
+  float iceMix = 1.0 - smoothstep(0.16, 0.25, uStarHeat);
   float isLava = step(0.52, variantRoll) * fireMix;
   float isIce = (1.0 - step(0.48, variantRoll)) * iceMix;
 
@@ -1935,7 +1996,7 @@ varying vec3 vObjPos;
 void main() {
   vec3 rawFacet = cross(dFdx(vWorldPos), dFdy(vWorldPos));
   if (uIntroReveal <= 0.001) discard;
-  float coolFade = 1.0 - smoothstep(0.26, 0.42, uStarHeat);
+  float coolFade = 1.0 - smoothstep(0.16, 0.25, uStarHeat);
   if (coolFade < 0.01) discard;
 
   float dist = length(vWorldPos - uCamPos);
@@ -2301,8 +2362,8 @@ void main() {
   float geoSunGate = smoothstep(-0.10, 0.22, dot(baseN, l));
   float sunRimWeight = smoothstep(-0.25, 0.45, dot(baseN, l));
 
-  float fireMix = smoothstep(0.46, 0.64, uStarHeat);
-  float iceMix = 1.0 - smoothstep(0.28, 0.44, uStarHeat);
+  float fireMix = smoothstep(0.54, 0.72, uStarHeat);
+  float iceMix = 1.0 - smoothstep(0.16, 0.25, uStarHeat);
   float isLava = step(0.52, vAstMeta.y) * fireMix;
   float isIce = (1.0 - step(0.48, vAstMeta.y)) * iceMix;
 
@@ -2536,7 +2597,7 @@ void main() {
   }
 
   float depth = max(0.7, -viewHead.z);
-  float coolFactor = 1.0 - smoothstep(0.28, 0.48, uStarHeat);
+  float coolFactor = 1.0 - smoothstep(0.16, 0.28, uStarHeat);
   float crystalThresh = mix(0.99, 0.72, coolFactor);
   bool isCrystal = aSeed.x > crystalThresh;
   float physSize = (isCrystal ? mix(0.09, 0.19, aSeed.y) : mix(0.06, 0.16, aSeed.y)) * (0.9 + 0.30 * uDustSparkle);
@@ -2606,7 +2667,7 @@ varying float vRot;
 
 void main() {
   if (vAlpha < 0.004) discard;
-  float coolFactor = 1.0 - smoothstep(0.28, 0.48, uStarHeat);
+  float coolFactor = 1.0 - smoothstep(0.16, 0.28, uStarHeat);
   float crystalThresh = mix(0.99, 0.72, coolFactor);
   float stretchPx = 2.0 * vHalfLenPx;
   float stretchMix = smoothstep(0.6, 5.0, stretchPx);

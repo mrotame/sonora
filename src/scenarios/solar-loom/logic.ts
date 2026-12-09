@@ -1,6 +1,6 @@
-// The Solar Loom v16: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
-// Defines scenario metadata (id: 'solar-loom', version: 16, stableSongSeed: true), streaming configuration,
-// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v16 segment builders.
+// The Solar Loom v17: pure ScenarioLogic (Worker- and Node-safe, zero Three.js/DOM imports).
+// Defines scenario metadata (id: 'solar-loom', version: 17, stableSongSeed: true), streaming configuration,
+// 3D orbital path factory, isolated G1..G8 live parameter interpretation, and v17 segment builders.
 import type { Features } from '../../audio/intelligence/timeline.ts';
 import type { Seed } from '../../world/identity/seed.ts';
 import { sigmoidResponse } from '../dynamics.ts';
@@ -45,7 +45,7 @@ const DEFAULT_SEED: Seed = [0, 0, 0, 0];
 
 export const solarLoomLogic: ScenarioLogic<SolarLoomParams, SolarLoomSegment> = {
   id: 'solar-loom',
-  version: 16, // v16: fix underside keel UV sign-flip (p=16..18) leaking duplicate rails/spectrum under glass deck; preserve stableSongSeed
+  version: 17, // v17: four-regime thermal palette (brief 0.18 white crossover, saturated Golden Yellow mid-speed) & speed-adaptive highway spectrum octaves; preserve stableSongSeed
   stableSongSeed: true,
   config: {
     segmentLength: 120,

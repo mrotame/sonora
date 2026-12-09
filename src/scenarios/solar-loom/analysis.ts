@@ -146,7 +146,7 @@ export interface SolarLoomAnalysis {
   readonly buildup: Float32Array;
   /** Deterministic 100 Hz hybrid musical-pace envelope [0, 1] driving travel speed & FOV (v12). */
   readonly musicalPace: Float32Array;
-  /** Continuous 3-regime thermal gradient: Blue [0..0.26] -> White -> Yellow [0.50] -> Red [1.0]. */
+  /** Continuous 4-regime thermal gradient: Blue [0..0.13] -> brief White (0.18) -> Golden Yellow [0.24..0.56] -> Orange [0.68..0.80] -> Red [0.88..1.0]. */
   readonly starHeat: Float32Array;
   readonly fluxEnvelope: Float32Array;
   /** Smooth [0, 1] climax intensity envelope (drives ring plasma lightning, central spine streamlining, shutter boost). */
@@ -202,8 +202,8 @@ export const CORKSCREW_BREATHER_MAX_S = 12.0;
 export const STAR_HEAT_RISE_TAU_S = 0.95;
 export const STAR_HEAT_FALL_TAU_S = 1.65;
 export const SOLAR_LOOM_SPECTRUM_BANDS = SPECTRUM_BAND_COUNT;
-const SPECTRUM_ATTACK_TAU_S = 0.030;
-const SPECTRUM_DECAY_TAU_S = 0.210;
+const SPECTRUM_ATTACK_TAU_S = 0.025;
+const SPECTRUM_DECAY_TAU_S = 0.145;
 /** Minimum angular foreground asteroid clearance (°) around the Black Hole during peak framing (FR-010 v11). */
 export const BH_ASTEROID_CLEARANCE_DEG = 18.0;
 /** Half-width (s) around bhEvent.anchorTimeS enforcing the uncluttered Black Hole asteroid pocket (FR-010 v11). */
@@ -1151,7 +1151,7 @@ function buildSpectrumEnvelope(
   const env = new Float64Array(bands);
   const endTaperLo = Math.max(0, musicEndS - 0.8);
   const endTaperHi = musicEndS + 1.2;
-  const logDenom = Math.log1p(5.5);
+  const logDenom = Math.log1p(3.5);
 
   for (let i = 0; i < n; i++) {
     const t = i / rate;
@@ -1166,7 +1166,7 @@ function buildSpectrumEnvelope(
 
     for (let b = 0; b < bands; b++) {
       const boosted = clamp(out[fOff + b]! * contextGain, 0, 1);
-      const perceptual = Math.log1p(5.5 * boosted) / logDenom;
+      const perceptual = Math.log1p(3.5 * boosted) / logDenom;
       const target = perceptual * gate;
       const alpha = target >= env[b]! ? alphaAttack : alphaDecay;
       const next = env[b]! + (target - env[b]!) * alpha;
@@ -1595,12 +1595,22 @@ export function analyzeSolarLoom(
   const centroidWarmth = clamp((2200 - spectralCentroidHz) / 1400, -0.08, 0.08);
   const rawHeat = new Float64Array(n);
   for (let i = 0; i < n; i++) {
+    const sec = sectionNorm64[i]!;
+    const warmSupport = smoothstep(0.14, 0.35, sec);
+    const mediumPaceBoost =
+      0.13 *
+      smoothstep(0.38, 0.52, musicalPace[i]!) *
+      smoothstep(0.06, 0.14, sec) *
+      (1 - smoothstep(0.22, 0.42, sec)) *
+      (1 - valley[i]!);
     const localHeat = clamp(
-      0.62 * sectionNorm64[i]! +
-        0.16 * moodNorm64[i]! +
-        0.28 * climaxMask[i]! -
-        0.34 * valley[i]! +
-        centroidWarmth,
+      0.48 * sec +
+        0.14 * moodNorm64[i]! +
+        0.22 * musicalPace[i]! +
+        0.26 * climaxMask[i]! -
+        0.36 * valley[i]! +
+        (0.02 + centroidWarmth) * warmSupport +
+        mediumPaceBoost,
       0,
       1,
     );
@@ -1633,7 +1643,7 @@ export function analyzeSolarLoom(
     for (let i = fCool0; i < n; i++) {
       const t = i / rate;
       const w = smoothstep(coolStartS, coolEndS, t);
-      const targetCool = Math.min(starHeat[i]!, 0.11);
+      const targetCool = Math.min(starHeat[i]!, 0.08);
       starHeat[i] = starHeat[i]! * (1 - w) + targetCool * w;
     }
   }
@@ -1729,7 +1739,7 @@ export function analyzeSolarLoom(
   for (let i = 0; i < n; i++) {
     if (i >= musicEndFrame) continue;
     const h = starHeat[i]!;
-    const goldenBand = smoothstep(0.18, 0.44, h) * (1 - 0.55 * smoothstep(0.72, 0.94, h));
+    const goldenBand = smoothstep(0.20, 0.34, h) * (1 - 0.55 * smoothstep(0.62, 0.84, h));
     const baseGain = hasRift ? 0.55 + 0.45 * goldenBand : 0.65 * goldenBand * (1 - 0.5 * climaxWeight[i]!);
     rawCanyon[i] = clamp(baseGain * (1 - 0.35 * valley[i]!), 0, 1);
   }
@@ -1818,7 +1828,7 @@ export function analyzeSolarLoom(
   let spanFallbackFocus: ClimaxFocusCode = CLIMAX_FOCUS.portalsSingularity;
   for (let i = 0; i < n; i++) {
     const t = i / rate;
-    const isIntense = i < musicEndFrame && (starHeat[i]! > 0.58 || climaxWeight[i]! > 0.30);
+    const isIntense = i < musicEndFrame && (starHeat[i]! > 0.62 || climaxWeight[i]! > 0.30);
     if (!isIntense) {
       inIntenseSpan = false;
       climaxFocus[i] = CLIMAX_FOCUS.none;
